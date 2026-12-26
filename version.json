@@ -1,7 +1,7 @@
 {
-  "versionCode": 1002009,
-  "versionName": "1.2.9",
-  "notes": "PC 窗口最大化与远控全屏独立控制。双击标题栏空白处可最大化或还原，保留任务栏。点「全屏」进入沉浸模式。修复窗口切换时标题栏偶尔重复显示的问题。",
-  "hap": "https://github.com/real-LEONEAST/UUHarmony/releases/download/v1.2.9/UUHarmony-v1.2.9.hap",
+  "versionCode": 1002010,
+  "versionName": "1.2.10",
+  "notes": "设备列表改用 4:3 圆角缩略图，详情页精简说明，接管和断开操作与被控状态排在同一行。鸿蒙电脑四个主页面的侧栏更窄，切换时位置固定。手机和平板竖屏时使用半透明毛玻璃底栏，滚动到底即可在底栏上方看清最后一项。",
+  "hap": "https://github.com/real-LEONEAST/UUHarmony/releases/download/v1.2.10/UUHarmony-v1.2.10.hap",
   "store": "https://www.sydxky.cn/detail.php?id=1341"
 }

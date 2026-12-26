@@ -1,3 +1,4 @@
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { common } from '@kit.AbilityKit';
 import { TransferRecord, hasReceivedFile, importLegacyHistory, readTransferHistory, removeTransferRecord } from '../pc/PcTransferHistory';
 import { transferFolderLabel } from '../pc/PcTransferLocations';
@@ -151,8 +152,18 @@ export struct PcTransferHistory {
 @Entry
 @Component
 struct TransferHistoryPage {
+  private chrome: MainWindowChrome = new MainWindowChrome();
+  @StorageLink('uuSafeTop') private safeTop: number = 12;
+  @StorageLink('uuSafeBottom') private safeBottom: number = 12;
+  onPageShow(): void { this.chrome.show(); }
+  onPageHide(): void { this.chrome.hide(); }
   build() {
-    Column() { PcTransferHistory({onClose: () => { this.getUIContext().getRouter().back(); }}) }
-      .width('100%').height('100%')
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      Column() { PcTransferHistory({onClose: () => { this.getUIContext().getRouter().back(); }}) }
+        .width('100%').layoutWeight(1).padding({ top: this.safeTop, bottom: this.safeBottom })
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
   }
 }

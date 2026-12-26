@@ -1,3 +1,4 @@
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { preferences } from '@kit.ArkData';
 import { session } from './SessionClient';
 import { APP_STORE, PinnedApp, readPinnedApps, saveApps, scanApps, readAppIcon, delay } from './AppCatalog';
@@ -7,6 +8,9 @@ interface PickerRoute {deviceKey:string;deviceName:string;}
 @Entry
 @Component
 struct AppPicker {
+  private chrome: MainWindowChrome = new MainWindowChrome();
+  onPageShow(): void { this.chrome.show(); }
+  onPageHide(): void { this.chrome.hide(); }
   @StorageLink('uuSafeTop') private safeTop:number=12;
   @StorageLink('uuSafeBottom') private safeBottom:number=12;
   @State private apps:PinnedApp[]=[];
@@ -62,7 +66,16 @@ struct AppPicker {
       if(this.alive){this.getUIContext().getRouter().back();}
     }catch(_){this.message='保存失败，请重试';}
   }
-  build(){
+  build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody(){
     Column({space:12}){
       Row({space:8}){
         UiPageHeader({title:'添加应用',backText:'取消',onBack:()=>this.getUIContext().getRouter().back()}).layoutWeight(1)
@@ -79,6 +92,6 @@ struct AppPicker {
           .accessibilityGroup(true).accessibilityText(a.name).accessibilitySelected(this.checked.includes(a.id))
           .onClick(()=>this.toggle(a.id)).onVisibleAreaChange([0,0.5],(visible:boolean,ratio:number)=>{if(visible&&ratio>0){this.icon(a.id);}})}
       },(a:PinnedApp)=>a.id)}.width('100%').layoutWeight(1).scrollBar(BarState.Off)
-    }.width('100%').height('100%').padding({left:16,right:16,top:this.safeTop+8,bottom:this.safeBottom+8}).backgroundColor(UiColor.background)
+    }.width('100%').layoutWeight(1).padding({left:16,right:16,top:this.safeTop+8,bottom:this.safeBottom+8}).backgroundColor(UiColor.background)
   }
 }

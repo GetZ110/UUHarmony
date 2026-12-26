@@ -3,13 +3,14 @@ import { showUiThemeDialog } from './UiThemeDialog';
 import { client, AuthClient, AuthView, emptyView } from './AuthClient';
 import { accounts } from './AccountRegistry';
 import { takeLoginSlot } from './AccountIntent';
-import { windowPolicy } from './WindowPolicy';
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { smsPhoneDigits, smsPhoneValid, smsCodeDigits, smsEntryVisible, smsCodeEntryVisible, smsBusy, smsCooldownSec, smsSendEnabled, smsSubmitEnabled, smsSendLabel, smsSendShortLabel, smsStatusTone, smsDeadline } from './SmsLoginModel';
 
 @Entry
 @Component
 struct Index {
+  private chrome: MainWindowChrome = new MainWindowChrome();
   private phone:boolean=deviceInfo.deviceType==='phone';
   @State private view:AuthView=emptyView();
   @State private helpOpen:boolean=false;
@@ -36,7 +37,7 @@ struct Index {
   private timer:number=-1;
   private stopObserving:()=>void=()=>{};
   aboutToAppear():void {
-    this.visible=true;this.restored=false;this.loginChecked=false;this.loginChecking=false;windowPolicy.applyRemote(false);
+    this.visible=true;this.restored=false;this.loginChecked=false;this.loginChecking=false;
     this.loginTarget=takeLoginSlot();
     this.loginPending=this.loginTarget>=0;
     // A directed add-account login drives the target AuthClient directly and never
@@ -67,7 +68,8 @@ struct Index {
   private clearSmsInputs():void {this.smsPhone='';this.smsCode='';}
   aboutToDisappear():void {this.visible=false;this.loginPending=false;this.stopObserving();if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}this.clearSmsInputs();}
   onPageShow():void{
-    this.visible=true;windowPolicy.applyRemote(false);
+    this.chrome.show();
+    this.visible=true;
     if(this.directed){
       if(this.restored){this.directed.resume();this.smsDevicesPending=this.directed.smsLoginNeedsDevices();if(this.directed.view.loggedIn&&!this.smsDevicesPending){if(this.loginPending){this.finishLogin();}else{this.toDevices();}}}
       return;
@@ -99,7 +101,7 @@ struct Index {
       this.loginChecking=false;
     }
   }
-  onPageHide():void{this.visible=false;this.clearSmsInputs();}
+  onPageHide():void{this.chrome.hide();this.visible=false;this.clearSmsInputs();}
   private toDevices():void {
     if(!this.visible||this.leaving){return;}
     if(this.loginTarget>=0){this.leaving=true;this.getUIContext().getRouter().back();return;}
@@ -163,7 +165,16 @@ struct Index {
     showUiThemeDialog(this.getUIContext(),{title:'清除旧登录',message:'本机保存的登录凭据或设备身份已无法恢复。清除后需要重新扫码或短信登录，云端账号数据不受影响。',buttons:[{tone:'cancel',value:'取消',action:()=>{}},{tone:'danger',value:'清除并重新登录',action:()=>{this.resetLogin();}}]});
   }
   private async resetLogin():Promise<void>{this.loginPending=false;await accounts.resetLocalLogin(this.loginClient().slot);}
-  build(){
+  build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM],[LayoutSafeAreaEdge.TOP,LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody() {
     Scroll(this.scroller){Column({space:18}){
       Row({space:12}){Text('UH').fontColor(UiColor.onPrimary).fontWeight(FontWeight.Bold).fontSize(UiFont.section).width(46).height(46).textAlign(TextAlign.Center).backgroundColor(UiColor.primary).borderRadius(UiSpace.buttonRadius);Column({space:3}){Text('UUHarmony').fontSize(UiFont.section).fontWeight(FontWeight.Bold).fontColor(UiColor.text).width('100%');Text('UU远控 · 非官方客户端').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')}.layoutWeight(1)}.width('100%').margin({bottom:12})
       if(this.loginTarget>=0){
@@ -258,8 +269,8 @@ struct Index {
       }.padding(16).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius)}
       if(this.view.canResume){Button('取消当前授权').type(ButtonType.Normal).backgroundColor(Color.Transparent).fontColor(UiColor.secondary).height('auto').constraintSize({minHeight:48}).onClick(()=>{this.loginClient().cancel();})}
       Text(this.smsMode()?'非官方客户端，请勿向他人分享验证码。':'登录信息由系统安全保存。请勿向他人分享登录二维码或授权链接。').fontSize(UiFont.caption).fontColor(UiColor.secondary).lineHeight(19).width('100%')
-    }.padding({left:24,right:24,top:this.safeTop+20,bottom:this.safeBottom+20}).width('100%').constraintSize({maxWidth:560})}.width('100%').height('100%').align(Alignment.Top).scrollBar(BarState.Off).backgroundColor(UiColor.background)
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM],[LayoutSafeAreaEdge.TOP,LayoutSafeAreaEdge.BOTTOM])
-      .expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
+    }.padding({left:24,right:24,top:20,bottom:20}).width('100%').constraintSize({maxWidth:560})}
+      .width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+      .padding({top:this.safeTop,bottom:this.safeBottom})
   }
 }

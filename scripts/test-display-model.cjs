@@ -273,3 +273,150 @@ test('superScreenStatus reflects pending, active, failure and idle states', () =
   assert.equal(M.superScreenStatus(displayState({ superScreenActive: true })), '超级屏已启用');
   assert.ok(M.superScreenStatus(displayState({})).includes('当前未启用超级屏'));
 });
+
+// Exercise the page and the actual AdvancedClient commands, replacing only the
+// transport, timers and page dependencies. Host reports can arrive in either order.
+const desktop = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/RemoteDesktop.ets'), 'utf8');
+const advanced = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/AdvancedClient.ets'), 'utf8');
+function methods(file, start, end) {
+  const i = file.indexOf(start), j = file.indexOf(end, i);
+  assert.ok(i >= 0 && j > i, start);
+  return file.slice(i, j);
+}
+const lifecycle = stripTypeScriptTypes(`
+  ${source.replace(/^export /gm, '')}
+  class Page {
+    ${methods(desktop, '  private monitorSelectionAvailable()', '  private localViewportSize(')}
+    ${methods(desktop, '  private displayModeAvailable()', '  private async applyDisplayMode(')}
+    ${methods(desktop, '  private superScreenBlockedReason()', '  private confirmSuperScreen(')}
+    ${methods(desktop, '  private async switchScreen(', '  @State private retrying:')}
+  }
+  class Client {
+    ${methods(advanced, ' async switchScreen(', '  // Physical resolution')}
+    ${methods(advanced, '  async setSuperScreen(', '  private async call(')}
+  }
+  ({ Page, Client })
+`);
+const ordinary = screen({ screenType: 0 });
+const superRow = screen({ id: 4, screenType: 2, dpiScale: { currentDpi: 150 } });
+const ack = { state: 'ok', seq: 3000002, enter: true, errorCode: 0 };
+function superSession() {
+  const session = { busy: true, generation: 7, controlOpen: true, hasEstablishedVideo: true, appForeground: true };
+  const clock = { ms: 0 }, events = [], modes = [];
+  const { Page, Client } = vm.runInNewContext(lifecycle, { session, snapshotView: v => ({ ...v }),
+    Date: { now: () => clock.ms }, setTimeout: () => 0 });
+  const initial = displayState({ switchCommandSupported: true, screens: [ordinary], selectedScreen: 1, inventoryGeneration: 5 });
+  const page = Object.assign(new Page(), { visible: true, controlEnabled: true, safeReset() {}, refreshMobileCursor() {},
+    centerView: { display: initial, settingsCount: 1 }, preferences: { loadSuperScreenDpi: () => 150, loadChroma: () => 1 },
+    applyDisplayMode(mode) { modes.push({ ...mode }); } });
+  page.advanced = Object.assign(new Client(), { foreground: true, view: {}, show() {}, async refresh() {},
+    async send({ op, event }) {
+      events.push({ op, ...event });
+      const result = event.action === 'super_screen'
+        ? { superScreen: { seq: event.enter ? ack.seq : ack.seq + 1, state: 'pending', enter: event.enter } }
+        : { requestedScreen: event.id, displayPending: true };
+      return JSON.stringify({ ...page.centerView.display, ...result, sent: true });
+    } });
+  const report = { ...initial, inventoryGeneration: 6, screens: [superRow], superScreen: ack,
+    selectedScreen: null, currentReported: 4, requestedScreen: 1, inputBlocked: true, displayError: 'screen_removed' };
+  async function sample(patch) {
+    page.centerView.display = { ...report, ...patch };
+    page.restoreReconnectState();
+    await new Promise(setImmediate);
+  }
+  return { page, session, events, modes, sample, report, clock };
+}
+
+test('a delayed enter ACK with the previous screen removed sends one confirmed switch even without a current frame', async () => {
+  const { page, events, sample, clock } = superSession();
+  await page.applySuperScreen(true);
+  assert.deepEqual(events, [{ op: 'peer_advanced', action: 'super_screen', confirmed: true, enter: true, dpiScale: 150 }]);
+  page.controlEnabled = false;
+  clock.ms = 4000;
+  await sample({ superScreen: { ...ack, state: 'pending' } });
+  await sample({ superScreen: { ...ack, seq: ack.seq - 1 } });
+  assert.equal(events.length, 1);
+  await sample();
+  await sample();
+  assert.deepEqual(events.slice(1), [{ op: 'peer_advanced', action: 'switch_screen', id: 4, confirmed: true }]);
+});
+
+test('a completed first refresh can switch immediately after the busy flag clears, including to screen zero', async () => {
+  const { page, events, report } = superSession();
+  page.advanced.refresh = async () => {
+    page.advanced.view.controls = { ...report, screens: [ordinary, { ...superRow, id: 0 }],
+      currentReported: 1, selectedScreen: 1, inputBlocked: false, displayError: null };
+  };
+  await page.applySuperScreen(true);
+  await new Promise(setImmediate);
+  assert.deepEqual(events.slice(1), [{ op: 'peer_advanced', action: 'switch_screen', id: 0, confirmed: true }]);
+});
+
+test('ACK alone, stale inventory, ordinary, virtual, untyped or ambiguous screens cannot trigger a switch', async () => {
+  const { page, events, sample, report } = superSession();
+  await page.applySuperScreen(true);
+  await sample({ inventoryGeneration: 5 });
+  await sample({ screens: [ordinary, screen({ id: 4, screenType: 1 }), screen({ id: 5 })] });
+  await sample({ screens: [superRow, screen({ id: 7, screenType: 2 })] });
+  await sample({ displayPending: true });
+  assert.equal(events.length, 1);
+  page.advanced.view.controls = { ...report, screens: [ordinary, superRow] };
+  page.syncAdvancedDisplay();
+  await new Promise(setImmediate);
+  assert.deepEqual(events.map(e => e.id), [undefined, 4]);
+});
+
+test('an error, expired request, already selected screen, new session or multi-window mode cancels automatic selection', async () => {
+  for (const stop of ['error', 'timeout', 'selected', 'reconnect', 'multi']) {
+    const { page, session, events, clock, sample } = superSession();
+    await page.applySuperScreen(true);
+    if (stop === 'error') await sample({ superScreen: { ...ack, state: 'error', errorCode: 7 } });
+    if (stop === 'timeout') clock.ms = 16000;
+    if (stop === 'selected') await sample({ selectedScreen: 4, inputBlocked: false, displayError: null });
+    if (stop === 'reconnect') session.generation++;
+    if (stop === 'multi') session.multiMode = true;
+    await sample();
+    assert.equal(events.length, 1, stop);
+  }
+});
+
+test('a manual choice or quit while waiting for inventory wins over delayed enter samples', async () => {
+  for (const quit of [false, true]) {
+    const { page, events, sample } = superSession();
+    await page.applySuperScreen(true);
+    await sample({ screens: [ordinary], selectedScreen: 1, inputBlocked: false });
+    if (quit) await page.applySuperScreen(false);
+    else await page.switchScreen(1);
+    await sample();
+    assert.equal(events.length, 2);
+    assert.equal(events[1].action, quit ? 'super_screen' : 'switch_screen');
+  }
+});
+
+test('quit follows only the exact original screen when the removed super capture still blocks input', async () => {
+  for (const outcome of ['restored', 'blocked', 'different', 'unrelated']) {
+    const { page, events, sample } = superSession();
+    await page.applySuperScreen(true);
+    await sample();
+    await sample({ selectedScreen: 4, requestedScreen: 4, inputBlocked: false, displayError: null });
+    await page.applySuperScreen(false);
+    const quit = { ...ack, enter: false, seq: ack.seq + 1 };
+    await sample({ superScreen: quit, requestedScreen: 4, inventoryGeneration: 7 });
+    assert.deepEqual(events[2], { op: 'peer_advanced', action: 'super_screen', confirmed: true, enter: false });
+    const result = { screens: [ordinary, screen({ id: 2 })], inventoryGeneration: 8, superScreen: quit,
+      requestedScreen: outcome === 'unrelated' ? 6 : 4, currentReported: outcome === 'different' ? 2 : 1, inputBlocked: outcome !== 'restored',
+      selectedScreen: outcome === 'restored' ? 1 : null, displayError: outcome === 'restored' ? null : 'screen_removed' };
+    await sample(result);
+    await sample(result);
+    assert.deepEqual(events.filter(e => e.action === 'switch_screen').map(e => e.id), outcome === 'blocked' ? [4, 1] : [4]);
+  }
+});
+
+test('a reconnect still restores remembered DPI once without implicitly selecting an existing super screen', async () => {
+  const { sample, modes, events } = superSession();
+  const drift = { screens: [{ ...superRow, dpiScale: { currentDpi: 125 } }], inputBlocked: false, selectedScreen: 4 };
+  await sample(drift);
+  await sample(drift);
+  assert.deepEqual(modes, [{ screenId: 4, dpiScale: 150 }]);
+  assert.deepEqual(events, []);
+});

@@ -6,7 +6,6 @@ import { PickerResumeIntent, canResumePickerSession } from './PickerFileSessionM
 import { AdvancedCommand } from './AdvancedClient';
 import { RemoteFiles, FilesStatus, FilesCommand, FileEntry } from './RemoteFiles';
 import { UploadListRequest, uploadListingMatches } from './FilesDestinationModel';
-import { windowPolicy } from './WindowPolicy';
 import { UiColor, UiFont, UiSpace, UiPageHeader, UiPalette, uiPalette } from './UiFoundation';
 import { UiThemeDialog, UiDialogOptions, UiDialogButton } from './UiThemeDialog';
 interface FileTransferRoute {deviceKey:string;deviceName?:string;confirmed:boolean;}
@@ -58,7 +57,7 @@ export struct SharedFileTransfer {
   private folders:string[]=[];private requestedDirectory:string='';private lastMetadataAt:number=0;
   private files:RemoteFiles=new RemoteFiles((command:FilesCommand)=>{const request:AdvancedCommand={op:command.op,event:command.event};if(this.borrowed&&(session.generation!==this.sessionEpoch||session.selected!==this.deviceKey||!session.busy||!session.appForeground)){return Promise.resolve('{"error":"session_changed"}');}return this.borrowed?session.advancedCommand(request):session.filesCommand(request);});
   aboutToAppear():void {
-    this.live=true;this.pageEpoch++;this.loadSort();if(!this.borrowed){windowPolicy.applyRemote(false);}
+    this.live=true;this.pageEpoch++;this.loadSort();
     this.files.setContext(this.getUIContext().getHostContext() as common.UIAbilityContext);this.files.setForeground(true);
     this.files.observe((state:FilesStatus,text:string)=>{
       if(!this.live){return;}this.directory=state.directory;this.entries=state.entries.slice();this.sortEntries();const identity=state.generation+':'+state.task+':'+state.directory;if(state.mode==='list'&&identity!==this.lastListIdentity){this.lastListIdentity=identity;this.resetDirectoryScroll();}if(!this.explicitUploadDirectory&&state.remoteDownloadPath){this.uploadDirectory=state.remoteDownloadPath;}

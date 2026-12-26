@@ -150,7 +150,7 @@ class DeviceWallpapers {
       await this.install(response.result,entry,run,true);
       if(this.requestCurrent(entry,run)&&entry.pixels&&account){
         const packer=image.createImagePacker();
-        try{const option:image.PackingOption={format:'image/png',quality:100};const normalized=await packer.packing(entry.pixels,option);if(this.requestCurrent(entry,run)){await this.disk.write(account,entry.key,entry.revision,normalized,()=>this.requestCurrent(entry,run));}}
+        try{const option:image.PackingOption={format:'image/png',quality:100};const normalized=await packer.packToData(entry.pixels,option);if(this.requestCurrent(entry,run)){await this.disk.write(account,entry.key,entry.revision,normalized,()=>this.requestCurrent(entry,run));}}
         catch(_){}finally{await packer.release().catch(()=>{});}
       }
     }finally{if(timer>=0){clearTimeout(timer);}try{request.destroy();}catch(_){}if(this.active===request){this.active=undefined;this.activeEntry=undefined;}}

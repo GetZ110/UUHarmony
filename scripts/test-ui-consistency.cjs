@@ -90,6 +90,201 @@ test('sharing and desktop controls keep the system prompts and window actions', 
   assert.match(desktop, /id\('pcFullscreen'\).*onClick\(\(\)=>windowPolicy\.toggleRemoteWindowSize\(\)\)/);
 });
 
+test('device detail status always precedes the rightmost close action in the shared header', () => {
+  const header = foundation.slice(foundation.indexOf('struct UiPageHeader'), foundation.indexOf('struct UiToggleRow'));
+  const details = page('Devices').split('  details(card:DeviceCard){')[1].split('  @Builder')[0];
+  assert.match(details, /UiPageHeader\(\{title:card\.name,[\s\S]*showBack:!this\.split\(\),showClose:this\.split\(\)/);
+  assert.match(details, /statusLabel:this\.selected\(\)\?\.statusLabel\|\|card\.statusLabel,statusTone:this\.stale\?'unknown'/);
+  assert.match(details, /closeText:'关闭详情'[\s\S]*onClose:\(\)=>this\.closeDetails\(\)/);
+  assert.doesNotMatch(details, /UiStatusBadge\(/);
+  assert.match(header, /Row\(\{ space: UiSpace.gapSm \}\)[\s\S]*Text\(this\.title\)[\s\S]*UiStatusBadge\(\{ label: this\.statusLabel, tone: this\.statusTone \}\)\s*}\s*if \(this\.showClose\)/);
+  assert.match(header, /sys\.symbol\.xmark[\s\S]*this\.onClose\(\)\)\s*}\s*}\.width\('100%'\)\.alignItems\(VerticalAlign\.Center\)/);
+});
+
+const framedChrome = ['Index', 'Devices', 'PcShare', 'Assistance', 'AppSettings', 'VirtualPlanPage',
+  'Terminal', 'TerminalHub', 'PortMapping', 'TransferHistory', 'FileTransfer', 'AppPicker'];
+const otherWindows = ['RemoteDesktop', 'DetachedView', 'PcFileWindow', 'PcKeyboardWindow', 'PcPrivacyMask'];
+
+test('every route has an explicit window policy, including settings subpages and embedded file panels', () => {
+  const manifest = JSON.parse(read('resources/base/profile/main_pages.json')).src;
+  assert.deepEqual(manifest.slice().sort(), [...framedChrome, ...otherWindows].map(n => 'pages/' + n).sort());
+  for (const name of framedChrome) {
+    const entry = page(name).split('@Entry')[1];
+    assert.match(entry, /build\(\) \{\s*Column\(\) \{\s*MainWindowTitle\(\{ chrome: this\.chrome \}\)/, name);
+    assert.match(entry, /MainWindowTitle\([\s\S]*?\.width\('100%'\)\.layoutWeight\(1\)/, name);
+    assert.match(entry, /onPageShow\(\):\s*void\s*\{\s*this\.chrome\.show\(\)/, name);
+    assert.match(entry, /onPageHide\(\):\s*void\s*\{\s*this\.chrome\.hide\(\)/, name);
+  }
+  const frame = page('MainWindowChrome');
+  assert.match(frame, /this\.chrome\.attach\([\s\S]*aboutToDisappear\(\): void \{ this\.chrome\.detach\(\)/);
+  assert.match(frame, /if \(this\.active\) \{\s*WindowDragStrip\(\{ rightInset: this\.rightInset, stripHeight: this\.stripHeight \}\)[\s\S]*\.height\(this\.active \? this\.stripHeight : 0\)/);
+  assert.match(page('AppSettings'), /MainWindowTitle\([\s\S]*this\.pageBody\(\)[\s\S]*this\.page==='home'[\s\S]*this\.page==='update'/);
+  for (const name of otherWindows) assert.doesNotMatch(page(name), /MainWindowTitle\(|beginHomeChrome\(/, name);
+  for (const name of ['DetachedView', 'RemoteDesktop']) assert.match(page(name), /beginScopedRemoteTitle\(/, name);
+  for (const name of ['PcFile', 'PcKeyboard']) assert.match(read('ets/pc/' + name + 'Windows.ets'), /createSubWindowWithOptions\([\s\S]*decorEnabled: true/);
+  assert.match(read('ets/pc/PcPrivacy.ets'), /mask\.setWindowDecorVisible\(false\)/);
+  assert.doesNotMatch(page('SharedFileTransfer') + page('TransferHistory').split('@Entry')[0], /MainWindowTitle\(|applyRemote\(/);
+});
+
+test('ordinary route backgrounds extend under both system bars with inset content and themed foreground', () => {
+  for (const name of framedChrome) {
+    const source = page(name).replace(/\s/g, '');
+    assert.ok(source.includes('.ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM],[LayoutSafeAreaEdge.TOP,LayoutSafeAreaEdge.BOTTOM])'), name);
+    assert.ok(source.includes('.expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])'), name);
+    assert.ok(source.includes('.backgroundColor(UiColor.' + (name === 'Terminal' ? 'terminalBackground' : 'background') + ').ignoreLayoutSafeArea'), name);
+  }
+  for (const name of framedChrome) {
+    const ui = name === 'FileTransfer' ? page('SharedFileTransfer') : page(name);
+    for (const side of ['Top', 'Bottom']) {
+      assert.ok(ui.includes("@StorageLink('uuSafe" + side + "')"), name);
+      assert.ok(ui.includes('this.safe' + side), name);
+    }
+  }
+  assert.match(page('FileTransfer'), /MainWindowTitle\([\s\S]*SharedFileTransfer\(/);
+  assert.match(page('Terminal'), /padding\(\{bottom:this\.safeBottom\}\)\.backgroundColor\(UiColor\.terminalBackground\)/);
+  const policy = page('WindowPolicy');
+  assert.match(policy, /setWindowLayoutFullScreen\(true\)/);
+  assert.match(policy, /statusBarColor:background,navigationBarColor:background,statusBarContentColor:foreground,navigationBarContentColor:foreground/);
+  assert.match(policy, /current\.on\('windowTitleButtonRectChange',this\.homeListener\)/);
+  assert.match(policy, /this\.main\?\.on\('avoidAreaChange',this\.avoidChanged\)/);
+  assert.match(read('ets/entryability/EntryAbility.ets'), /onConfigurationUpdate\([^)]*\):void \{windowPolicy\.refreshSystemBars\(\)/);
+});
+
+function windowFixture(type) {
+  const events = {}, timers = new Map(), decor = [], painted = [], storage = {};
+  const areas = {system: [72, 0], cutout: [84, 0], indicator: [0, 48]};
+  let sequence = 0, visible = true;
+  const actions = [];
+  let status = 0;
+  const main = {
+    getWindowStatus: () => status,
+    async maximize(mode) { status = 1; actions.push(mode); },
+    async recover() { status = 0; actions.push('recover'); },
+    async startMoving() { actions.push('move'); },
+    getWindowDecorVisible: () => visible,
+    setWindowDecorVisible(value) { visible = value; decor.push(value); },
+    getWindowDecorHeight: () => 40, getDecorButtonStyle: () => ({}),
+    setWindowDecorHeight() {}, setDecorButtonStyle() {}, setWindowTitleMoveEnabled() {},
+    getTitleButtonRect: () => ({width: 138, right: 8, top: 4, height: 32}),
+    on(name, fn) { events[name] = fn; }, off(name) { delete events[name]; },
+    getUIContext: () => ({px2vp: v => v / 2}), getWindowProperties: () => ({windowRect: {width: 1920, height: 1080}}),
+    getWindowAvoidArea(kind) {
+      const [top, bottom] = areas[kind] || [0, 0];
+      return {topRect: {height: top}, bottomRect: {height: bottom}, leftRect: {width: 0}, rightRect: {width: 0}};
+    },
+    async setPreferredOrientation() {}, async setWindowLayoutFullScreen() {}, async setWindowSystemBarEnable() {},
+    setWindowBackgroundColor() {}, async setWindowSystemBarProperties(value) { painted.push(value); }
+  };
+  const module = page('WindowPolicy') + '\n' + page('MainWindowChrome').split('@Component')[0];
+  const api = run(module.replace(/^import\s+\{[^}]+\}\s+from [^;]+;/gm, '') + '\n({windowPolicy, MainWindowChrome})', {
+    deviceInfo: {deviceType: type}, remoteLayout: () => ({}), hilog: {warn() {}, info() {}},
+    window: {WindowStatusType: {UNDEFINED: 0, MAXIMIZE: 1, FULL_SCREEN: 2},
+      MaximizePresentation: {EXIT_IMMERSIVE: 'maximize', ENTER_IMMERSIVE: 'fullscreen'}, Orientation: {UNSPECIFIED: 0, AUTO_ROTATION_RESTRICTED: 1},
+      AvoidAreaType: {TYPE_CUTOUT: 'cutout', TYPE_SYSTEM: 'system', TYPE_NAVIGATION_INDICATOR: 'indicator'}},
+    ConfigurationConstant: {ColorMode: {}}, $r: name => ({id: name.split('.').pop()}),
+    AppStorage: {setOrCreate(key, value) { storage[key] = value; }},
+    setTimeout(fn) { timers.set(++sequence, fn); return sequence; }, clearTimeout(id) { timers.delete(id); }
+  });
+  const theme = colors('base');
+  api.windowPolicy.attach({getMainWindowSync: () => main},
+    {resourceManager: {getColorSync: id => parseInt('ff' + theme[id].slice(1), 16)}});
+  return { ...api, storage, events, decor, painted, theme, areas, actions, drain() {
+    for (const [id, fn] of timers) { timers.delete(id); fn(); }
+  }};
+}
+
+test('blank PC title strip drags and toggles normal maximize without using remote fullscreen', async () => {
+  const { windowPolicy: policy, MainWindowChrome, actions } = windowFixture('pc');
+  const chrome = new MainWindowChrome();
+  chrome.attach(() => {});
+  policy.startWindowMove();
+  policy.toggleWindowSize();
+  policy.toggleWindowSize();
+  assert.deepEqual(actions, ['move', 'maximize', 'recover']);
+  const strip = page('WindowDragStrip');
+  assert.match(strip, /TouchType\.Down[\s\S]*windowPolicy\.startWindowMove\(\)/);
+  assert.match(strip, /TapGesture\(\{ count: 2 \}\)[\s\S]*windowPolicy\.toggleWindowSize\(\)/);
+  assert.match(strip, /right: this\.rightInset > 0 \? this\.rightInset : 168/);
+  chrome.detach();
+  await policy.serial;
+});
+
+test('PC route handoff keeps decor hidden, ignores old owners and restores it on final detach', async () => {
+  const {windowPolicy: policy, MainWindowChrome, events, areas, decor, drain} = windowFixture('2in1');
+  areas.cutout = [0, 0];
+  const a = new MainWindowChrome(), b = new MainWindowChrome();
+  let strip;
+  const update = (...args) => { strip = args; };
+  a.attach(update);
+  a.show();
+  assert.deepEqual(strip, [true, 154, 36]);
+  assert.equal(policy.insets().top, 8);
+  events.windowTitleButtonRectChange({width: 190, right: 8, top: 4, height: 42});
+  assert.deepEqual(strip, [true, 206, 40]);
+  assert.equal(policy.insets().top, 6);
+  b.attach(update);
+  a.hide();
+  assert.ok(policy.homeChromeActive);
+  b.hide();
+  a.show();
+  drain();
+  assert.equal(decor.includes(true), false);
+  policy.beginRemoteTitle(() => {});
+  a.hide();
+  assert.ok(policy.titleActive && !policy.homeChromeActive);
+  policy.endRemoteTitle();
+  b.show();
+  drain();
+  assert.equal(decor.includes(true), false);
+  b.detach();
+  drain();
+  assert.equal(decor.at(-1), true);
+  assert.equal(events.windowTitleButtonRectChange, undefined);
+  await policy.serial;
+});
+
+test('editing a plan from the remote desktop shows ordinary bars without losing the remote orientation', async () => {
+  assert.match(page('VirtualPlanPage'), /origin==='remote'.*this\.chrome\.keepRemoteOrientation=true/);
+  const {windowPolicy: policy, MainWindowChrome} = windowFixture('phone');
+  policy.setRemoteOrientation(2);
+  await policy.applyRemote(true);
+  const editor = new MainWindowChrome();
+  editor.keepRemoteOrientation = true;
+  editor.attach(() => {});
+  await policy.serial;
+  assert.equal(policy.wantedRemote, false);
+  editor.detach();
+  await policy.applyRemote(true);
+  assert.equal(policy.getRemoteOrientation(), 2);
+  await policy.applyRemote(false);
+  assert.equal(policy.getRemoteOrientation(), 0);
+});
+
+test('phone and tablet update both insets and system-bar colors without a PC strip', async () => {
+  for (const type of ['phone', 'tablet']) {
+    const {windowPolicy: policy, MainWindowChrome, events, storage, areas, theme, painted, decor} = windowFixture(type);
+    new MainWindowChrome().attach(active => assert.equal(active, false));
+    await policy.serial;
+    assert.equal(storage.uuSafeTop, 50);
+    assert.equal(storage.uuSafeBottom, 32);
+    areas.cutout = [0, 0];
+    areas.indicator = [0, 64];
+    events.avoidAreaChange();
+    assert.equal(storage.uuSafeTop, 44);
+    assert.equal(storage.uuSafeBottom, 40);
+    for (const mode of ['base', 'dark']) {
+      Object.assign(theme, colors(mode));
+      await policy.refreshSystemBars();
+      const bars = painted.at(-1);
+      for (const bar of ['statusBar', 'navigationBar']) {
+        assert.equal(bars[bar + 'Color'], '#ff' + theme.ui_background.slice(1));
+        assert.equal(bars[bar + 'ContentColor'], '#ff' + theme.ui_text.slice(1));
+      }
+    }
+    assert.deepEqual(decor, []);
+  }
+});
+
 test('page scroll containers hide overlay bars without disabling scrolling', () => {
   const counts = { Scroll: 0, List: 0, UiPageHeader: 0 };
   for (const view of views) {
@@ -260,6 +455,25 @@ test('history distinguishes records-only and local file deletion and rejects a s
   assert.deepEqual(events, [[2, false], [3, true]]);
   assert.match(history, /builder: UiThemeDialog/);
   assert.doesNotMatch(history, /confirmClear\(|#66000000/);
+});
+
+test('plan actions keep an 8vp gap between buttons and wrapped lines', () => {
+  const plan = page('VirtualPlanPage');
+  const groups = componentChains(plan).filter(c => c.name === 'Flex')
+    .map(c => plan.slice(c.start, c.end + 1));
+  const more = groups.find(group => group.includes("'virtualCopy-'"));
+  assert.ok(more, 'expanded local plan menu');
+  for (const action of ['Copy', 'Update', 'Inspect', 'Export', 'Delete', 'MoreClose']) {
+    assert.ok(more.includes("'virtual" + action + "-'"), action);
+  }
+  for (const marker of ["'virtualCopy-'", "'virtualUse-'", "'virtualDownload-'", "'virtualDraftSave'", 'this.paletteItem(']) {
+    assert.match(groups.find(group => group.includes(marker)) || '', /^Flex\(PLAN_ACTIONS\)/, marker);
+  }
+  const options = plan.slice(plan.indexOf('const PLAN_ACTIONS:'), plan.indexOf('@Entry'));
+  assert.match(options, /wrap:\s*FlexWrap\.Wrap\b/);
+  assert.match(options, /justifyContent:\s*FlexAlign\.Start\b/);
+  assert.match(options, /space:\s*\{\s*main:\s*LengthMetrics\.vp\(UiSpace\.gapSm\),\s*cross:\s*LengthMetrics\.vp\(UiSpace\.gapSm\)\s*\}/);
+  assert.doesNotMatch(plan.slice(plan.indexOf('private paletteItem('), plan.indexOf('private addPalette(')), /\.margin\(/);
 });
 
 test('destructive actions have a dedicated tone in the page and confirmation', () => {
@@ -436,6 +650,38 @@ test('portrait library tabs keep the 52 vp capsule clear of navigation indicator
   assert.match(policy, /setOrCreate\('uuSafeBottom',value.insets.bottom\)/);
 });
 
+test('adaptive tabs and assistance inputs keep their unique IDs across layouts', () => {
+  for (const [name, expected] of [['LibraryTabs', ['libraryTabs']], ['Assistance', ['assistancePartnerId', 'assistanceCode']]]) {
+    const source = page(name);
+    const ids = [...source.matchAll(/\.id\(\s*(['"])([^'"]+)\1\s*\)/g)].map(m => m[2]);
+    assert.equal(new Set(ids).size, ids.length, name);
+    for (const id of expected) assert.ok(ids.includes(id), id);
+  }
+  const assistance = page('Assistance');
+  assert.equal(assistance.match(/TextInput\(.*?\.height\(this\.compact\(\)\?44:undefined\)/g)?.length, 2);
+  assert.match(assistance, /\.type\(InputType\.Password\).*\.id\('assistanceCode'\)\.accessibilityText\('临时验证码'\)/);
+  const terminal = page('RemoteTerminalPanel');
+  assert.match(terminal, /\.id\('terminalStandaloneInput'\)/);
+  assert.match(terminal, /requestFocus\('terminalStandaloneInput'\)/);
+  assert.doesNotMatch(terminal, /\.key\('terminalStandaloneInput'\)/);
+});
+
+test('all devices reserve one centered row for the name, HarmonyOS symbol, label and current badge', () => {
+  const row = page('Devices').split('  allDeviceRow(')[1].split('  allDeviceSection(')[0];
+  const components = componentChains(row);
+  const rows = components.filter(c => c.name === 'Row');
+  const [outer, inline] = rows;
+  assert.equal(rows.length, 2);
+  assert.equal(attribute(outer, 'constraintSize'), '{minHeight:58}');
+  assert.equal(attribute(inline, 'alignItems'), 'VerticalAlign.Center');
+  assert.equal(attribute(inline, 'layoutWeight'), '1');
+  const line = row.slice(inline.start, inline.end);
+  assert.match(line, /Text\(card\.name\)[\s\S]*\.textOverflow\(\{overflow:TextOverflow\.Ellipsis\}\)\.flexShrink\(1\)[\s\S]*if\(card\.platformLabel==='HarmonyOS'\)[\s\S]*SymbolGlyph\(\$r\('sys\.symbol\.HarmonyOS'\)\)[\s\S]*Text\(card\.platformLabel\)/);
+  assert.match(row.slice(inline.end, outer.end), /if\(card\.current\)[\s\S]*Text\('本机'\)[\s\S]*sys\.symbol\.chevron_right/);
+  assert.doesNotMatch(row, /Column\(|\.platformLine\(/);
+  for (const text of components.filter(c => c.name === 'Text')) assert.equal(attribute(text, 'maxLines'), '1');
+});
+
 test('all devices use system symbols, only confirmed tablets use pad', () => {
   const devices = page('Devices');
   assert.doesNotMatch(devices, /device_mobile|device_display/);
@@ -472,7 +718,8 @@ test('leave seals input and the renderer before back, keeps the acknowledged roo
   assert.match(page('MultiVideoClient'), /seal\(\): void \{[\s\S]*this.revision\+\+;[\s\S]*hardStopVideoSlot\(renderer.slot, renderer.generation\)/);
   for (const name of ['Devices','Assistance','TerminalHub']) {
     const target = page(name);
-    assert.match(target, /onPageShow\(\):\s*void\s*\{[\s\S]*?windowPolicy.applyRemote\(false\)/);
+    assert.match(target, /onPageShow\(\):\s*void\s*\{\s*this\.chrome\.show\(\)/);
+    assert.match(page('MainWindowChrome'), /show\(\): void \{[\s\S]*windowPolicy\.applyRemote\(false, this\.keepRemoteOrientation\)/);
     assert.match(target, /正在断开连接/);
     assert.match(target, /session.monitorState/);
   }

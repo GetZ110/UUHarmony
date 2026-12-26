@@ -1,3 +1,4 @@
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { pcPlatform } from '../pc/PcHostModel';
@@ -13,6 +14,9 @@ import { DownloadResult, GITHUB_REPO_URL, STORE_DETAIL_URL, UpdateChannel, Updat
 @Entry
 @Component
 struct AppSettings {
+  private chrome: MainWindowChrome = new MainWindowChrome();
+  onPageShow(): void { this.chrome.show(); }
+  onPageHide(): void { this.chrome.hide(); }
   @State private page:string='home';
   @State private appearance:number=appAppearance.value();
   @State private codec:number=0;
@@ -150,7 +154,16 @@ struct AppSettings {
       .padding({left:UiSpace.panel,right:UiSpace.panel,top:10,bottom:10})
       .backgroundColor(Color.Transparent).accessibilityText(title).onClick(action)
   }
-  build(){
+  build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody(){
     Column({space:UiSpace.pageInset}){
       UiPageHeader({
         title: this.pageTitle(),
@@ -253,6 +266,6 @@ struct AppSettings {
           }.width('100%')
         }
       }.width('100%').constraintSize(UiPageScaffold.content(this.page==='about'||this.page==='update'?600:undefined))}.layoutWeight(1).width('100%').align(UiPageScaffold.scrollAlign).scrollBar(BarState.Off)
-    }.width('100%').height('100%').padding(UiPageScaffold.padding(this.safeTop,this.safeBottom)).backgroundColor(UiColor.background).expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
+    }.width('100%').layoutWeight(1).padding(UiPageScaffold.padding(this.safeTop,this.safeBottom)).backgroundColor(UiColor.background)
   }
 }

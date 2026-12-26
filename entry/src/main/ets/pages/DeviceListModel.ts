@@ -21,6 +21,7 @@ export interface DeviceCard {
   controlLabel: string;
   participantToken: string;
   platformLabel: string;
+  windowsProtocol: boolean;
   category: string;
   tablet: boolean;
   current: boolean;
@@ -45,6 +46,20 @@ export function devicePresence(row: DeviceRow): string {
   if (row.fields['status'] === 'DISCONNECTED') { return 'offline'; }
   return 'unknown';
 }
+function harmonySystem(value: string | number | boolean): boolean {
+  return typeof value === 'string' && /^(harmonyos|openharmony|ohos)(?:$|[\s-])/i.test(value.trim());
+}
+function platformLabel(row: DeviceRow, harmony: boolean): string {
+  const platform = row.fields['platform'];
+  if (row.fields['previousMobile'] === true) { return '历史本机手机或平板'; }
+  if (harmony) { return 'HarmonyOS'; }
+  if (platform === 1) { return 'Windows'; }
+  if (platform === 4) { return 'Mac 电脑'; }
+  if (platform === 2) { return '安卓手机或平板'; }
+  if (platform === 3) { return 'iPhone 或 iPad'; }
+  if (platform === 5) { return '电视'; }
+  return '设备类型未知';
+}
 function recordLabel(row: DeviceRow, rows: DeviceRow[]): string {
   if (!rows.some((other: DeviceRow) => other.key !== row.key && deviceName(other) === deviceName(row))) { return ''; }
   let length: number = 8;
@@ -56,10 +71,21 @@ export function deviceCards(rows: DeviceRow[], stale: boolean, checkingEndedDevi
   for (const row of rows) {
     if (!/^[a-f0-9]{64}$/.test(row.key) || cards.some((card: DeviceCard) => card.key === row.key)) { continue; }
     const presence: string = devicePresence(row);
-    const platform=row.fields['platform'];
-    const windows:boolean=platform===1;
-    const category:string=row.fields['localMobile']===true?'mobile':platform===1||platform===4?'computer':platform===2||platform===3?'mobile':'unknown';
-    const platformLabel:string=row.fields['previousMobile']===true?'历史本机手机或平板':row.fields['localMobile']===true?(row.fields['localDeviceType']==='tablet'?'本机平板':'本机手机'):platform===1?'Windows':platform===4?'Mac 电脑':platform===2?'安卓手机或平板':platform===3?'iPhone 或 iPad':platform===5?'电视':'设备类型未知';
+    // Rust marks this UUHarmony installation by device_id. Names and models are not OS evidence.
+    // controller_platform in the connection header is separate from the device list's platform.
+    const platform = row.fields['platform'];
+    const harmony = row.current || harmonySystem(row.fields['os']) || harmonySystem(platform);
+    const kind = row.fields['localDeviceType'] || row.fields['device_type'];
+    const localMobile = row.fields['localMobile'] === true;
+    // HarmonyOS mobile registration can return a non-desktop platform without a device_type
+    // (rust/src/local_device.rs). Require OS evidence for remote rows, never a platform ID alone.
+    const harmonyMobile = !kind && harmonySystem(row.fields['os']) && typeof platform === 'number' &&
+      Number.isInteger(platform) && platform > 0 && platform !== 1 && platform !== 4;
+    const mobile = platform === 2 || platform === 3 || harmonyMobile || (harmony && (kind === 'phone' || kind === 'tablet'));
+    const category = localMobile ? 'mobile' : platform === 1 || platform === 4 ? 'computer' : mobile ? 'mobile' : 'unknown';
+    // Keep the existing Windows-compatible desktop controls independent of the displayed OS.
+    const windows = platform === 1;
+    const windowsProtocol = windows && !localMobile && row.fields['previousMobile'] !== true;
     const connectable: boolean = !row.current && row.fields['previousMobile']!==true && windows && presence === 'online';
     let statusLabel: string = presence === 'online' ? '在线' : presence === 'offline' ? '离线' : '状态未知';
     const participants = row.participants;
@@ -72,7 +98,7 @@ export function deviceCards(rows: DeviceRow[], stale: boolean, checkingEndedDevi
       { state: 'active', label: '被控中 · 控制端：' + participants.map((name: string) => name.trim() || '名称未知').join('、') };
     const participantToken = control.state === 'active' && typeof row.participantToken === 'string' ? row.participantToken : '';
     cards.push({ key: row.key, controlState: control.state, controlLabel: control.label, participantToken: participantToken, name: deviceName(row), recordLabel: recordLabel(row, rows), wallpaperRevision: typeof row.wallpaperRevision === 'string' && /^[a-f0-9]{64}$/.test(row.wallpaperRevision) ? row.wallpaperRevision : '', wallpaperState: typeof row.wallpaperState==='string'?row.wallpaperState:'none', presence: presence,
-      statusLabel: statusLabel, platformLabel: platformLabel, category:category, tablet:row.fields['localDeviceType']==='tablet', current: row.current,
+      statusLabel: statusLabel, platformLabel: platformLabel(row, harmony), windowsProtocol: windowsProtocol, category:category, tablet:kind==='tablet', current: row.current,
       connectable: connectable, actionLabel: row.current ? '本机身份，无需连接' : !windows ? '暂不支持此设备' : presence === 'offline' ? '设备离线' : presence === 'unknown' ? '等待状态确认' : '进入远程桌面',
       rank: row.current ? 4 : presence === 'online' ? (windows ? 0 : 1) : presence === 'unknown' ? 2 : 3 });
   }

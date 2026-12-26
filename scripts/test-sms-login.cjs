@@ -141,7 +141,7 @@ test('a completed SMS login waits for a fresh own-device list', () => {
 });
 
 test('background and cancel drop the sensitive input', () => {
-  assert.match(indexPage, /onPageHide\(\):void\{this\.visible=false;this\.clearSmsInputs\(\);\}/);
+  assert.match(indexPage, /onPageHide\(\):void\{this\.chrome\.hide\(\);this\.visible=false;this\.clearSmsInputs\(\);\}/);
   assert.match(indexPage, /aboutToDisappear\(\):void \{[^\n]*clearSmsInputs\(\);/);
   assert.match(indexPage, /private clearSmsInputs\(\):void \{this\.smsPhone='';this\.smsCode='';\}/);
   assert.match(indexPage, /private async switchToQr\(\):Promise<void> \{this\.clearSmsInputs\(\);/);

@@ -98,7 +98,7 @@ test('PC host separates waiting-for-viewer from real share activity', () => {
 // Exercise the actual page controller against a router that rejects all writes
 // to the original account, including accidental QR/SMS fallback.
 test('directed QR, SMS, cancellation and return stay on the requested slot', async () => {
-  const pageCode = page('Index.ets').split('  build(){')[0]
+  const pageCode = page('Index.ets').split(/  build\(\)\s*\{/)[0]
     .replace(/^import .*$/gm,'').replace(/@Entry|@Component|@State|@StorageLink\([^)]+\)/g, '')
     .replace('struct Index', 'class Index') + '\n}\nIndex';
   for (const slot of [0,1]) {
@@ -113,7 +113,7 @@ test('directed QR, SMS, cancellation and return stay on the requested slot', asy
     const client = { observeLogin(t,fn){assert.equal(t,target);return t.observe(fn);}, activeSlot:()=>1-slot, slotClient(id){assert.equal(id,slot);return target;} };
     const accounts = { async completeLogin(id){assert.equal(id,slot);calls.push('complete');return 'ok';} };
     const Index = vm.runInNewContext(stripTypeScriptTypes(pageCode), {
-      deviceInfo:{deviceType:'2in1'}, Scroller:class {}, windowPolicy:{applyRemote(){}},
+      deviceInfo:{deviceType:'2in1'}, Scroller:class {}, MainWindowChrome:class { show(){} hide(){} },
       emptyView:()=>view, smsDeadline:()=>0, takeLoginSlot:()=>slot, client, accounts,
       setInterval:()=>1, clearInterval(){},
     });

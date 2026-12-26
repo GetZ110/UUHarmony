@@ -3,7 +3,7 @@ import { virtualSelection } from '../pages/VirtualPlanSelection';
 import { AuthView } from '../pages/AuthClient';
 import { accountMeta } from '../pages/AccountMeta';
 import { initializeDataOwner } from '../pages/AccountDataScope';
-import { UIAbility, Configuration, ConfigurationConstant, wantAgent } from '@kit.AbilityKit';
+import { UIAbility, Configuration, wantAgent } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
@@ -121,6 +121,7 @@ export default class EntryAbility extends UIAbility {
       session.resumeMobileDesktop(client.resume());
       return;
     }
+    pcHost.onForeground();
     session.setForeground(true,false);
     this.syncKeepAlive();
     AppStorage.setOrCreate('uuRecordingPermissionRevision',(AppStorage.get<number>('uuRecordingPermissionRevision') ?? 0)+1);

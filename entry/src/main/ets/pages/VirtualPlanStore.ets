@@ -3,7 +3,6 @@ import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { VirtualPlan } from './VirtualKeyModel';
-import { validateVirtualPlan } from './VirtualPlanValidation';
 import { publicVirtualPlan } from './PublicVirtualPlan';
 import { upgradeKnownVirtualPlan, planHasUserChanges } from './VirtualPlanUpgrade';
 interface SelectionRecord {id:string;}

@@ -110,7 +110,9 @@ test('RemoteDesktop wires the transparent paste proxy TextInput', () => {
   assert.ok(source.includes('pastePrefersRemote'), 'proxy must honor a newer Windows clipboard');
 });
 
-test('module.json5 keeps no READ_PASTEBOARD ACL', () => {
-  const manifest = fs.readFileSync(path.join(__dirname, '../entry/src/main/module.json5'), 'utf8');
-  assert.equal(manifest.includes('READ_PASTEBOARD'), false);
+test('module.json5 requests only the six public permissions', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '../entry/src/main/module.json5'), 'utf8'));
+  const names = manifest.module.requestPermissions.map(item => item.name).sort();
+  assert.deepEqual(names, ['WINDOW_TOPMOST', 'INTERNET', 'GET_NETWORK_INFO', 'MICROPHONE',
+    'READ_WRITE_DOWNLOAD_DIRECTORY', 'FILE_ACCESS_PERSIST'].map(name => 'ohos.permission.' + name).sort());
 });

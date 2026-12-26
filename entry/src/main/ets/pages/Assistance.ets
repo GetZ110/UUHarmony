@@ -1,19 +1,21 @@
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { AppNavigation } from '../pc/AppNavigation';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { phoneLandscape, compactPhoneLayout } from './DeviceLayoutModel';
 import { LibraryTabs } from './LibraryTabs';
 import { libraryTabState } from './LibraryTabState';
-import { windowPolicy } from './WindowPolicy';
 import { client } from './AuthClient';
 import { session } from './SessionClient';
 import { RemoteRoute } from './RemoteRoute';
 import { pcHost } from '../pc/PcHostService';
 import { sameAssistDeviceId } from '../pc/PcHostModel';
-import { UiColor, UiFont, UiSpace, UiActionButton, UiSecondaryButton, UiNotice, UiPageScaffold } from './UiFoundation';
+import { UiColor, UiFont, UiSpace, UiActionButton, UiNotice, UiPageScaffold } from './UiFoundation';
 import { showUiThemeDialog } from './UiThemeDialog';
 @Entry
 @Component
 struct Assistance {
+  private chrome: MainWindowChrome = new MainWindowChrome();
+  onPageHide(): void { this.chrome.hide(); }
   @State private partnerId:string='';
   @State private code:string='';
   @State private message:string='';
@@ -33,8 +35,8 @@ struct Assistance {
     this.offSession=session.monitorState((blocked:boolean)=>{this.sessionBlocked=blocked;this.sessionClosing=session.isClosing;});
   }
   onPageShow():void {
+    this.chrome.show();
     this.leaving=false;this.sessionClosing=session.isClosing;this.sessionBlocked=session.busy||session.isClosing;
-    windowPolicy.applyRemote(false);
   }
   private navigate(tab:string):void {
     if(tab==='assistance'){return;}
@@ -56,6 +58,15 @@ struct Assistance {
     }}]});
   }
   build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody() {
     Row({space:this.sideNavigation()?8:20}) {
       if(!pcHost.supported&&this.sideNavigation()){LibraryTabs({selected:'assistance',vertical:true,onSelect:(tab:string)=>this.navigate(tab)})}
       if(pcHost.supported&&this.windowWidth>=840){AppNavigation({selected:'assistance',wide:true,onSelect:(page:string)=>this.navigate(page)})}
@@ -65,8 +76,8 @@ struct Assistance {
       Scroll(){
         Column({space:this.compact()?UiSpace.gapSm:UiSpace.card}) {
           Text('输入对方提供的设备 ID 和临时验证码。').fontSize(this.compact()?UiFont.caption:UiFont.body).fontColor(UiColor.secondary).width('100%')
-          if(this.compact()){TextInput({text:this.partnerId,placeholder:'对方设备 ID'}).height(44).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).maxLength(256).onChange((value:string)=>{this.partnerId=value;}).id('assistancePartnerId').accessibilityText('对方设备 ID')}else{TextInput({text:this.partnerId,placeholder:'对方设备 ID'}).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).maxLength(256).onChange((value:string)=>{this.partnerId=value;}).id('assistancePartnerId').accessibilityText('对方设备 ID')}
-          if(this.compact()){TextInput({text:this.code,placeholder:'临时验证码'}).height(44).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).type(InputType.Password).maxLength(1024).onChange((value:string)=>{this.code=value;}).id('assistanceCode').accessibilityText('临时验证码')}else{TextInput({text:this.code,placeholder:'临时验证码'}).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).type(InputType.Password).maxLength(1024).onChange((value:string)=>{this.code=value;}).id('assistanceCode').accessibilityText('临时验证码')}
+          TextInput({text:this.partnerId,placeholder:'对方设备 ID'}).height(this.compact()?44:undefined).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).maxLength(256).onChange((value:string)=>{this.partnerId=value;}).id('assistancePartnerId').accessibilityText('对方设备 ID')
+          TextInput({text:this.code,placeholder:'临时验证码'}).height(this.compact()?44:undefined).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).type(InputType.Password).maxLength(1024).onChange((value:string)=>{this.code=value;}).id('assistanceCode').accessibilityText('临时验证码')
           if(this.sessionClosing){UiNotice({text:'正在断开连接，完成后即可再次协助。'})}
           else if(this.message){UiNotice({text:this.message})}
           UiActionButton({label:'发起远程协助',available:this.partnerId.trim().length>0&&this.code.trim().length>0&&!this.sessionBlocked,onAction:()=>this.connect()}).id('assistanceConnect')
@@ -78,9 +89,7 @@ struct Assistance {
           .width('100%').margin({top:this.floatingTabs()?UiSpace.gapSm:0})
       }
     }.layoutWeight(1).height('100%')
-    }.width('100%').height('100%').padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,
+    }.width('100%').layoutWeight(1).padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,
       this.compact()?UiSpace.compactPage:UiSpace.page,this.compact()?4:UiSpace.gap,this.floatingTabs()?0:(this.compact()?2:4))).backgroundColor(UiColor.background)
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM],[LayoutSafeAreaEdge.TOP,LayoutSafeAreaEdge.BOTTOM])
-      .expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
   }
 }

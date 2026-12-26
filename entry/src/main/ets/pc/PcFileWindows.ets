@@ -54,7 +54,7 @@ class PcFileWindows {
           minHeight: Math.min(height, Math.round(460 * density)), maxWidth: displayInfo.width, maxHeight: displayInfo.height });
         await child.resize(width, height);
       } catch (_) {}
-      await child.loadContent('pages/PcFileWindow');
+      await child.setUIContent('pages/PcFileWindow');
       if (revision === this.revision) { await child.showWindow(); }
     } catch (error) {
       if (this.child === child) { this.child = undefined; this.route = undefined; }

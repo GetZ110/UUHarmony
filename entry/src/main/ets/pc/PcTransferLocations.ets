@@ -62,6 +62,7 @@ export async function chooseTransferFolder(context: common.UIAbilityContext, wri
 export async function configuredReceiveFolder(context: common.UIAbilityContext, request: boolean): Promise<string> {
   const receive = transferLocations(context).receive;
   if (!receive) { return pcDownloadFolder(context, request); }
+  if (!receive.startsWith('file://') || !canIUse(FOLDER_AUTH)) { return ''; }
   await activateTransferFolder(receive, true);
   return receive;
 }

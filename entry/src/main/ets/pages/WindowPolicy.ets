@@ -15,6 +15,17 @@ export class WindowPolicy {
   private main:window.Window|undefined=undefined;
   private remoteClose:(()=>void)|undefined=undefined;
   private titleActive:boolean=false;
+  private homeChromeActive:boolean=false;
+  private homeOwner:number=0;
+  private homeSerial:number=0;
+  private homeOldVisible:boolean=true;
+  private homeRight:number=0;
+  private homeHeight:number=40;
+  private homeButtonsBottom:number=48;
+  private decorRestoreTimer:number=-1;
+  private homeObserver:((active:boolean,right:number,height:number)=>void)|undefined=undefined;
+  private homeEpoch:number=0;
+  private homeListener:((value:window.TitleButtonRect)=>void)|undefined=undefined;
   private titleOldVisible:boolean=true;
   private titleOldHeight:number=0;
   private titleOldButtonStyle:window.DecorButtonStyle|undefined=undefined;
@@ -70,7 +81,15 @@ export class WindowPolicy {
       // Ordinary resize and a phone rotating retain the same short edge and do not enqueue it.
       if(before!==this.orientation()){this.queuePolicy();}
     };
-    this.statusChanged=(value:window.WindowStatusType)=>{if(run!==this.generation){return;}const changed=this.status!==value;this.status=value;if(changed&&this.titleActive){if(value!==window.WindowStatusType.MAXIMIZE&&value!==window.WindowStatusType.FULL_SCREEN){try{this.main?.setWindowDecorVisible(false);}catch(_){}this.scheduleTitleReassert();}}this.publishSnapshot();if(changed){this.queuePolicy();}};
+    this.statusChanged=(value:window.WindowStatusType)=>{
+      if(run!==this.generation){return;}
+      const changed=this.status!==value;this.status=value;
+      if(changed&&this.titleActive){if(value!==window.WindowStatusType.MAXIMIZE&&value!==window.WindowStatusType.FULL_SCREEN){try{this.main?.setWindowDecorVisible(false);}catch(_){}this.scheduleTitleReassert();}}
+      if(changed&&this.homeChromeActive){
+        try{this.main?.setWindowDecorVisible(false);if(this.main){this.updateHomeRect(this.main.getTitleButtonRect());}}catch(_){}
+      }
+      this.publishSnapshot();if(changed){this.queuePolicy();}
+    };
     this.densityChanged=(value:number)=>{if(run!==this.generation){return;}const before=this.orientation();if(value>0){this.fallbackDensity=value;}this.publishSnapshot();if(before!==this.orientation()){this.queuePolicy();}};
     this.keyboardChanged=(value:number)=>{if(run!==this.generation){return;}this.keyboardPixels=Math.max(0,value);this.publishSnapshot();};
     try{this.main?.on('avoidAreaChange',this.avoidChanged);}catch(_){}
@@ -175,6 +194,10 @@ export class WindowPolicy {
         result.bottom=Math.max(result.bottom,this.vp(area.bottomRect.height)+8);
       }}catch(_){}
     }
+    // The blank PC strip already occupies this much of the top inset.
+    if(this.homeChromeActive&&!this.wantedRemote){
+      result.top=Math.max(0,Math.max(result.top,this.homeButtonsBottom)-this.homeHeight);
+    }
     return result;
   }
   private publishSnapshot():void {
@@ -185,6 +208,11 @@ export class WindowPolicy {
     this.observers.forEach((listener:(value:WindowSnapshot)=>void)=>{try{listener(this.snapshot());}catch(_){hilog.warn(0x0303,'UUP0UI','window_observer_failed');}});
   }
   private unbind():void {
+    if(this.homeChromeActive){this.endHomeChrome(this.homeOwner);}
+    if(this.decorRestoreTimer>=0){
+      clearTimeout(this.decorRestoreTimer);this.decorRestoreTimer=-1;
+      try{this.main?.setWindowDecorVisible(true);}catch(_){}
+    }
     if(this.avoidChanged){try{this.main?.off('avoidAreaChange',this.avoidChanged);}catch(_){}}
     if(this.sizeChanged){try{this.main?.off('windowSizeChange',this.sizeChanged);}catch(_){}}
     if(this.statusChanged){try{this.main?.off('windowStatusChange',this.statusChanged);}catch(_){}}
@@ -228,6 +256,87 @@ export class WindowPolicy {
       this.titleReassertTimers.push(timer);
     }
   }
+  // A route may hide before its successor shows. Transfer the original decor
+  // visibility across that gap without briefly rendering a second title bar.
+  private takeDecorVisibility(current:window.Window):boolean {
+    if(this.decorRestoreTimer<0){
+      try{return current.getWindowDecorVisible();}catch(_){return true;}
+    }
+    clearTimeout(this.decorRestoreTimer);this.decorRestoreTimer=-1;
+    return true;
+  }
+  private restoreDecor(current:window.Window,visible:boolean):void {
+    if(!visible||!this.publishGlobal){try{current.setWindowDecorVisible(visible);}catch(_){}return;}
+    this.decorRestoreTimer=setTimeout(()=>{
+      this.decorRestoreTimer=-1;
+      if(this.main!==current||this.homeChromeActive||this.titleActive){return;}
+      try{current.setWindowDecorVisible(true);}catch(_){}
+    },350);
+  }
+  // Home/main-frame immersive chrome: hide the system decor, keep the window
+  // buttons' inset, and let the page render its own draggable top strip.
+  beginHomeChrome(observer:(active:boolean,right:number,height:number)=>void):number {
+    const current=this.main;
+    if(!current||!['pc','2in1'].includes(deviceInfo.deviceType)){observer(false,0,40);return 0;}
+    this.cancelTitleRetry();
+    if(this.titleActive){this.endRemoteTitle();}
+    this.homeObserver=observer;
+    if(this.homeChromeActive){this.homeOwner=++this.homeSerial;observer(true,this.homeRight||168,this.homeHeight);return this.homeOwner;}
+    this.homeOldVisible=this.takeDecorVisibility(current);
+    this.homeChromeActive=true;
+    this.homeOwner=++this.homeSerial;
+    try{current.setWindowTitleMoveEnabled(false);current.setWindowDecorVisible(false);}catch(_){
+      this.endHomeChrome(this.homeOwner);observer(false,0,40);return 0;
+    }
+    this.homeRight=Math.max(this.homeRight,168);
+    const epoch=++this.homeEpoch;
+    try{
+      this.homeListener=(rect:window.TitleButtonRect)=>{if(this.main===current&&this.homeEpoch===epoch){this.updateHomeRect(rect);}};
+      current.on('windowTitleButtonRectChange',this.homeListener);
+      this.updateHomeRect(current.getTitleButtonRect());
+    }catch(_){}
+    observer(true,this.homeRight||168,this.homeHeight);
+    this.publishSnapshot();
+    return this.homeOwner;
+  }
+  private updateHomeRect(rect:window.TitleButtonRect):void {
+    if(!this.homeChromeActive){return;}
+    const width=this.vp(this.pixelWidth);
+    if(!Number.isFinite(rect.width)||!Number.isFinite(rect.right)||!Number.isFinite(rect.top)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0||rect.right<0||rect.top<0||rect.top+rect.height>48||(width>0&&rect.width+rect.right>width)){
+      this.homeRight=Math.max(this.homeRight,168);this.notifyHome();return;
+    }
+    this.homeRight=Math.ceil(rect.width+rect.right+8);
+    this.homeButtonsBottom=Math.ceil(rect.top+rect.height);
+    // Match the original non-immersive title bar instead of adding extra space.
+    this.homeHeight=Math.max(36,Math.min(40,Math.ceil(rect.height)));
+    this.notifyHome();
+  }
+  private notifyHome():void {
+    this.homeObserver?.(true,this.homeRight||168,this.homeHeight);
+    this.publishSnapshot();
+  }
+  endHomeChrome(owner:number):void {
+    if(!this.homeChromeActive||owner!==this.homeOwner){return;}
+    this.homeChromeActive=false;this.homeOwner=0;this.homeEpoch++;this.homeObserver=undefined;
+    const current=this.main;
+    if(this.homeListener){try{current?.off('windowTitleButtonRectChange',this.homeListener);}catch(_){}this.homeListener=undefined;}
+    if(current&&!this.titleActive){
+      try{current.setWindowTitleMoveEnabled(true);}catch(_){}
+      this.restoreDecor(current,this.homeOldVisible);
+    }
+    this.homeRight=0;this.homeHeight=40;this.homeButtonsBottom=48;
+  }
+  startWindowMove():void {if(!this.main){return;}try{this.main.startMoving().catch(()=>{});}catch(_){}}
+  toggleWindowSize():void {
+    const current=this.main;
+    if(!current||!this.homeChromeActive){return;}
+    try{
+      const status=current.getWindowStatus();
+      const restore=status===window.WindowStatusType.MAXIMIZE||status===window.WindowStatusType.FULL_SCREEN;
+      const action=restore?current.recover():current.maximize(window.MaximizePresentation.EXIT_IMMERSIVE);
+      action.catch(()=>{});
+    }catch(_){}
+  }
   beginScopedRemoteTitle(observer:(active:boolean,right:number)=>void):void {
     this.cancelTitleRetry();const run=++this.titleRetryEpoch;let attempts=0;
     const attempt=()=>{if(run!==this.titleRetryEpoch){return;}attempts++;this.beginRemoteTitle((active:boolean,right:number)=>{
@@ -238,9 +347,10 @@ export class WindowPolicy {
   }
   cancelTitleRetry():void {this.titleRetryEpoch++;if(this.titleRetryTimer>=0){clearTimeout(this.titleRetryTimer);this.titleRetryTimer=-1;}}
   beginRemoteTitle(observer:(active:boolean,right:number)=>void):void {
+    if(this.homeChromeActive){this.endHomeChrome(this.homeOwner);}
     this.endRemoteTitle();this.titleObserver=observer;
     const current=this.main;if(!current||!['pc','2in1'].includes(deviceInfo.deviceType)){hilog.info(0x0303,'UUTitle','stage=0 global=%{public}d code=0 inset=0',this.publishGlobal?1:0);observer(false,0);return;}
-    try{this.titleOldVisible=current.getWindowDecorVisible();this.titleOldHeight=current.getWindowDecorHeight();this.titleOldButtonStyle=current.getDecorButtonStyle();}catch(error){hilog.warn(0x0303,'UUTitle','stage=1 global=%{public}d code=%{public}d inset=0',this.publishGlobal?1:0,(error as BusinessError).code||0);this.titleObserver=undefined;observer(false,0);return;}
+    try{this.titleOldHeight=current.getWindowDecorHeight();this.titleOldButtonStyle=current.getDecorButtonStyle();this.titleOldVisible=this.takeDecorVisibility(current);}catch(error){hilog.warn(0x0303,'UUTitle','stage=1 global=%{public}d code=%{public}d inset=0',this.publishGlobal?1:0,(error as BusinessError).code||0);this.titleObserver=undefined;observer(false,0);return;}
     let substage=0;try{
       this.titleActive=true;substage=1;current.setWindowDecorHeight(48);substage=2;current.setWindowTitleMoveEnabled(false);substage=3;current.setDecorButtonStyle({colorMode:this.captionMode()});substage=4;current.setWindowDecorVisible(false);
       const epoch=++this.titleEpoch;this.titleListener=(rect:window.TitleButtonRect)=>{if(this.main===current&&this.titleEpoch===epoch){this.updateTitleRect(rect);}};
@@ -253,7 +363,7 @@ export class WindowPolicy {
     const current=this.main;const observer=this.titleObserver;this.titleObserver=undefined;
     const wasActive=this.titleActive;this.titleActive=false;
     if(this.titleListener){try{current?.off('windowTitleButtonRectChange',this.titleListener);}catch(_){}this.titleListener=undefined;}
-    if(wasActive&&current){try{current.setWindowTitleMoveEnabled(true);}catch(_){}try{if(this.titleOldButtonStyle){current.setDecorButtonStyle(this.titleOldButtonStyle);}}catch(_){}try{if(this.titleOldHeight>=37&&this.titleOldHeight<=112){current.setWindowDecorHeight(this.titleOldHeight);}}catch(_){}try{current.setWindowDecorVisible(this.titleOldVisible);}catch(_){}}
+    if(wasActive&&current){try{current.setWindowTitleMoveEnabled(true);}catch(_){}try{if(this.titleOldButtonStyle){current.setDecorButtonStyle(this.titleOldButtonStyle);}}catch(_){}try{if(this.titleOldHeight>=37&&this.titleOldHeight<=112){current.setWindowDecorHeight(this.titleOldHeight);}}catch(_){}this.restoreDecor(current,this.titleOldVisible);}
     this.titleOldButtonStyle=undefined;
     this.titleRight=0;observer?.(false,0);
   }
@@ -287,7 +397,7 @@ export class WindowPolicy {
     try{
       const background:string=this.terminalSurfaceOwner!==0?this.color($r('app.color.ui_terminal_background')):this.wantedRemote?(this.panelSurface?this.color($r('app.color.ui_surface')):'#FF03070D'):this.color($r('app.color.ui_background'));
       const foreground:string=this.terminalSurfaceOwner!==0?this.color($r('app.color.ui_terminal_text')):this.wantedRemote&&!this.panelSurface?'#FFF2F5FA':this.color($r('app.color.ui_text'));
-      if(this.titleActive){try{current.setDecorButtonStyle({colorMode:this.captionMode()});}catch(_){}}
+      if(this.titleActive||this.homeChromeActive){try{current.setDecorButtonStyle({colorMode:this.captionMode()});}catch(_){}}
       current.setWindowBackgroundColor(background);
       await current.setWindowSystemBarProperties({statusBarColor:background,navigationBarColor:background,statusBarContentColor:foreground,navigationBarContentColor:foreground,enableStatusBarAnimation:false,enableNavigationBarAnimation:false});
     }catch(error){const code=(error as BusinessError).code||0;hilog.warn(0x0303,'UUP0UI','window_system_bar_colors_failed code=%{public}d',code);}
@@ -296,9 +406,9 @@ export class WindowPolicy {
     this.serial=this.serial.then(async()=>{const current=this.main;if(current){this.readWindowSize();await this.paintSystemBars(current);this.publishSnapshot();}}).catch(()=>{});
     return this.serial;
   }
-  applyRemote(remote:boolean):Promise<void>{
+  applyRemote(remote:boolean,keepRemoteOrientation:boolean=false):Promise<void>{
     this.wantedRemote=remote;
-    if(!remote){this.panelSurface=false;this.remoteOrientation=0;}
+    if(!remote){this.panelSurface=false;if(!keepRemoteOrientation){this.remoteOrientation=0;}}
     return this.queuePolicy();
   }
   private queuePolicy():Promise<void> {

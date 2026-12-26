@@ -137,7 +137,7 @@ class PcKeyboardWindows {
         });
         await child.resize(this.widthPx, height);
       } catch (_) {}
-      await child.loadContent('pages/PcKeyboardWindow');
+      await child.setUIContent('pages/PcKeyboardWindow');
       if (revision === this.revision) { await child.showWindow(); session.setSubKeyboardActive(true); }
     } catch (error) {
       session.setSubKeyboardActive(false);

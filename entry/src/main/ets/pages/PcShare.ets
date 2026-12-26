@@ -1,7 +1,7 @@
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { AuthView,emptyView } from './AuthClient';
 import { accountMeta } from './AccountMeta';
 import { accountDisplayLabel } from './MultiAccountModel';
-import { windowPolicy } from './WindowPolicy';
 import { session } from './SessionClient';
 import { UiColor, UiFont, UiSpace, UiActionButton, UiSecondaryButton, UiNotice, UiOptionRow, UiPageScaffold } from './UiFoundation';
 import { showUiThemeDialog } from './UiThemeDialog';
@@ -19,6 +19,9 @@ import { PcDeviceCover } from './PcDeviceCover';
 @Entry
 @Component
 struct PcShare {
+  private chrome: MainWindowChrome = new MainWindowChrome();
+  onPageShow(): void { this.chrome.show(); }
+  onPageHide(): void { this.chrome.hide(); }
   @State private auth:AuthView=emptyView();
   @State private share:ShareView=emptyShare();
   @State private revealCode:boolean=false;
@@ -36,7 +39,6 @@ struct PcShare {
   private offAuth:()=>void=()=>{};
   private offShare:()=>void=()=>{};
   aboutToAppear():void {
-    windowPolicy.applyRemote(false);
     if(!pcHost.supported){this.navigate('devices');return;}
     const host=pcHost.hostClient;
     this.offAuth=host.monitor((value:AuthView)=>{
@@ -208,7 +210,8 @@ struct PcShare {
               if(this.share.online&&this.share.deviceId.length>0&&value!==this.share.assistance){pcHost.setAssistance(value);}
             })
         }.width('100%')
-        Text(this.share.assistance?'仅向可信的人提供设备 ID 和临时验证码。':'开启后，可向可信的人提供临时验证码。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
+        Text(this.share.assistance?'下次共享时将自动开启。仅向可信的人提供设备 ID 和临时验证码。':'开启后，可向可信的人提供临时验证码。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
+        if(this.share.assistanceMessage){UiNotice({text:this.share.assistanceMessage,tone:'error'})}
         if(this.share.online&&this.share.deviceId.length>0&&this.share.assistance){
           Text('设备 ID：'+this.share.deviceId).fontSize(UiFont.body).fontColor(UiColor.text).width('100%').wordBreak(WordBreak.BREAK_ALL)
           if(this.revealCode){Text(this.share.code).fontSize(UiFont.title).fontWeight(FontWeight.Bold).fontColor(UiColor.primary).width('100%').wordBreak(WordBreak.BREAK_ALL).accessibilityText('临时验证码 '+this.share.code)}
@@ -235,7 +238,9 @@ struct PcShare {
       }.width('100%')
   }
   @Builder relatedSettings() {
-      PcReceivedFiles({ sharingOpen: this.share.online === true && this.share.phase !== 'stopping' })
+      PcReceivedFiles({ sharingOpen: this.share.online === true && this.share.phase !== 'stopping',
+        receiving: this.share.receiving === true, changing: this.share.receiveChanging === true,
+        message: this.share.receiveMessage || '' })
       PcDeviceCover({online: this.share.online === true})
       Column({space:UiSpace.gap}) {
         Text('远程协助').fontSize(UiFont.heading).fontWeight(FontWeight.Bold).fontColor(UiColor.text).width('100%')
@@ -264,14 +269,22 @@ struct PcShare {
     }.layoutWeight(1).width('100%').align(UiPageScaffold.scrollAlign).scrollBar(BarState.Off)
   }
   build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody() {
     Row({space:UiSpace.card}) {
       if(pcHost.supported&&this.windowWidth>=840){AppNavigation({selected:'share',wide:true,onSelect:(page:string)=>this.navigate(page)})}
       Column({space:UiSpace.pageInset}) {
         if(pcHost.supported&&this.windowWidth<840){AppNavigation({selected:'share',onSelect:(page:string)=>this.navigate(page)})}
         this.content()
       }.height('100%').layoutWeight(1)
-    }.width('100%').height('100%').padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,UiSpace.page,UiSpace.gap,0))
-      .backgroundColor(UiColor.background).ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM],[LayoutSafeAreaEdge.TOP,LayoutSafeAreaEdge.BOTTOM])
-      .expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
+    }.width('100%').layoutWeight(1).padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,UiSpace.page,UiSpace.gap,0))
+      .backgroundColor(UiColor.background)
   }
 }

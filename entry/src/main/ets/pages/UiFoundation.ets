@@ -205,6 +205,8 @@ export struct UiPageHeader {
   @Prop closeId: string = '';
   @Prop trailingText: string = '';
   @Prop trailingId: string = '';
+  @Prop statusLabel: string = '';
+  @Prop statusTone: string = 'unknown';
   @Prop backText: string = '返回';
   @Prop closeText: string = '关闭';
   onBack: () => void = () => {};
@@ -230,6 +232,9 @@ export struct UiPageHeader {
       if (this.trailingText.length > 0) {
         Text(this.trailingText).id(this.trailingId).fontSize(UiFont.caption).fontColor(UiColor.secondary)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      if (this.statusLabel.length > 0) {
+        UiStatusBadge({ label: this.statusLabel, tone: this.statusTone })
       }
       if (this.showClose) {
         Button({ type: ButtonType.Normal }) {

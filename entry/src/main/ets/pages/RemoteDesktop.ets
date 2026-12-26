@@ -34,7 +34,6 @@ import { RemoteRoute } from './RemoteRoute';
 import { MobileDesktopReturn, offerAvcRetry } from './RemoteConnectionModel';
 import { RemoteToolsRail } from './RemoteToolsRail';
 import { adjacentScreen, toolbarScreenLabel } from './RemoteToolbarModel';
-import { remoteLayout } from './RemoteLayoutModel';
 import { PcTitleLayout, pcTitleLayout } from './PcTitleLayout';
 import { ScreenRow, displayStatus, ScreenSize, DisplayModeOption, DpiOption, evaluateFollowLocalDisplay, DisplayModeRequestPayload, superScreenPending, superScreenStatus, superScreenActive } from './DisplayModel';
 import { WindowSnapshot } from './WindowPolicy';
@@ -64,6 +63,8 @@ import { logTrackpadObservation, logTrackpadShortcut } from './TrackpadDiagnosti
 import { MobileTouch, TouchPoint, TouchMode, TouchEventKind, TouchAction, TouchActionKind, TouchView } from './MobileTouch';
 
 interface TerminalReply {phase?:string;output?:string;sent?:boolean;error?:string;}
+interface SuperScreenFollow {generation:number;seq:number;inventory:number;until:number;enter:boolean;selectedBefore?:number;}
+interface SuperScreenOrigin {generation:number;original:number;target:number;}
 
 @Entry
 @Component
@@ -234,6 +235,8 @@ struct RemoteDesktop {
   @State private displayModeStatus:string='';
   @State private superScreenBusy:boolean=false;
   @State private superScreenText:string='';
+  private superScreenFollow:SuperScreenFollow|undefined=undefined;
+  private superScreenOrigin:SuperScreenOrigin|undefined=undefined;
   @State private exitPending:boolean=false;
   @State private exitConfirming:boolean=false;
   @State private preferenceHint:string='操作方式和速度会记在本机，下次连接沿用。';
@@ -1228,7 +1231,10 @@ struct RemoteDesktop {
   private monitorSelectionAvailable():boolean {
     return this.visible&&!this.exitPending&&!this.exitConfirming&&!this.screenBusy&&!this.superScreenBusy&&session.hasEstablishedVideo&&session.controlOpen&&!this.directLockFlow&&!this.lockToken&&!!this.centerView.display?.inventoryReceived&&!!this.centerView.display?.switchCommandSupported&&!this.centerView.display?.displayPending&&!superScreenPending(this.centerView.display);
   }
-  private localViewportSize():ScreenSize {return {width:vp2px(this.viewportW),height:vp2px(this.viewportH)};}
+  private localViewportSize():ScreenSize {
+    const ui=this.getUIContext();
+    return {width:ui.vp2px(this.viewportW),height:ui.vp2px(this.viewportH)};
+  }
   private displayModeAvailable():boolean {return this.controlEnabled&&!this.exitPending&&!this.screenBusy&&!this.displayModeBusy&&!this.superScreenBusy&&!superScreenPending(this.centerView.display)&&!!this.centerView.display?.inventoryReceived;}
   // Reconnect recovery: the host keeps its previous session state but the new
   // CONTROL session starts with no settings, so replay the remembered custom
@@ -1256,6 +1262,8 @@ struct RemoteDesktop {
       this.chroma=chroma;
       if(chroma===3){center.apply({kind:'chroma',value:3},'恢复 4:4:4 真彩');}
     }
+    // The regular session samples keep arriving even after the entry refresh timers expire.
+    this.followSuperScreen();
     const display=this.centerView.display;
     if(this.restoredSuperScreenGeneration!==generation&&display?.inventoryReceived&&this.displayModeAvailable()){
       const superScreen=display.screens.find((s:ScreenRow)=>s.screenType===2);
@@ -1353,12 +1361,53 @@ struct RemoteDesktop {
       const value=snapshotView(this.centerView);value.display=next;this.centerView=value;
       if(!this.superScreenBusy&&next.superScreen&&next.superScreen.state!=='pending'){
         this.superScreenText='';
+        this.followSuperScreen();
       }
     }
+  }
+  private followSuperScreen():void {
+    const follow=this.superScreenFollow;
+    if(!follow){return;}
+    const display=this.centerView.display;
+    const reply=display?.superScreen;
+    if(session.generation!==follow.generation||session.multiMode||this.exitPending||Date.now()>=follow.until||
+      (reply?.seq===follow.seq&&reply.state==='error')){
+      this.superScreenFollow=undefined;
+      return;
+    }
+    // Enter acknowledges creation, not capture. The previous screen may already be
+    // removed, so firstFrame/controlEnabled can be false until switch_screen succeeds.
+    if(!display||reply?.seq!==follow.seq||reply.enter!==follow.enter||reply.state!=='ok'||
+      display.inventoryGeneration<=follow.inventory||this.displayModeBusy||!session.appForeground||
+      !this.monitorSelectionAvailable()){return;}
+    const targets=display.screens.filter((screen:ScreenRow)=>screen.screenType===2);
+    if(!follow.enter){
+      // Leave host restoration alone unless the removed capture still blocks input
+      // and the host explicitly reports the original screen as current again.
+      if(targets.length!==0){return;}
+      this.superScreenFollow=undefined;
+      const origin=this.superScreenOrigin;
+      this.superScreenOrigin=undefined;
+      if(origin&&display.requestedScreen===origin.target&&display.inputBlocked&&display.displayError==='screen_removed'&&
+        display.currentReported===origin.original){this.switchScreen(origin.original);}
+      return;
+    }
+    if(targets.length!==1){return;}
+    this.superScreenFollow=undefined;
+    const id=targets[0].id;
+    if(display.selectedScreen===id&&!display.inputBlocked){return;}
+    console.info('[super_screen] auto_switch seq='+follow.seq+' screen='+id);
+    this.switchScreen(id,follow.selectedBefore);
   }
   private async applySuperScreen(enter:boolean):Promise<void>{
     if(this.superScreenBusy||!this.superScreenAvailable()){return;}
     const generation=session.generation;
+    const inventory=this.centerView.display?.inventoryGeneration??0;
+    const selected=this.centerView.display?.selectedScreen;
+    const origin=this.superScreenOrigin;
+    const returning=origin?.generation===generation&&origin.target===selected;
+    this.superScreenFollow=undefined;
+    if(enter){this.superScreenOrigin=undefined;}
     this.superScreenBusy=true;
     this.superScreenText=enter?'正在发送进入超级屏请求…':'正在发送退出超级屏请求…';
     try{
@@ -1367,9 +1416,14 @@ struct RemoteDesktop {
       if(!this.visible||session.generation!==generation){return;}
       if(next){const value=snapshotView(this.centerView);value.display=next;this.centerView=value;}
       this.superScreenText=this.advanced.view.superScreenText||superScreenStatus(this.centerView.display);
-      const diag=this.advanced.view.controls?.superScreen;
+      const diag=next?.superScreen;
       console.info('[super_screen] enter='+enter+' error='+(diag&&diag.error?diag.error:'')+' errorCode='+(diag&&typeof diag.errorCode==='number'?diag.errorCode:'')+' state='+(diag&&diag.state?diag.state:'')+' active='+superScreenActive(this.centerView.display));
       if(next&&!next.error){
+        // Native ACK timeout is 12 s. Allow a few more samples for the new inventory.
+        if((enter||returning)&&diag?.enter===enter&&typeof diag.seq==='number'&&diag.state!=='error'){
+          this.superScreenFollow={generation:generation,seq:diag.seq,inventory:inventory,until:Date.now()+15000,
+            enter:enter,selectedBefore:selected??undefined};
+        }
         await this.advanced.refresh();this.syncAdvancedDisplay();
         this.superScreenText=this.advanced.view.superScreenText||this.superScreenText;
         setTimeout(()=>{if(this.visible&&session.generation===generation){this.advanced.refresh().then(()=>{this.syncAdvancedDisplay();this.superScreenText=this.advanced.view.superScreenText||this.superScreenText;}).catch(()=>{});}},900);
@@ -1377,6 +1431,7 @@ struct RemoteDesktop {
       }
     }finally{
       this.superScreenBusy=false;
+      this.followSuperScreen();
     }
   }
   private confirmSuperScreen(enter:boolean):void{
@@ -1404,8 +1459,10 @@ struct RemoteDesktop {
   }
   private openScreenWindow(id:number):void {if(!session.multiMode){return;}const context=this.getUIContext().getHostContext() as common.UIAbilityContext;detached.open(context,id).then((ok:boolean)=>{if(!ok){this.getUIContext().getPromptAction().showToast({message:'无法打开显示器窗口',duration:2000});}}).catch((error:Error)=>{this.getUIContext().getPromptAction().showToast({message:error.message||'无法打开显示器窗口',duration:2000});});}
   private dragScreenEnd(id:number,event:GestureEvent):void {const finger=event.fingerList?.[0];if(!finger||Math.abs(event.offsetX)+Math.abs(event.offsetY)<24){return;}if(Math.abs(event.offsetY)>=56||!windowPolicy.containsDisplayPoint(finger.displayX,finger.displayY)){this.openScreenWindow(id);}}
-  private async switchScreen(id:number):Promise<void> {
+  private async switchScreen(id:number,superScreenOriginal?:number):Promise<void> {
     if(!this.monitorSelectionAvailable()||!this.centerView.display?.screens.some((s:ScreenRow)=>s.id===id)){return;}
+    this.superScreenFollow=undefined;
+    this.superScreenOrigin=undefined;
     this.safeReset();
     this.remoteCursorImageFailed='';
     this.refreshMobileCursor();
@@ -1417,6 +1474,9 @@ struct RemoteDesktop {
       const next=await this.advanced.switchScreen(id);
       if(!this.visible||session.generation!==generation){return;}
       if(next){
+        if(superScreenOriginal!==undefined){
+          this.superScreenOrigin={generation:generation,original:superScreenOriginal,target:id};
+        }
         const value=snapshotView(this.centerView);
         value.display=next;
         value.displayText=displayStatus(next);
@@ -1800,7 +1860,7 @@ struct RemoteDesktop {
     const screen=activeScreen(this.centerView.display);
     const source=screen?.initial||screen?.currentResolution||{width:this.frameWidth,height:this.frameHeight};
     if(value==='remote'){if(this.qa!==6){this.qa=4;this.bitrateMbps=20;}await center.apply({kind:'resolution',value:'remote'},'传输原始尺寸 · '+source.width+'×'+source.height);return;}
-    const size=resolutionSize(source,{width:vp2px(this.viewportW),height:vp2px(this.viewportH)},value);
+    const size=resolutionSize(source,this.localViewportSize(),value);
     center.apply({kind:'resolution',value:value,width:size.width,height:size.height},(value==='fit'?'适应窗口':value)+' · '+size.width+'×'+size.height);
   }
   private autoLockStatus():string{return this.centerView.autoLockKnown?'电脑报告：'+(this.centerView.remoteAutoLock?'开启':'关闭'):this.centerView.autoLockSupported?'电脑状态未知；发送后等待回报':'尚未收到电脑的设置能力';}
@@ -1961,7 +2021,7 @@ struct RemoteDesktop {
       Stack({alignContent:Alignment.Center}){
       Stack({alignContent:Alignment.Center}){
         XComponent({id:'remoteDesktop',type:XComponentType.SURFACE,controller:this.surfaceController})
-          .width(this.fitWidth()).height(this.fitHeight()).onAreaChange((_old:Area,area:Area)=>{if(this.exitPending){return;}session.setViewport(vp2px(Number(area.width)),vp2px(Number(area.height)));})
+          .width(this.fitWidth()).height(this.fitHeight()).onAreaChange((_old:Area,area:Area)=>{if(this.exitPending){return;}const ui=this.getUIContext();session.setViewport(ui.vp2px(Number(area.width)),ui.vp2px(Number(area.height)));})
           .scale({x:this.videoTransform().scale,y:this.videoTransform().scale}).translate({x:this.videoTransform().x,y:this.videoTransform().y})
           .onLoad(()=>{if(this.exitPending){return;}this.surfaceId=this.surfaceController.getXComponentSurfaceId();session.setSurface(this.surfaceId);if(!this.maybeResumeMobileDesktop()){this.beginOnSurface();}})
           .onDestroy(()=>this.onSurfaceDestroyed())

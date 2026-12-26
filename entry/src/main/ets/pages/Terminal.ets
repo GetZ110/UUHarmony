@@ -1,3 +1,4 @@
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { common } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { KeyboardAvoidMode } from '@kit.ArkUI';
@@ -25,6 +26,7 @@ class TuiMemory {cursor:number=0;epoch:string='';seq:number=0;pending:number=-1;
 @Entry
 @Component
 struct Terminal {
+  private chrome: MainWindowChrome = new MainWindowChrome();
   private agent:string='ordinary';
   private store:TerminalRetainedStore=new TerminalRetainedStore();
   private retained:RetainedTerminal[]=[];
@@ -94,8 +96,8 @@ struct Terminal {
     this.timer=setInterval(()=>this.poll(),100);
   }
   aboutToDisappear():void {this.releaseSurface();this.visible=false;this.operation++;this.setLive(false);if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}const generation=this.generation;const refs=this.sessions.filter((x:TerminalItem)=>x.attached);this.inputTail.then(async()=>{await this.store.save(this.retained);if(session.terminalOnly&&session.generation===generation&&session.selected===this.deviceKey){for(const item of refs){await session.terminalCommand({action:'detach',session:item.session,sessionToken:item.sessionToken},true,()=>session.terminalOnly&&session.generation===generation&&session.selected===this.deviceKey);}await session.cancel('user_disconnect');}}).catch(()=>{});}
-  onPageShow():void {this.visible=true;try{this.keyboardMode=this.getUIContext().getKeyboardAvoidMode();this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);}catch(_){}if(!this.terminalSurfaceOwner){this.terminalSurfaceOwner=windowPolicy.acquireTerminalSurface();}this.inputActive=this.valid();}
-  onPageHide():void {this.releaseSurface();this.visible=false;this.inputActive=false;}
+  onPageShow():void {this.chrome.show();this.visible=true;try{this.keyboardMode=this.getUIContext().getKeyboardAvoidMode();this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);}catch(_){}if(!this.terminalSurfaceOwner){this.terminalSurfaceOwner=windowPolicy.acquireTerminalSurface();}this.inputActive=this.valid();}
+  onPageHide():void {this.chrome.hide();this.releaseSurface();this.visible=false;this.inputActive=false;}
   private releaseSurface():void {try{if(this.keyboardMode!==undefined){this.getUIContext().setKeyboardAvoidMode(this.keyboardMode);}}catch(_){}this.keyboardMode=undefined;const owner=this.terminalSurfaceOwner;this.terminalSurfaceOwner=0;if(owner){windowPolicy.releaseTerminalSurface(owner);}}
   onBackPress():boolean {if(!this.list){this.showList();return true;}this.leave();return true;}
   private sameAccount():boolean{return client.view.loggedIn&&(client.view.wallpaperAccountKey||'')===this.accountKey&&client.view.accountLabel===this.accountLabel;}
@@ -289,7 +291,16 @@ struct Terminal {
     if(raw.nextCursor>memory.cursor){memory.seq++;if(await this.webCall('window.uuTerminal.feed('+JSON.stringify(raw.base64||'')+','+memory.seq+')')!=='true'){throw new Error('terminal_render_failed');}memory.pending=raw.nextCursor;}
   }
 
-  build(){
+  build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.terminalBackground)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody(){
     Column(){
       Row({space:4}){
         UiPageHeader({title:this.list?'Sessions':(this.selectedToken>=0?this.labelToken(this.selectedToken):'Terminal'),
@@ -324,6 +335,6 @@ struct Terminal {
       if(this.viewportMounted){
         RemoteTerminalPanel({standalone:true,draft:$draft,output:this.output,status:this.status,ready:this.viewportReady&&this.phase==='open'&&this.inputActive&&this.sessions.some((item:TerminalItem)=>item.session===this.selectedSession&&!item.killPending&&!item.killUncertain),busy:this.busy,sending:this.sending,onTerminalReady:(controller:webview.WebviewController)=>{this.web=controller;this.webReady=true;this.webToken=-1;},onSend:(text:string,line:boolean)=>this.send(text,line,true),onKey:(text:string)=>this.send(text),onClose:()=>{this.showList();}}).layoutWeight(1).visibility(this.list?Visibility.None:Visibility.Visible)
       }
-    }.width('100%').height('100%').padding({bottom:this.safeBottom}).backgroundColor(UiColor.surface).expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
+    }.width('100%').layoutWeight(1).padding({bottom:this.safeBottom}).backgroundColor(UiColor.terminalBackground)
   }
 }

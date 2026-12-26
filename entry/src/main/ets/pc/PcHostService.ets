@@ -4,8 +4,9 @@ import { display } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { preferences } from '@kit.ArkData';
 import type { HostState } from 'libuuhost.so';
-import { client, AuthClient, AuthView } from '../pages/AuthClient';
+import { client, AuthClient } from '../pages/AuthClient';
 import { pcPrivacy } from './PcPrivacy';
+import { PcSharePreferences } from './PcSharePreferences';
 import { accountMeta } from '../pages/AccountMeta';
 import { session } from '../pages/SessionClient';
 import { pcPlatform,hostBusy,canShare,captureEnded,ShareQuality,shareQualityLabel } from './PcHostModel';
@@ -25,6 +26,7 @@ export interface HostNative {
 }
 export interface HostDisplay {id:number;name:string;width:number;height:number;}
 export interface ShareView {
+  receiving?:boolean;receiveChanging?:boolean;receiveMessage?:string;assistanceMessage?:string;
   displays:HostDisplay[];selectedDisplay:number;soundRequested:boolean;audioFrames:number;
   quality:ShareQuality;streamWidth:number;streamHeight:number;inputMessage:string;settingsMessage:string;qualityMessage:string;
   keepPrimary?:boolean;encodedWidth?:number;encodedHeight?:number;encodedFps?:number;
@@ -41,6 +43,7 @@ class PcHostService {
   private stoppedMedia:boolean=false;
   private delegated:boolean=false;
   private store:preferences.Preferences|undefined=undefined;
+  private sharePrefs?:PcSharePreferences;
   private settingsWork:Promise<void>=Promise.resolve();
   private enabled:boolean=true;
   private shareOwner:string='';
@@ -162,6 +165,8 @@ class PcHostService {
   observe(fn:(value:ShareView)=>void):()=>void {const id=++this.sequence;this.observers.set(id,fn);fn(this.view);return ()=>{this.observers.delete(id);};}
   private publish():void {
     this.view={
+      receiving:this.sharePrefs?.receiving,receiveChanging:this.sharePrefs?.changing,
+      receiveMessage:this.sharePrefs?.receiveMessage,assistanceMessage:this.sharePrefs?.assistanceMessage,
       displays:this.view.displays,selectedDisplay:this.view.selectedDisplay,soundRequested:this.view.soundRequested,
       audioFrames:this.view.audioFrames,quality:this.view.quality,streamWidth:this.view.streamWidth,streamHeight:this.view.streamHeight,
       keepPrimary:this.view.keepPrimary,encodedWidth:this.view.encodedWidth,encodedHeight:this.view.encodedHeight,encodedFps:this.view.encodedFps,
@@ -188,6 +193,7 @@ class PcHostService {
       if(module.adoptLegacyAccount()<0){throw new Error('account_migration');}
       this.native=module;
       this.store=preferences.getPreferencesSync(context,{name:'uu.pc.host'});
+      this.sharePrefs=new PcSharePreferences(context,this.store,module);
       pcPrivacy.attach(context,module,this.store,(owner:string)=>this.hostClient.hostSaverImage(owner));
       const stored=this.store.getSync('shareQuality',-1);
       const legacyQuality=this.store.getSync('smooth',false)===true?ShareQuality.Smooth:ShareQuality.Original;
@@ -213,6 +219,8 @@ class PcHostService {
     this.view.deviceId=state.serverRunning?state.assistanceDeviceId:'';
     this.view.code=state.serverRunning?state.assistanceCode:'';
     this.view.assistance=state.assistanceEnabled;
+    const shareOpen=this.view.online&&state.serverRunning&&['waiting','preparing','sharing'].includes(this.view.phase);
+    this.sharePrefs?.sync(shareOpen?this.shareOwner:'',this.view.deviceId,this.view.assistance);
     if(['waiting','preparing','sharing'].includes(this.view.phase)){
       if(!state.serverRunning){this.fail('被控服务已结束，请重新启用。');return;}
       const requested=(state.captureRequests||0)>0;
@@ -366,6 +374,7 @@ class PcHostService {
   private async fail(message:string):Promise<void> {if(!await this.stop()){return;}this.view.phase='error';this.view.message=message;this.publish();}
   async stop():Promise<boolean> {
     pcPrivacy.stop();
+    this.sharePrefs?.reset();
     this.lifecycleEpoch++;
     const module=this.native;
     if(!module){return true;}
@@ -480,7 +489,13 @@ class PcHostService {
     this.view.inputMessage=this.native.requestInput()===0?'':'未能打开键鼠授权，请重试。';
     this.publish();
   }
-  setAssistance(enabled:boolean):void {if(['waiting','preparing','sharing'].includes(this.view.phase)&&this.native){if(this.native.setAssistanceEnabled(enabled)!==0){this.view.message='设置未成功，请稍后重试。';this.publish();}}}
+  onForeground():void {this.sharePrefs?.onForeground();}
+  refreshReceiveFolder():void {this.sharePrefs?.refreshFolder();}
+  setReceiving(enabled:boolean):void {
+    this.sharePrefs?.setReceiving(enabled);
+    this.publish();
+  }
+  setAssistance(enabled:boolean):void {this.sharePrefs?.setAssistance(enabled);}
   resetCode():void {if(['waiting','preparing','sharing'].includes(this.view.phase)){this.native?.resetAssistanceCode();}}
   async publishCover(data:ArrayBuffer):Promise<boolean>{
     if(!this.native||!this.view.online||!this.hostClient.view.loggedIn){return false;}

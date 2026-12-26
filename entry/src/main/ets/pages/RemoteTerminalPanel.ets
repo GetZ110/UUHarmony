@@ -39,7 +39,7 @@ export struct RemoteTerminalPanel {
         .javaScriptAccess(true).onlineImageAccess(false).domStorageAccess(false).databaseAccess(false).fileAccess(false).mixedMode(MixedMode.None).onPageEnd(()=>this.onTerminalReady(this.terminalWeb)).layoutWeight(1).width('100%')
       Row({space:4}){
         TextArea({text:this.draft,placeholder:'输入命令或指令'}).id('terminalStandaloneInput').accessibilityText('输入命令或指令').barState(BarState.Off)
-          .fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.neutralSoft).height(36).layoutWeight(1).fontSize(UiFont.caption).onChange((text:string,preview:PreviewText)=>{this.draft=text;this.composing=preview!==undefined&&preview.value.length>0;}).key('terminalStandaloneInput').maxLength(2048).enabled(this.ready&&!this.busy)
+          .fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.neutralSoft).height(36).layoutWeight(1).fontSize(UiFont.caption).onChange((text:string,preview:PreviewText)=>{this.draft=text;this.composing=preview!==undefined&&preview.value.length>0;}).maxLength(2048).enabled(this.ready&&!this.busy)
         Button('发送并回车').fontColor(UiColor.onPrimary).fontSize(UiFont.caption).backgroundColor(UiColor.primary).height(36).padding({left:9,right:9}).enabled(this.ready&&!this.busy&&!this.sending&&!this.composing&&this.draft.length>0).accessibilityText('发送并回车').onClick(()=>this.onSend(this.draft,true))
       }.width('100%').padding({left:UiSpace.gap,right:UiSpace.gap})
       Scroll(){

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { preferences } from '@kit.ArkData';
 import { client } from './AuthClient';
 import { deviceCards } from './DeviceListModel';
@@ -13,6 +14,9 @@ interface PortMappingRoute { deviceKey:string; deviceName:string; }
 @Entry
 @Component
 struct PortMapping {
+  private chrome: MainWindowChrome = new MainWindowChrome();
+  onPageShow(): void { this.chrome.show(); }
+  onPageHide(): void { this.chrome.hide(); }
   @State private deviceKey:string='';
   @State private deviceName:string='';
   @StorageLink('uuSafeTop') private safeTop:number=12;
@@ -22,12 +26,21 @@ struct PortMapping {
     this.deviceKey=route?.deviceKey||'';this.deviceName=route?.deviceName||'';
   }
   onBackPress():boolean {this.getUIContext().getRouter().back();return true;}
-  build(){
+  build() {
+    Column() {
+      MainWindowTitle({ chrome: this.chrome })
+      this.pageBody()
+    }.width('100%').height('100%').backgroundColor(UiColor.background)
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+  @Builder
+  private pageBody(){
     Column({space:UiSpace.pageInset}){
       UiPageHeader({title:'端口映射',onBack:()=>this.onBackPress()}).constraintSize(UiPageScaffold.content(680))
       PortMappingPanel({deviceKey:this.deviceKey,deviceName:this.deviceName}).layoutWeight(1)
-    }.width('100%').height('100%').padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,UiSpace.page))
-    .backgroundColor(UiColor.background).expandSafeArea([SafeAreaType.SYSTEM],[SafeAreaEdge.TOP,SafeAreaEdge.BOTTOM])
+    }.width('100%').layoutWeight(1).padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,UiSpace.page))
+    .backgroundColor(UiColor.background)
   }
 }
 
@@ -127,7 +140,7 @@ export struct PortMappingPanel {
         const fresh=await client.refreshDevices(true);
         if(!this.valid()||run!==this.generation){return;}
         if(!fresh){this.message='未能刷新本人设备列表，请重试。';return;}
-        const card=deviceCards(client.view.devices,false).find((d)=>d.key===this.deviceKey&&d.connectable&&d.platformLabel==='Windows');
+        const card=deviceCards(client.view.devices,false).find((d)=>d.key===this.deviceKey&&d.connectable&&d.windowsProtocol);
         if(!card||!await session.select(card.key,card.name,()=>this.valid()&&this.generation===run)){
           this.message='无法确认目标 Windows 设备在线。';return;
         }

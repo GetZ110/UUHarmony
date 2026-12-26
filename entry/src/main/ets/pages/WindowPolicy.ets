@@ -3,6 +3,10 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { deviceInfo, BusinessError } from '@kit.BasicServicesKit';
 import { RemoteLayout, remoteLayout } from './RemoteLayoutModel';
+import {
+  WindowAction, immersiveToggleAction, shouldClearImmersiveIntent, shouldCorrectSystemMaximize,
+  windowSizeToggleAction
+} from './WindowModeModel';
 
 // One Stage window; page orientation changes never own or recreate the WebRTC session.
 export interface WindowInsets {left:number;right:number;top:number;bottom:number;}
@@ -36,7 +40,7 @@ export class WindowPolicy {
   // SceneBoard can re-show the system decor after the fullscreen exit animation,
   // so the merged caption is re-asserted and re-measured a couple of times.
   private titleReassertTimers:number[]=[];
-  private titleRectFailures:number=0;
+  private usingTitleFallback:boolean=false;
   private titleListener:((value:window.TitleButtonRect)=>void)|undefined=undefined;
   private titleObserver:((active:boolean,right:number)=>void)|undefined=undefined;
   private screenOwners:Map<number,boolean>=new Map();
@@ -53,6 +57,10 @@ export class WindowPolicy {
   private generation:number=0;
   private pixelWidth:number=0;private pixelHeight:number=0;private fallbackDensity:number=1;
   private status:window.WindowStatusType=window.WindowStatusType.UNDEFINED;
+  // True only while the user entered remote fullscreen from our own button.
+  // WINDOW_MAXIMIZED is a plain window state and must never set this.
+  private remoteImmersive:boolean=false;
+  private systemMaximizeCorrected:boolean=false;
   private keyboardPixels:number=0;
   private appliedOrientation:window.Orientation|undefined=undefined;
   private policyQueued:boolean=false;private published:string='';
@@ -69,7 +77,7 @@ export class WindowPolicy {
     this.context=context;
     try{this.main=stage.getMainWindowSync();}catch(_){this.main=undefined;}
     const run=++this.generation;
-    this.appliedOrientation=undefined;this.published='';this.keyboardPixels=0;
+    this.appliedOrientation=undefined;this.published='';this.keyboardPixels=0;this.remoteImmersive=false;this.systemMaximizeCorrected=false;this.homeChromeActive=false;this.homeRight=0;
     this.readWindowSize();
     try{this.status=this.main?.getWindowStatus()||window.WindowStatusType.UNDEFINED;}catch(_){this.status=window.WindowStatusType.UNDEFINED;}
     this.avoidChanged=()=>{if(run===this.generation){this.publishSnapshot();}};
@@ -83,7 +91,14 @@ export class WindowPolicy {
     };
     this.statusChanged=(value:window.WindowStatusType)=>{
       if(run!==this.generation){return;}
-      const changed=this.status!==value;this.status=value;
+      const previous=this.status;const changed=previous!==value;this.status=value;
+      if(shouldClearImmersiveIntent(previous,value)){this.remoteImmersive=false;this.systemMaximizeCorrected=false;}
+      if((this.titleActive||this.homeChromeActive)&&shouldCorrectSystemMaximize(value,this.remoteImmersive)&&!this.systemMaximizeCorrected){
+        // The system maximize button defaults to ENTER_IMMERSIVE; keep it a
+        // normal maximized window so the taskbar and pcHeader stay visible.
+        this.systemMaximizeCorrected=true;
+        try{this.main?.maximize(window.MaximizePresentation.EXIT_IMMERSIVE).catch(()=>{});}catch(_){}
+      }
       if(changed&&this.titleActive){if(value!==window.WindowStatusType.MAXIMIZE&&value!==window.WindowStatusType.FULL_SCREEN){try{this.main?.setWindowDecorVisible(false);}catch(_){}this.scheduleTitleReassert();}}
       if(changed&&this.homeChromeActive){
         try{this.main?.setWindowDecorVisible(false);if(this.main){this.updateHomeRect(this.main.getTitleButtonRect());}}catch(_){}
@@ -167,7 +182,7 @@ export class WindowPolicy {
     try{const area=this.main?.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);if(area){keyboard=Math.max(keyboard,this.vp(area.bottomRect.height));}}catch(_){}
     return {width:width,height:height,insets:insets,keyboardHeight:keyboard,
       layout:remoteLayout(Math.max(0,width-insets.left-insets.right),Math.max(0,height-insets.top-insets.bottom)),
-      fullscreen:this.status===window.WindowStatusType.MAXIMIZE||this.status===window.WindowStatusType.FULL_SCREEN};
+      fullscreen:this.remoteImmersive};
   }
   observe(listener:(value:WindowSnapshot)=>void):()=>void {
     const id=++this.observerSerial;this.observers.set(id,listener);
@@ -220,20 +235,25 @@ export class WindowPolicy {
     if(this.keyboardChanged){try{this.main?.off('keyboardHeightChange',this.keyboardChanged);}catch(_){}}
     this.generation++;
   }
-  detach():void {this.remoteClose=undefined;this.terminalSurfaceOwner=0;this.cancelTitleRetry();const old=this.main;this.endRemoteTitle();this.unbind();this.main=undefined;this.screenRevision++;if(old){this.screenSerial=this.screenSerial.then(async()=>{try{await old.setWindowKeepScreenOn(false);}catch(_){}}).catch(()=>{});}this.context=undefined;this.pixelWidth=0;this.pixelHeight=0;this.keyboardPixels=0;this.appliedOrientation=undefined;this.published='';this.observers.clear();}
+  detach():void {this.remoteClose=undefined;this.terminalSurfaceOwner=0;this.cancelTitleRetry();const old=this.main;this.endRemoteTitle();this.unbind();this.main=undefined;this.screenRevision++;if(old){this.screenSerial=this.screenSerial.then(async()=>{try{await old.setWindowKeepScreenOn(false);}catch(_){}}).catch(()=>{});}this.context=undefined;this.pixelWidth=0;this.pixelHeight=0;this.keyboardPixels=0;this.appliedOrientation=undefined;this.published='';this.remoteImmersive=false;this.homeChromeActive=false;this.homeRight=0;this.observers.clear();}
   private updateTitleRect(rect:window.TitleButtonRect):void {
     if(!this.titleActive){return;}
     // TitleButtonRect is already in vp and measured from the window's upper right.
     const width=this.vp(this.pixelWidth);
     if(!Number.isFinite(rect.width)||!Number.isFinite(rect.right)||!Number.isFinite(rect.top)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0||rect.right<0||rect.top<0||rect.top+rect.height>48||(width>0&&rect.width+rect.right>width)){
-      // The rect is briefly invalid while the window animates out of fullscreen;
-      // retry before giving up so titleActive is not reset mid-transition.
-      this.titleRectFailures++;
-      if(this.titleRectFailures<=3){this.scheduleTitleReassert();return;}
-      hilog.warn(0x0303,'UUTitle','rect global=%{public}d width=%{public}d right=%{public}d top=%{public}d height=%{public}d windowWidth=%{public}d',this.publishGlobal?1:0,rect.width||0,rect.right||0,rect.top||0,rect.height||0,width||0);this.endRemoteTitle();return;
+      this.useTitleInsetFallback();return;
     }
-    this.titleRectFailures=0;
+    this.usingTitleFallback=false;
     this.titleRight=Math.ceil(rect.width+rect.right+8);this.titleObserver?.(true,this.titleRight);
+  }
+  private useTitleInsetFallback():void {
+    // Never drop the merged title during an animation. Schedule one retry pair per
+    // invalid sequence so a permanently unavailable rect cannot poll forever.
+    if(!this.titleActive||this.usingTitleFallback){return;}
+    this.usingTitleFallback=true;
+    this.titleRight=Math.max(this.titleRight,168);
+    this.titleObserver?.(true,this.titleRight);
+    this.scheduleTitleReassert();
   }
   private clearTitleReassert():void {
     for(const timer of this.titleReassertTimers){if(timer>=0){clearTimeout(timer);}}
@@ -242,7 +262,7 @@ export class WindowPolicy {
   private reassertTitleDecor():void {
     if(!this.titleActive||!this.main){return;}
     try{this.main.setWindowDecorVisible(false);}catch(_){}
-    try{this.updateTitleRect(this.main.getTitleButtonRect());}catch(_){}
+    try{this.updateTitleRect(this.main.getTitleButtonRect());}catch(_){this.useTitleInsetFallback();}
   }
   private scheduleTitleReassert():void {
     const current=this.main;
@@ -327,16 +347,7 @@ export class WindowPolicy {
     this.homeRight=0;this.homeHeight=40;this.homeButtonsBottom=48;
   }
   startWindowMove():void {if(!this.main){return;}try{this.main.startMoving().catch(()=>{});}catch(_){}}
-  toggleWindowSize():void {
-    const current=this.main;
-    if(!current||!this.homeChromeActive){return;}
-    try{
-      const status=current.getWindowStatus();
-      const restore=status===window.WindowStatusType.MAXIMIZE||status===window.WindowStatusType.FULL_SCREEN;
-      const action=restore?current.recover():current.maximize(window.MaximizePresentation.EXIT_IMMERSIVE);
-      action.catch(()=>{});
-    }catch(_){}
-  }
+  toggleWindowSize():void {if(this.homeChromeActive){this.toggleRemoteWindowSize();}}
   beginScopedRemoteTitle(observer:(active:boolean,right:number)=>void):void {
     this.cancelTitleRetry();const run=++this.titleRetryEpoch;let attempts=0;
     const attempt=()=>{if(run!==this.titleRetryEpoch){return;}attempts++;this.beginRemoteTitle((active:boolean,right:number)=>{
@@ -351,15 +362,28 @@ export class WindowPolicy {
     this.endRemoteTitle();this.titleObserver=observer;
     const current=this.main;if(!current||!['pc','2in1'].includes(deviceInfo.deviceType)){hilog.info(0x0303,'UUTitle','stage=0 global=%{public}d code=0 inset=0',this.publishGlobal?1:0);observer(false,0);return;}
     try{this.titleOldHeight=current.getWindowDecorHeight();this.titleOldButtonStyle=current.getDecorButtonStyle();this.titleOldVisible=this.takeDecorVisibility(current);}catch(error){hilog.warn(0x0303,'UUTitle','stage=1 global=%{public}d code=%{public}d inset=0',this.publishGlobal?1:0,(error as BusinessError).code||0);this.titleObserver=undefined;observer(false,0);return;}
-    let substage=0;try{
-      this.titleActive=true;substage=1;current.setWindowDecorHeight(48);substage=2;current.setWindowTitleMoveEnabled(false);substage=3;current.setDecorButtonStyle({colorMode:this.captionMode()});substage=4;current.setWindowDecorVisible(false);
-      const epoch=++this.titleEpoch;this.titleListener=(rect:window.TitleButtonRect)=>{if(this.main===current&&this.titleEpoch===epoch){this.updateTitleRect(rect);}};
-      substage=5;current.on('windowTitleButtonRectChange',this.titleListener);substage=6;this.updateTitleRect(current.getTitleButtonRect());this.scheduleTitleReassert();hilog.info(0x0303,'UUTitle','stage=%{public}d global=%{public}d code=0 inset=%{public}d',this.titleActive?3:2,this.publishGlobal?1:0,this.titleRight);
-    }catch(error){hilog.warn(0x0303,'UUTitle','stage=2 global=%{public}d code=%{public}d substage=%{public}d inset=0',this.publishGlobal?1:0,(error as BusinessError).code||0,substage);this.titleActive=true;this.endRemoteTitle();observer(false,0);}
+    this.titleActive=true;
+    try{
+      current.setWindowDecorHeight(48);
+      current.setWindowTitleMoveEnabled(false);
+      current.setDecorButtonStyle({colorMode:this.captionMode()});
+      current.setWindowDecorVisible(false);
+    }catch(error){hilog.warn(0x0303,'UUTitle','stage=2 global=%{public}d code=%{public}d inset=0',this.publishGlobal?1:0,(error as BusinessError).code||0);this.endRemoteTitle();observer(false,0);return;}
+    // The decor is hidden now. Measuring the window buttons can still fail on
+    // the first frame; fall back to a safe right inset and keep the immersive
+    // title instead of restoring the system title bar.
+    const epoch=++this.titleEpoch;
+    try{
+      this.titleListener=(rect:window.TitleButtonRect)=>{if(this.main===current&&this.titleEpoch===epoch){this.updateTitleRect(rect);}};
+      current.on('windowTitleButtonRectChange',this.titleListener);
+      this.updateTitleRect(current.getTitleButtonRect());
+    }catch(error){hilog.warn(0x0303,'UUTitle','stage=4 global=%{public}d code=%{public}d rect unavailable',this.publishGlobal?1:0,(error as BusinessError).code||0);this.useTitleInsetFallback();}
+    this.scheduleTitleReassert();
+    hilog.info(0x0303,'UUTitle','stage=%{public}d global=%{public}d code=0 inset=%{public}d',this.titleActive?3:2,this.publishGlobal?1:0,this.titleRight);
   }
   endRemoteTitle():void {
     this.titleEpoch++;
-    this.clearTitleReassert();this.titleRectFailures=0;
+    this.clearTitleReassert();this.usingTitleFallback=false;
     const current=this.main;const observer=this.titleObserver;this.titleObserver=undefined;
     const wasActive=this.titleActive;this.titleActive=false;
     if(this.titleListener){try{current?.off('windowTitleButtonRectChange',this.titleListener);}catch(_){}this.titleListener=undefined;}
@@ -368,7 +392,44 @@ export class WindowPolicy {
     this.titleRight=0;observer?.(false,0);
   }
   moveRemoteWindow():void {if(!this.titleActive||!this.main){return;}try{this.main.startMoving().catch(()=>{});}catch(_){}}
-  toggleRemoteWindowSize():void {if(!this.main){return;}try{const current=this.main;const status=current.getWindowStatus();const action=status===window.WindowStatusType.MAXIMIZE||status===window.WindowStatusType.FULL_SCREEN?current.recover():current.maximize(window.MaximizePresentation.ENTER_IMMERSIVE);action.then(()=>{if(this.main===current&&this.titleActive){this.scheduleTitleReassert();}}).catch(()=>{});}catch(_){}}
+  private runWindowAction(current:window.Window,action:WindowAction):void {
+    try{
+      if(action==='recover'){current.recover().then(()=>{if(this.main===current&&this.titleActive){this.scheduleTitleReassert();}}).catch(()=>{});}
+      else if(action==='maximize_exit_immersive'){current.maximize(window.MaximizePresentation.EXIT_IMMERSIVE).then(()=>{if(this.main===current&&this.titleActive){this.scheduleTitleReassert();}}).catch(()=>{});}
+      else if(action==='maximize_enter_immersive'){current.maximize(window.MaximizePresentation.ENTER_IMMERSIVE).then(()=>{if(this.main===current&&this.titleActive){this.scheduleTitleReassert();}}).catch(()=>{if(this.main===current){this.remoteImmersive=false;this.publishSnapshot();}});}
+    }catch(_){if(action==='maximize_enter_immersive'){this.remoteImmersive=false;this.publishSnapshot();}}
+  }
+  // Blank title drag and double-click: plain window move/maximize only.
+  toggleRemoteWindowSize():void {
+    if(!this.main){return;}
+    const current=this.main;
+    let status:window.WindowStatusType=window.WindowStatusType.UNDEFINED;
+    try{status=current.getWindowStatus();}catch(_){return;}
+    this.remoteImmersive=false;
+    this.publishSnapshot();
+    this.runWindowAction(current,windowSizeToggleAction(status));
+  }
+  // Custom "全屏" text button: the only path into immersive remote fullscreen.
+  toggleRemoteImmersive():void {
+    if(!this.main){return;}
+    const current=this.main;
+    let status:window.WindowStatusType=window.WindowStatusType.UNDEFINED;
+    try{status=current.getWindowStatus();}catch(_){return;}
+    const action=immersiveToggleAction(status);
+    this.remoteImmersive=action==='maximize_enter_immersive';
+    this.publishSnapshot();
+    this.runWindowAction(current,action);
+  }
+  // Control-center "退出全屏" leaves immersive mode and restores the header.
+  exitRemoteImmersive():void {
+    const current=this.main;
+    if(!current){return;}
+    this.remoteImmersive=false;
+    this.publishSnapshot();
+    let status:window.WindowStatusType=window.WindowStatusType.UNDEFINED;
+    try{status=current.getWindowStatus();}catch(_){return;}
+    if(status===window.WindowStatusType.FULL_SCREEN){this.runWindowAction(current,'recover');}
+  }
   acquireVideoScreen():number{const id=++this.screenOwnerSerial;this.screenOwners.set(id,false);return id;}
   setVideoScreen(owner:number,active:boolean):void{if(!this.screenOwners.has(owner)||this.screenOwners.get(owner)===active){return;}this.screenOwners.set(owner,active);this.queueScreenPolicy();}
   releaseVideoScreen(owner:number):void{if(this.screenOwners.delete(owner)){this.queueScreenPolicy();}}
@@ -408,7 +469,11 @@ export class WindowPolicy {
   }
   applyRemote(remote:boolean,keepRemoteOrientation:boolean=false):Promise<void>{
     this.wantedRemote=remote;
-    if(!remote){this.panelSurface=false;if(!keepRemoteOrientation){this.remoteOrientation=0;}}
+    if(!remote){
+      this.panelSurface=false;
+      if(!keepRemoteOrientation){this.remoteOrientation=0;}
+      if(this.remoteImmersive){this.exitRemoteImmersive();}
+    }
     return this.queuePolicy();
   }
   private queuePolicy():Promise<void> {

@@ -1,7 +1,7 @@
 {
-  "versionCode": 1002006,
-  "versionName": "1.2.6",
-  "notes": "1. 新增超级屏切换状态机、DPI 记忆与控制中心显示控制入口；2. 三级显示抽屉收敛为单入口，补充物理屏幕信息与分辨率/DPI 选项；3. PC 全屏单标题栏与悬浮球直开菜单优化；4. 手机端远程光标按视频比例缩放，PC 光标按远端 DPI 归一化并支持方向键长按；5. 码率/画质记忆、ConnectOptions 动态声明 H.265/FPS、4:4:4 拒绝自动回退。",
-  "hap": "https://github.com/real-LEONEAST/UUHarmony/releases/download/v1.2.6/UUHarmony-v1.2.6.hap",
+  "versionCode": 1002009,
+  "versionName": "1.2.9",
+  "notes": "PC 窗口最大化与远控全屏独立控制。双击标题栏空白处可最大化或还原，保留任务栏。点「全屏」进入沉浸模式。修复窗口切换时标题栏偶尔重复显示的问题。",
+  "hap": "https://github.com/real-LEONEAST/UUHarmony/releases/download/v1.2.9/UUHarmony-v1.2.9.hap",
   "store": "https://www.sydxky.cn/detail.php?id=1341"
 }

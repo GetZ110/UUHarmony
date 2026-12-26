@@ -86,8 +86,9 @@ test('sharing and desktop controls keep the system prompts and window actions', 
   assert.match(share, /inputPermissionLabel\(this\.share\.inputState\).*id\('pcInputState'\)/);
   assert.match(share, /'等待系统授权':'允许键鼠控制'.*pcHost\.requestInput\(\).*id\('pcGrantInput'\)/);
   const desktop = page('RemoteDesktop');
-  assert.match(desktop, /onToggleFullscreen:\(\)=>\{windowPolicy\.toggleRemoteWindowSize\(\);this\.dismissRemoteMenu\(\)/);
-  assert.match(desktop, /id\('pcFullscreen'\).*onClick\(\(\)=>windowPolicy\.toggleRemoteWindowSize\(\)\)/);
+  assert.match(desktop, /onToggleFullscreen:\(\)=>\{windowPolicy\.exitRemoteImmersive\(\);this\.dismissRemoteMenu\(\)/);
+  assert.match(desktop, /id\('pcFullscreen'\).*onClick\(\(\)=>windowPolicy\.toggleRemoteImmersive\(\)\)/);
+  assert.match(page('RemoteOperationsPanel'), /this\.desktopControls && this\.remoteFullscreen[\s\S]*id\('exitPcFullscreen'\)[\s\S]*this\.onToggleFullscreen\(\)/);
 });
 
 test('device detail status always precedes the rightmost close action in the shared header', () => {
@@ -158,7 +159,7 @@ function windowFixture(type) {
   let status = 0;
   const main = {
     getWindowStatus: () => status,
-    async maximize(mode) { status = 1; actions.push(mode); },
+    async maximize(mode) { status = mode === 'fullscreen' ? 1 : 2; actions.push(mode); },
     async recover() { status = 0; actions.push('recover'); },
     async startMoving() { actions.push('move'); },
     getWindowDecorVisible: () => visible,
@@ -175,10 +176,10 @@ function windowFixture(type) {
     async setPreferredOrientation() {}, async setWindowLayoutFullScreen() {}, async setWindowSystemBarEnable() {},
     setWindowBackgroundColor() {}, async setWindowSystemBarProperties(value) { painted.push(value); }
   };
-  const module = page('WindowPolicy') + '\n' + page('MainWindowChrome').split('@Component')[0];
+  const module = read('ets/pages/WindowModeModel.ts') + '\n' + page('WindowPolicy') + '\n' + page('MainWindowChrome').split('@Component')[0];
   const api = run(module.replace(/^import\s+\{[^}]+\}\s+from [^;]+;/gm, '') + '\n({windowPolicy, MainWindowChrome})', {
     deviceInfo: {deviceType: type}, remoteLayout: () => ({}), hilog: {warn() {}, info() {}},
-    window: {WindowStatusType: {UNDEFINED: 0, MAXIMIZE: 1, FULL_SCREEN: 2},
+    window: {WindowStatusType: {UNDEFINED: 0, FULL_SCREEN: 1, MAXIMIZE: 2, FLOATING: 4},
       MaximizePresentation: {EXIT_IMMERSIVE: 'maximize', ENTER_IMMERSIVE: 'fullscreen'}, Orientation: {UNSPECIFIED: 0, AUTO_ROTATION_RESTRICTED: 1},
       AvoidAreaType: {TYPE_CUTOUT: 'cutout', TYPE_SYSTEM: 'system', TYPE_NAVIGATION_INDICATOR: 'indicator'}},
     ConfigurationConstant: {ColorMode: {}}, $r: name => ({id: name.split('.').pop()}),
@@ -188,9 +189,12 @@ function windowFixture(type) {
   const theme = colors('base');
   api.windowPolicy.attach({getMainWindowSync: () => main},
     {resourceManager: {getColorSync: id => parseInt('ff' + theme[id].slice(1), 16)}});
-  return { ...api, storage, events, decor, painted, theme, areas, actions, drain() {
-    for (const [id, fn] of timers) { timers.delete(id); fn(); }
-  }};
+  return { ...api, storage, events, decor, painted, theme, areas, actions, main, timers,
+    setStatus(next) { status = next; events.windowStatusChange(next); },
+    drain() {
+      for (const [id, fn] of [...timers]) { if (timers.delete(id)) fn(); }
+    }
+  };
 }
 
 test('blank PC title strip drags and toggles normal maximize without using remote fullscreen', async () => {
@@ -207,6 +211,90 @@ test('blank PC title strip drags and toggles normal maximize without using remot
   assert.match(strip, /right: this\.rightInset > 0 \? this\.rightInset : 168/);
   chrome.detach();
   await policy.serial;
+});
+
+test('system maximize and title double click leave the remote header visible, only the full screen action hides it', async () => {
+  const {windowPolicy: policy, actions, setStatus} = windowFixture('2in1');
+  policy.beginRemoteTitle(() => {});
+  setStatus(1); // System maximize may first request FULL_SCREEN.
+  setStatus(1);
+  assert.deepEqual(actions, ['maximize']);
+  assert.equal(policy.snapshot().fullscreen, false);
+  setStatus(2);
+  policy.toggleRemoteWindowSize();
+  setStatus(4);
+  policy.toggleRemoteWindowSize();
+  setStatus(2);
+  assert.equal(policy.snapshot().fullscreen, false);
+  assert.deepEqual(actions, ['maximize', 'recover', 'maximize']);
+  policy.toggleRemoteImmersive();
+  setStatus(1);
+  assert.equal(policy.snapshot().fullscreen, true);
+  assert.equal(actions.at(-1), 'fullscreen');
+  policy.exitRemoteImmersive();
+  assert.equal(actions.at(-1), 'recover');
+  assert.equal(policy.snapshot().fullscreen, false);
+  setStatus(4);
+  policy.toggleRemoteImmersive();
+  setStatus(1);
+  setStatus(2);
+  assert.equal(policy.snapshot().fullscreen, false);
+  policy.toggleRemoteImmersive();
+  setStatus(1);
+  await policy.applyRemote(false);
+  assert.equal(policy.snapshot().fullscreen, false);
+  assert.equal(actions.at(-1), 'recover');
+  policy.detach();
+});
+
+test('a phone entering fullscreen is never converted to a maximized PC window', () => {
+  const {windowPolicy: policy, actions, setStatus} = windowFixture('phone');
+  setStatus(1);
+  assert.deepEqual(actions, []);
+  assert.equal(policy.snapshot().fullscreen, false);
+  policy.detach();
+});
+
+test('a missing or invalid title button rect keeps the merged title and bounds retries until a valid measurement', () => {
+  for (const getRect of [() => { throw new Error('not ready'); },
+    () => ({width: 0, right: 0, top: 0, height: 0}), () => ({width: 980, right: 5, top: 4, height: 32})]) {
+    const {windowPolicy: policy, main, events, decor, timers, drain} = windowFixture('pc');
+    main.getTitleButtonRect = getRect;
+    const updates = [];
+    policy.beginRemoteTitle((active, right) => updates.push([active, right]));
+    assert.deepEqual(updates.at(-1), [true, 168]);
+    assert.equal(timers.size, 2);
+    drain();
+    assert.equal(timers.size, 0);
+    assert.ok(decor.length > 0 && decor.every(shown => !shown));
+    const notify = events.windowTitleButtonRectChange;
+    notify({width: 190, right: 8, top: 4, height: 32});
+    assert.deepEqual(updates.at(-1), [true, 206]);
+    notify({width: NaN, right: 0, top: 0, height: 32});
+    assert.deepEqual(updates.at(-1), [true, 206]);
+    notify({width: 120, right: 8, top: 4, height: 32});
+    assert.deepEqual(updates.at(-1), [true, 136]);
+    policy.endRemoteTitle();
+    notify({width: 150, right: 8, top: 0, height: 32});
+    drain();
+    assert.deepEqual(updates.at(-1), [false, 0]);
+    assert.equal(decor.at(-1), true);
+    policy.detach();
+  }
+});
+
+test('a rejected or throwing full screen request restores the remote header', async () => {
+  for (const fail of [() => { throw new Error('unavailable'); }, async () => { throw new Error('rejected'); }]) {
+    const {windowPolicy: policy, main} = windowFixture('pc');
+    policy.beginRemoteTitle(() => {});
+    main.maximize = fail;
+    policy.toggleRemoteImmersive();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(policy.snapshot().fullscreen, false);
+    main.getWindowStatus = () => { throw new Error('unavailable'); };
+    assert.doesNotThrow(() => policy.toggleRemoteWindowSize());
+    policy.detach();
+  }
 });
 
 test('PC route handoff keeps decor hidden, ignores old owners and restores it on final detach', async () => {

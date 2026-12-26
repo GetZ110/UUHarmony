@@ -38,3 +38,11 @@ deliverables/
 # Public DTLS fixtures distributed by webrtc-rs
 !rust/vendor/webrtc-dtls/examples/certificates/*.pem
 !host-rust/vendor/webrtc-dtls/examples/certificates/*.pem
+
+# Local project configuration and build verification
+/local.properties
+/.hvigor-user/
+/.native/
+/.verify/
+/.verify-final/
+/workspace/

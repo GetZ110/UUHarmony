@@ -562,3 +562,46 @@ test('leave closes overlays and navigates without waiting for teardown, geometry
   assert.match(desktop, /private geometry\(\):void \{[\s\S]*?this\.safeReset\(TrackpadEnd\.Reset,true\);/);
   assert.match(desktop, /if\(!preserveViewModes\)\{this\.restoreViewModes\(\);\}/);
 });
+
+const windowModeModel = stripTypeScriptTypes(
+  read('WindowModeModel.ts').replace(/^export /gm, '') + `
+  ({ STATUS_FULL_SCREEN, STATUS_MAXIMIZE, windowSizeToggleAction, immersiveToggleAction,
+     shouldCorrectSystemMaximize, shouldClearImmersiveIntent });
+`);
+const windowMode = vm.runInNewContext(windowModeModel);
+
+test('window maximize and remote immersive are separate decisions', () => {
+  assert.equal(windowMode.STATUS_FULL_SCREEN, 1);
+  assert.equal(windowMode.STATUS_MAXIMIZE, 2);
+  assert.equal(windowMode.windowSizeToggleAction(4), 'maximize_exit_immersive');
+  assert.equal(windowMode.windowSizeToggleAction(2), 'recover');
+  assert.equal(windowMode.windowSizeToggleAction(1), 'recover');
+  assert.equal(windowMode.immersiveToggleAction(4), 'maximize_enter_immersive');
+  assert.equal(windowMode.immersiveToggleAction(2), 'maximize_enter_immersive');
+  assert.equal(windowMode.immersiveToggleAction(1), 'recover');
+  assert.equal(windowMode.shouldCorrectSystemMaximize(1, false), true);
+  assert.equal(windowMode.shouldCorrectSystemMaximize(1, true), false);
+  assert.equal(windowMode.shouldCorrectSystemMaximize(2, false), false);
+  assert.equal(windowMode.shouldClearImmersiveIntent(1, 2), true);
+  assert.equal(windowMode.shouldClearImmersiveIntent(2, 1), false);
+});
+
+test('window policy keeps immersive title and wires window/fullscreen actions apart', () => {
+  const policy = read('WindowPolicy.ets');
+  assert.match(policy, /fullscreen:this\.remoteImmersive/);
+  assert.doesNotMatch(policy, /fullscreen:this\.status===window\.WindowStatusType\.MAXIMIZE/);
+  assert.match(policy, /maximize\(window\.MaximizePresentation\.EXIT_IMMERSIVE\)/);
+  assert.match(policy, /maximize\(window\.MaximizePresentation\.ENTER_IMMERSIVE\)/);
+  assert.match(policy, /toggleRemoteWindowSize\(\):void \{[\s\S]*?windowSizeToggleAction/);
+  assert.match(policy, /toggleRemoteImmersive\(\):void \{[\s\S]*?immersiveToggleAction/);
+  assert.match(policy, /exitRemoteImmersive\(\):void/);
+  const rect = policy.slice(policy.indexOf('private updateTitleRect'), policy.indexOf('private clearTitleReassert'));
+  assert.match(rect, /titleRight=Math\.max\(this\.titleRight,168\)/);
+  assert.doesNotMatch(rect, /this\.endRemoteTitle\(\)/);
+
+  const desktop = read('RemoteDesktop.ets');
+  assert.match(desktop, /id\('pcFullscreen'\)[\s\S]*?windowPolicy\.toggleRemoteImmersive\(\)/);
+  assert.match(desktop, /onToggleFullscreen:\(\)=>\{windowPolicy\.exitRemoteImmersive\(\)/);
+  assert.match(desktop, /id\('pcWindowDrag'\)[\s\S]*?windowPolicy\.moveRemoteWindow\(\)/);
+  assert.match(desktop, /TapGesture\(\{count:2\}\)[\s\S]*?windowPolicy\.toggleRemoteWindowSize\(\)/);
+});

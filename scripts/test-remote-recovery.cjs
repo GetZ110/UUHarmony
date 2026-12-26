@@ -834,22 +834,160 @@ test('pollTick defers optional metrics and keyboard heartbeat while input is que
   assert.ok(healthy.calls.some(call => call.op === 'peer_input'), healthy.calls.map(call => call.op).join());
 });
 
+function syntheticHeaders(value) {
+  return { 'X-NRD-AUTH': value };
+}
+
+function createSocketTracker(options = {}) {
+  const sockets = [];
+  return {
+    sockets,
+    webSocket: {
+      TlsProtocol: { TLS_V_1_2: 1 },
+      createWebSocket() {
+        const index = sockets.length;
+        const handlers = {};
+        const socket = {
+          handlers,
+          opts: null,
+          tokenAtConnect: undefined,
+          on(name, fn) { handlers[name] = fn; },
+          off(name) { delete handlers[name]; },
+          async connect(url, opts) {
+            socket.url = url;
+            socket.opts = opts;
+            socket.tokenAtConnect = opts && opts.header ? opts.header['X-NRD-AUTH'] : undefined;
+            if (options.onConnect) options.onConnect(socket, index);
+            return true;
+          },
+          async close() { if (handlers.close) handlers.close({}, { code: 1000 }); },
+          async send() { return true; },
+        };
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  };
+}
+
+test('pre_upgrade HTTP 400 triggers Rust fallback, records diagnostics, clears credentials, and sends 41 on cancel', async () => {
+  const { sockets, webSocket } = createSocketTracker();
+  const timers = [];
+  let pollCount = 0;
+  const { session, calls, diag } = setup(command => {
+    if (command.op === 'ws_poll') {
+      pollCount += 1;
+      if (pollCount === 1) {
+        return { status: 'open', http: 101, code: 0, detail: '', frames: [{ type: 'text', text: '0{"sid":"s"}' }] };
+      }
+      return { status: 'open', http: 101, code: 0, detail: '', frames: [] };
+    }
+    if (command.op === 'signal_text') {
+      return { signal: { state: 'socket_wait', message: 'ok' }, actions: [{ kind: 'text', text: '40' }] };
+    }
+    if (command.op === 'ws_send') return { ok: true };
+    if (command.op === 'session_cancel') return { actions: [{ kind: 'text', text: '41' }] };
+  }, {
+    webSocket,
+    setInterval: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearInterval: id => { const t = timers.find(item => item.id === id); if (t) t.cleared = true; },
+  });
+
+  const run = session.epoch;
+  await session.connect({
+    kind: 'connect',
+    url: 'wss://synthetic.invalid/socket.io/?transport=websocket&EIO=4',
+    headers: syntheticHeaders('synthetic-room-secret'),
+  }, run);
+  sockets[0].handlers.error({ code: 200, data: '400', message: 'bad request' });
+
+  const openCall = calls.find(c => c.op === 'ws_open');
+  assert.ok(openCall);
+  assert.equal(openCall.token, 'synthetic-room-secret');
+  assert.equal(session.signalUrl, '');
+  assert.deepEqual(Object.keys(session.signalHeaders), []);
+
+  await session.rustTick(run);
+  await session.chain;
+  assert.ok(calls.some(c => c.op === 'ws_send' && c.kind === 'text' && c.data === '40'));
+
+  const report = diag.render('1.2.5(1002005)', 'HarmonyOS / 2in1');
+  assert.match(report, /event=failure phase=pre_upgrade sdk=200 http=400/);
+  assert.match(report, /event=fallback_requested phase=pre_upgrade sdk=0 http=0/);
+  assert.match(report, /event=fallback_upgrade phase=post_upgrade_waiting_engineio sdk=0 http=101/);
+  assert.match(report, /event=first_packet phase=post_upgrade_waiting_engineio sdk=0 http=0/);
+  assert.match(report, /event=engineio_confirmed phase=after_engineio sdk=0 http=0/);
+  assert.equal(report.includes('synthetic.invalid'), false);
+  assert.equal(report.includes('synthetic-room-secret'), false);
+
+  await session.cancel('user_cancel');
+  const send41Index = calls.findIndex(c => c.op === 'ws_send' && c.data === '41');
+  const closeIndex = calls.findIndex(c => c.op === 'ws_close');
+  assert.ok(send41Index >= 0 && closeIndex > send41Index);
+  assert.equal(timers[0].cleared, true);
+});
+
+test('Rust fallback failure records HTTP status and error detail in diagnostics', async () => {
+  for (const [http, detail, expected] of [[400, 'http', /event=fallback_failure phase=pre_upgrade sdk=0 http=400 detail=http/],
+    [0, 'tls', /event=fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls/]]) {
+    const { sockets, webSocket } = createSocketTracker();
+    const { session, diag } = setup(command => {
+      if (command.op === 'ws_poll') return { status: 'error', http, code: 0, detail, frames: [] };
+    }, {
+      webSocket,
+      setInterval: () => 1,
+      clearInterval() {},
+    });
+    const run = session.epoch;
+    await session.connect({
+      kind: 'connect',
+      url: 'wss://synthetic.invalid/socket.io/',
+      headers: syntheticHeaders('synthetic-secret'),
+    }, run);
+    sockets[0].handlers.error({ code: 200, data: '400' });
+    await session.rustTick(run);
+    await session.cleanupTask;
+    const report = diag.render('1.2.5(1002005)', 'HarmonyOS / 2in1');
+    assert.match(report, expected);
+    assert.equal(session.lastFailure, 'websocket_transport_error');
+    assert.equal(report.includes('synthetic.invalid'), false);
+    assert.equal(report.includes('synthetic-secret'), false);
+  }
+});
+
+test('non-400 pre_upgrade errors never trigger Rust fallback and still clear credentials', async () => {
+  for (const status of ['503', '0']) {
+    const { sockets, webSocket } = createSocketTracker();
+    const { session, calls } = setup(() => undefined, { webSocket });
+    const run = session.epoch;
+    await session.connect({
+      kind: 'connect',
+      url: 'wss://synthetic.invalid/socket.io/',
+      headers: syntheticHeaders('synthetic-secret'),
+    }, run);
+    sockets[0].handlers.error({ code: 200, data: status });
+    await session.cleanupTask;
+    assert.equal(sockets.length, 1);
+    assert.equal(calls.some(c => c.op.startsWith('ws_')), false);
+    assert.equal(session.lastFailure, 'websocket_transport_error');
+    assert.deepEqual(Object.keys(session.signalHeaders), []);
+  }
+});
+
 test('stale socket error never clears active ws, runs probes, or triggers Rust fallback', async () => {
-  const sockets = [fakeSocket(), fakeSocket()];
-  let index = 0;
-  const webSocket = { createWebSocket: () => sockets[index++] };
+  const { sockets, webSocket } = createSocketTracker();
   const { session, calls } = setup(() => undefined, { webSocket });
   const run = session.epoch;
-  await session.connect({ kind: 'connect', url: 'wss://a.invalid/socket.io/' }, run);
+  await session.connect({ kind: 'connect', url: 'wss://a.invalid/socket.io/', headers: syntheticHeaders('t1') }, run);
   const stale = { ...sockets[0].handlers };
-  await session.connect({ kind: 'connect', url: 'wss://b.invalid/socket.io/' }, run);
+  await session.connect({ kind: 'connect', url: 'wss://b.invalid/socket.io/', headers: syntheticHeaders('t2') }, run);
   const liveSocket = sockets[1];
   stale.error({ code: 200, data: '400' });
   stale.close({}, { code: 1000 });
   stale.message({ code: 1 }, '');
   assert.equal(session.closeObserved, false);
   assert.equal(session.isClosing, false);
-  assert.equal(index, 2);
+  assert.equal(sockets.length, 2);
   assert.equal(session.ws, liveSocket);
   assert.equal(calls.some(c => c.op === 'ws_open'), false);
 
@@ -857,8 +995,74 @@ test('stale socket error never clears active ws, runs probes, or triggers Rust f
   liveSocket.handlers.error({ code: 200, data: '400' });
   liveSocket.handlers.close({}, { code: 1000 });
   assert.equal(session.closeObserved, false);
-  assert.equal(index, 2);
+  assert.equal(sockets.length, 2);
   assert.equal(calls.some(c => c.op === 'ws_open'), false);
+});
+
+test('normal 101 upgrade clears signal credentials and never runs probes or ws_*', async () => {
+  const { sockets, webSocket } = createSocketTracker();
+  const { session, calls } = setup(() => undefined, { webSocket });
+  const run = session.epoch;
+  await session.connect({
+    kind: 'connect',
+    url: 'wss://synthetic.invalid/socket.io/',
+    headers: syntheticHeaders('synthetic-secret'),
+  }, run);
+  sockets[0].handlers.open({}, { status: 101, message: '' });
+  assert.equal(sockets.length, 1);
+  assert.equal(session.signalUrl, '');
+  assert.deepEqual(Object.keys(session.signalHeaders), []);
+  assert.equal(calls.some(c => c.op.startsWith('ws_')), false);
+});
+
+test('manual runSelfCheck returns no_endpoint without prior connect and runs only 4 safe probes', async () => {
+  const { sockets, webSocket } = createSocketTracker({
+    onConnect(socket, index) {
+      if (index >= 1) {
+        queueMicrotask(() => {
+          if (socket.handlers.error) {
+            socket.handlers.error({ code: 200, data: '400', message: 'handshake failed at synthetic.invalid' });
+          }
+        });
+      }
+    },
+  });
+  const { session, diag } = setup(() => undefined, { webSocket });
+
+  assert.equal(await session.runSelfCheck(), 'no_endpoint');
+  assert.equal(sockets.length, 0);
+
+  const run = session.epoch;
+  await session.connect({
+    kind: 'connect',
+    url: 'wss://synthetic.invalid/socket.io/',
+    headers: syntheticHeaders('synthetic-probe-secret'),
+  }, run);
+  assert.equal(sockets.length, 1);
+
+  assert.equal(await session.runSelfCheck(), 'done');
+  assert.equal(sockets.length, 5);
+  for (let i = 1; i <= 4; i++) {
+    assert.equal(sockets[i].tokenAtConnect, 'synthetic-probe-secret');
+    assert.equal(sockets[i].opts.skipServerCertVerification, false);
+  }
+  assert.equal(sockets[1].opts.proxy, undefined);
+  assert.equal(sockets[1].opts.minSupportTlsProtocol, undefined);
+  assert.equal(sockets[2].opts.proxy, 'no-proxy');
+  assert.equal(sockets[2].opts.minSupportTlsProtocol, undefined);
+  assert.equal(sockets[3].opts.proxy, undefined);
+  assert.equal(sockets[3].opts.minSupportTlsProtocol, 1);
+  assert.equal(sockets[4].opts.proxy, 'no-proxy');
+  assert.equal(sockets[4].opts.minSupportTlsProtocol, 1);
+
+  const report = diag.render('1.2.5(1002005)', 'HarmonyOS / 2in1');
+  for (const profile of ['base', 'noproxy', 'tls12', 'noproxy_tls12']) {
+    assert.match(report, new RegExp(`ws_probe profile=${profile} result=err sdk=200 http=400`));
+  }
+  assert.equal(report.includes('skipcert'), false);
+  assert.equal(report.includes('alloff'), false);
+  assert.equal(report.includes('synthetic.invalid'), false);
+  assert.equal(report.includes('synthetic-probe-secret'), false);
 });
 
 const flush = () => new Promise(resolve => setImmediate(resolve));

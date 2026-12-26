@@ -17,7 +17,7 @@ const card = (fields, current = false) => deviceCards([{
 }], false)[0];
 
 test('HarmonyOS PCs keep the desktop protocol, list visibility and preview lifecycle', () => {
-  for (const os of ['HarmonyOS', 'HarmonyOS 6', 'HarmonyOS-7.0.0', ' OpenHarmony-7.0.0 ', 'ohos 5.0']) {
+  for (const os of ['HarmonyOS', 'HarmonyOS 6', 'HarmonyOS-7.0.0', ' OpenHarmony-7.0.0 ', ' OpenHarmony-7.0.0.312 ', 'ohos 5.0']) {
     const pc = card({ platform: 1, os, name: 'MOR-M1' });
     assert.equal(pc.platformLabel, 'HarmonyOS');
     assert.equal(pc.category, 'computer');

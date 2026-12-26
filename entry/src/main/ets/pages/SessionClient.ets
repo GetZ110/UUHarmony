@@ -1034,7 +1034,7 @@ class SessionClient {
     if(!accepted){if(current()){diag.addSocket(run,'connect_false',this.wsPhase(),0,0);this.clearSignalCredentials();}throw new Error('connect_not_created');}
   }
   // Manual "run connection self-check" (设置→诊断与反馈 button). Uses the last
-  // attempted signaling endpoint, runs the 6 read-only probes sequentially, and
+  // attempted signaling endpoint, runs the 4 read-only probes sequentially, and
   // records each result into the diagnostic text. Never auto-runs on normal connect.
   async runSelfCheck():Promise<string>{
     const url:string=this.probeUrl;const token:string=this.probeToken;
@@ -1046,7 +1046,7 @@ class SessionClient {
   private probeOnce(name:string,url:string,token:string):Promise<void>{
     return new Promise<void>((resolve:()=>void)=>{
       const opt:webSocket.WebSocketRequestOptions={header:{'X-NRD-AUTH':token},skipServerCertVerification:false};
-      if(name==='noproxy'||name==='noproxy_tls12'||name==='alloff'){opt.proxy='no-proxy';}
+      if(name==='noproxy'||name==='noproxy_tls12'){opt.proxy='no-proxy';}
       if((name==='tls12'||name==='noproxy_tls12')&&webSocket.TlsProtocol!==undefined){opt.minSupportTlsProtocol=webSocket.TlsProtocol.TLS_V_1_2;}
       const probe:webSocket.WebSocket=webSocket.createWebSocket();
       let settled:boolean=false;let timer:number=-1;

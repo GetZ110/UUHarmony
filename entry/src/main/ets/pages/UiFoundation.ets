@@ -14,6 +14,20 @@ export class UiSpace {
   static readonly chipRadius: number = 10;
   static readonly keyRadius: number = 8;
   static readonly sheetRadius: number = 18;
+  static readonly operationHeight: number = 56;
+
+  static operationPadding(): Padding {
+    return { left: UiSpace.gap, right: UiSpace.gap, top: UiSpace.gapSm, bottom: UiSpace.gapSm };
+  }
+
+  static deviceActionHeight(compact: boolean): number {
+    return compact ? 44 : UiSpace.operationHeight;
+  }
+
+  static deviceActionPadding(compact: boolean): Padding {
+    const inset = compact ? UiSpace.compactPage : UiSpace.panel;
+    return { left: inset, right: inset };
+  }
 }
 export class UiOpacity {
   static readonly disabled: number = 0.5;
@@ -34,6 +48,7 @@ export class UiFont {
   static readonly label: number = 11;
 }
 export class UiColor {
+  static readonly floatingTabBg: ResourceColor = $r('app.color.ui_floating_tab_bg');
   static readonly tabShadow: ResourceColor = $r('app.color.ui_tab_shadow');
   static readonly remotePanel: ResourceColor = $r('app.color.ui_remote_panel');
   static readonly remoteGroup: ResourceColor = $r('app.color.ui_remote_group');

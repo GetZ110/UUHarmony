@@ -9,7 +9,7 @@ import { pcHost,ShareView,emptyShare,HostDisplay } from '../pc/PcHostService';
 import { hostBusy,hostDisplayName,hostStopping,inputPermissionLabel,ShareQuality,shareQualityLabel,
   shareQualitySize,shareQualityMaxFps } from '../pc/PcHostModel';
 import { libraryTabState } from './LibraryTabState';
-import { AppNavigation } from '../pc/AppNavigation';
+import { AppNavigation, PcNavigationLayout } from '../pc/AppNavigation';
 import { DeviceRow, deviceName } from './DeviceListModel';
 import { validatedLocalName } from './LocalNameModel';
 import { PcReceivedFiles } from './PcReceivedFiles';
@@ -137,16 +137,16 @@ struct PcShare {
       if(this.share.soundRequested&&this.share.phase==='sharing'){Text(this.share.audioFrames>0?'已采集系统声音，远端播放待确认':'已请求系统声音，等待音频数据').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')}
       if(!hostBusy(this.share.phase)&&this.share.phase!=='waiting'){
         Row({space:UiSpace.gap}){
-          Text('共享系统声音').fontColor(UiColor.text).layoutWeight(1)
+          Text('共享系统声音').fontSize(UiFont.body).fontColor(UiColor.text).layoutWeight(1)
           Toggle({type:ToggleType.Switch,isOn:this.sound}).accessibilityText('共享系统声音')
             .onChange((value:boolean)=>{if(value!==this.sound){this.sound=value;pcHost.setSound(value);}})
-        }.width('100%')
+        }.width('100%').constraintSize({minHeight:48}).alignItems(VerticalAlign.Center)
         Text('仅共享系统播放声音；受系统授权与应用音频捕获策略限制。').fontColor(UiColor.secondary).fontSize(UiFont.caption)
         Row({space:UiSpace.gap}){
           Text('离开前准备主屏').fontSize(UiFont.body).fontColor(UiColor.text).layoutWeight(1)
           Toggle({type:ToggleType.Switch,isOn:this.share.keepPrimary===true}).id('pcKeepPrimary').accessibilityText('离开前准备主屏')
             .onChange((enabled:boolean)=>{if(enabled!==(this.share.keepPrimary===true)){pcHost.setKeepPrimary(enabled);}})
-        }.width('100%')
+        }.width('100%').constraintSize({minHeight:48}).alignItems(VerticalAlign.Center)
         if(this.share.keepPrimary){
           Text('预授权后可随时被控，且不影响本机同时远控其他电脑。')
             .fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
@@ -209,7 +209,7 @@ struct PcShare {
             .onChange((value:boolean)=>{
               if(this.share.online&&this.share.deviceId.length>0&&value!==this.share.assistance){pcHost.setAssistance(value);}
             })
-        }.width('100%')
+        }.width('100%').constraintSize({minHeight:48}).alignItems(VerticalAlign.Center)
         Text(this.share.assistance?'下次共享时将自动开启。仅向可信的人提供设备 ID 和临时验证码。':'开启后，可向可信的人提供临时验证码。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
         if(this.share.assistanceMessage){UiNotice({text:this.share.assistanceMessage,tone:'error'})}
         if(this.share.online&&this.share.deviceId.length>0&&this.share.assistance){
@@ -278,13 +278,14 @@ struct PcShare {
   }
   @Builder
   private pageBody() {
-    Row({space:UiSpace.card}) {
-      if(pcHost.supported&&this.windowWidth>=840){AppNavigation({selected:'share',wide:true,onSelect:(page:string)=>this.navigate(page)})}
+    Row({space:PcNavigationLayout.gap}) {
+      if(pcHost.supported&&this.windowWidth>=PcNavigationLayout.wideAt){AppNavigation({selected:'share',wide:true,onSelect:(page:string)=>this.navigate(page)})}
       Column({space:UiSpace.pageInset}) {
-        if(pcHost.supported&&this.windowWidth<840){AppNavigation({selected:'share',onSelect:(page:string)=>this.navigate(page)})}
+        if(pcHost.supported&&this.windowWidth<PcNavigationLayout.wideAt){AppNavigation({selected:'share',onSelect:(page:string)=>this.navigate(page)})}
         this.content()
       }.height('100%').layoutWeight(1)
-    }.width('100%').layoutWeight(1).padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,UiSpace.page,UiSpace.gap,0))
+    }.width('100%').layoutWeight(1).alignItems(VerticalAlign.Top)
+      .padding(PcNavigationLayout.padding(this.safeTop,this.safeBottom))
       .backgroundColor(UiColor.background)
   }
 }

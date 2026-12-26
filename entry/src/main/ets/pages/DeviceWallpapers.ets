@@ -102,7 +102,7 @@ class DeviceWallpapers {
   get(key:string,slot:number):image.PixelMap|undefined{return this.lookup(key,slot)?.pixels;}
   label(key:string,slot:number):string{
     const entry=this.lookup(key,slot);
-    return entry?.pixels?(entry.previous?'上次设备壁纸 · 非实时桌面':'设备上报壁纸 · 非实时桌面'):entry?.state==='loading'?'设备壁纸加载中':'';
+    return entry?.pixels?(entry.previous?'上次设备壁纸':''):entry?.state==='loading'?'设备壁纸加载中':'';
   }
   private current(entry:WallpaperEntry,run:number):boolean{
     const scope=entry.scope;

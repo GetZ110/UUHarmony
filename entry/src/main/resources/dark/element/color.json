@@ -9,6 +9,10 @@
       "value": "#10151E"
     },
     {
+      "name": "ui_floating_tab_bg",
+      "value": "#CC101824"
+    },
+    {
       "name": "ui_tab_shadow",
       "value": "#33000000"
     },

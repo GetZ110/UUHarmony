@@ -605,3 +605,19 @@ test('window policy keeps immersive title and wires window/fullscreen actions ap
   assert.match(desktop, /id\('pcWindowDrag'\)[\s\S]*?windowPolicy\.moveRemoteWindow\(\)/);
   assert.match(desktop, /TapGesture\(\{count:2\}\)[\s\S]*?windowPolicy\.toggleRemoteWindowSize\(\)/);
 });
+
+test('all PC home tabs share the draggable title and use the same sidebar dimensions', () => {
+  const frame = read('MainWindowChrome.ets');
+  assert.match(frame, /WindowDragStrip\(\{ rightInset: this\.rightInset, stripHeight: this\.stripHeight \}\)/);
+  assert.match(frame, /windowPolicy\.beginHomeChrome\(this\.observer\)/);
+  assert.match(frame, /windowPolicy\.endHomeChrome\(this\.owner\)/);
+  for (const name of ['Devices', 'PcShare', 'Assistance']) {
+    const page = read(name + '.ets');
+    assert.match(page, /MainWindowTitle\(\{ chrome: this\.chrome \}\)/);
+    assert.doesNotMatch(page, /WindowDragStrip\(|beginHomeChrome\(|endHomeChrome\(/);
+  }
+  const devices = read('Devices.ets');
+  assert.match(devices, /top:this\.safeTop\+\(this\.compact\(\)\?4:12\)/);
+  assert.match(devices, /this\.windowWidth>=PcNavigationLayout\.wideAt\?PcNavigationLayout\.width\+PcNavigationLayout\.gap:0\)>=720/);
+  assert.match(devices, /this\.library\(\)\}\.width\(this\.libraryWidth\(\)\)/);
+});

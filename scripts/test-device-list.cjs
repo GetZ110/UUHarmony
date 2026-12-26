@@ -16,6 +16,54 @@ const card = (fields, current = false) => deviceCards([{
   key, current, fields: { status: 'CONNECTED', name: '测试设备', ...fields }
 }], false)[0];
 
+test('controller names stay separate from the status prefix and keep punctuation and all participants', () => {
+  const participantMarker = 'active';
+  const row = { key, current: false, fields: { platform: 1, status: 'CONNECTED' },
+    participantToken: participantMarker, participants: [' MATEBOOK-X-GT ', 'PC:控制端：张三', '  '] };
+  const active = deviceCards([row], false)[0];
+  assert.equal(active.controllerNames, 'MATEBOOK-X-GT、PC:控制端：张三、名称未知');
+  assert.equal(active.controlLabel, '被控中 控制端 ' + active.controllerNames);
+  assert.equal(active.participantToken, participantMarker);
+  const withoutToken = deviceCards([{ ...row, participantToken: null }], false)[0];
+  assert.equal(withoutToken.controllerNames, active.controllerNames);
+  assert.equal(withoutToken.participantToken, '');
+  for (const [participants, stale, ended, state, label] of [
+    [row.participants, true, '', 'stale', '被控状态已过期'],
+    [[], false, '', 'idle', '未被控制'],
+    [null, false, '', 'unknown', '被控状态未知'],
+    [['本机'], false, key, 'locally-ended', '本机已断开，等待服务端确认']
+  ]) {
+    const result = deviceCards([{ ...row, participants, fields: { ...row.fields, localControllerOnly: true } }], stale, ended)[0];
+    assert.equal(result.controlState, state);
+    assert.equal(result.controlLabel, label);
+    assert.equal(result.controllerNames, '');
+    assert.equal(result.participantToken, '');
+  }
+});
+
+test('4:3 thumbnails leave room for single-line names and statuses on narrow and split lists', () => {
+  const devices = read('Devices.ets');
+  const item = devices.split('  deviceCard(card:DeviceCard,slot:number){')[1].split('  @Builder')[0];
+  assert.doesNotMatch(devices.replace(item, ''), /\.aspectRatio\(DEVICE_COVER_RATIO\)/);
+  const layout = read('DeviceLayoutModel.ts').replace(/^export /gm, '');
+  const methods = devices.slice(devices.indexOf('  private libraryWidth('), devices.indexOf('  private selected()'));
+  const size = item.match(/\.width\((this\.smallThumbnail\(\)\?\d+:\d+)\)\.aspectRatio\(DEVICE_COVER_RATIO\)/)[1];
+  const model = vm.runInNewContext(stripTypeScriptTypes(layout + '\nnew class {\n' + methods +
+    '\nmeasure(){ const w=' + size + '; return [w,w/DEVICE_COVER_RATIO]; }\n}()'));
+  for (const [windowWidth, split, compact, width, height] of [
+    [320,false,false,80,60], [360,false,false,80,60], [390,false,false,104,78],
+    [680,false,true,80,60], [1000,true,false,80,60], [1100,true,false,104,78]
+  ]) {
+    Object.assign(model, { windowWidth, split: () => split, compact: () => compact });
+    assert.deepEqual([...model.measure()], [width,height], 'viewport ' + windowWidth);
+  }
+  assert.match(item, /Stack\(\{alignContent:Alignment.BottomStart\}\)\{\s*Image\(this.artwork\(card,slot\)\).*ImageFit.Cover.*\s+Text\(card.statusLabel\).*borderRadius\(UiSpace.chipRadius\).margin\(UiSpace.gapSm\)\s*\}.width\(this.smallThumbnail\(\)\?80:104\).aspectRatio\(DEVICE_COVER_RATIO\).borderRadius\(UiSpace.controlRadius\).clip\(true\)/);
+  assert.match(item, /Text\(card\.name\).*\.maxLines\(1\)\.textOverflow\(\{overflow:TextOverflow.Ellipsis\}\)/);
+  assert.match(item, /Row\(\{space:this\.smallThumbnail\(\)\?8:14\}\)[\s\S]*\.padding\(\{right:this\.smallThumbnail\(\)\?8:16\}\)/);
+  assert.match(item, /Text\(this.controlSummary\(card,slot\)\).*?\s*\.maxLines\(1\).textOverflow\(\{overflow:TextOverflow.Ellipsis\}\)/);
+  assert.match(item, /\.accessibilityDescription\(this.controlSummary\(card,slot\)\)/);
+});
+
 test('HarmonyOS PCs keep the desktop protocol, list visibility and preview lifecycle', () => {
   for (const os of ['HarmonyOS', 'HarmonyOS 6', 'HarmonyOS-7.0.0', ' OpenHarmony-7.0.0 ', ' OpenHarmony-7.0.0.312 ', 'ohos 5.0']) {
     const pc = card({ platform: 1, os, name: 'MOR-M1' });

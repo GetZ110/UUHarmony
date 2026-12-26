@@ -16,6 +16,30 @@ const code = ['pc/PcDownloads.ets',
 const script = new vm.Script(stripTypeScriptTypes(code + '\npcHost', { mode: 'transform' }));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
+test('the PC cover contains the full image at 110 vp and keeps the sync destination and errors', () => {
+  const cover = read('pages/PcDeviceCover.ets');
+  assert.doesNotMatch(cover, /previewRatio|DEVICE_COVER_RATIO|\.aspectRatio\(|\.crop\(/);
+  assert.match(cover, /Image\(this\.preview\).*\.objectFit\(ImageFit\.Contain\)\.width\('100%'\)\.height\(110\)/);
+  assert.match(cover, /const picture = this\.preview;[\s\S]*packer\.packToData\(picture,/);
+  assert.doesNotMatch(cover, /可选用和桌面相同的图片/);
+  assert.match(cover, /确认同步后，图片将显示在 UU 设备卡片上。/);
+  assert.match(cover, /if \(this\.message\) \{ Text\(this\.message\)/);
+  assert.match(read('pages/PcShare.ets'), /PcDeviceCover\(\{online: this\.share\.online === true\}\)/);
+});
+
+test('PC sharing switches align and retain the sound limitation and assistance trust warnings', () => {
+  const share = read('pages/PcShare.ets');
+  for (const label of ['共享系统声音', '离开前准备主屏', '允许验证码连接']) {
+    const start = share.indexOf("Text('" + label + "')");
+    assert.ok(start >= 0, label);
+    const row = share.slice(start, share.indexOf("}.width('100%')", start) + 100);
+    assert.match(row, /^Text\(.*\.fontSize\(UiFont\.body\).*\.layoutWeight\(1\)\s*Toggle\(/);
+    assert.ok(row.includes("}.width('100%').constraintSize({minHeight:48}).alignItems(VerticalAlign.Center)"), label);
+  }
+  assert.match(share, /受系统授权与应用音频捕获策略限制/);
+  assert.match(share, /仅向可信的人提供设备 ID 和临时验证码/);
+});
+
 // Each boot starts a new VM with cold native flags. Only flushed settings survive.
 async function boot(disk = new Map(), options = {}) {
   const owner = options.owner || 'account-a';

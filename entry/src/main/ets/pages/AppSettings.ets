@@ -138,7 +138,7 @@ struct AppSettings {
           SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(UiFont.body).fontColor([UiColor.secondary]).accessibilityLevel('no')
         }
       }.width('100%')
-    }.id(key).width('100%').height('auto').constraintSize({minHeight:64}).padding(UiSpace.pageInset).borderRadius(UiSpace.radius)
+    }.id(key).width('100%').height('auto').constraintSize({minHeight:64}).padding({left:UiSpace.pageInset,right:UiSpace.pageInset,top:UiSpace.gapSm,bottom:UiSpace.gapSm}).borderRadius(UiSpace.radius)
       .backgroundColor(this.rowSelected(key)?UiColor.primary:UiColor.surface).accessibilitySelected(this.rowSelected(key))
       .accessibilityText(title).accessibilityDescription(this.rowDescription(key,description))
       .enabled((!key.startsWith('settingsCodec')||!this.connected)&&!this.saving).onClick(action)
@@ -179,16 +179,16 @@ struct AppSettings {
           this.row('视频编码',this.codec===0?'H.265 优先':'H.264 兼容','settingsVideo',()=>{this.page='codec';})
           if(this.isPc){this.row('Windows 远程光标',this.captureWindowsCursor?'显示远端指针':'请求隐藏远端指针','settingsCursor',()=>{this.page='cursor';})}
           if(this.isPc){this.row('客户端版本',this.clientVersionLabel(),'settingsClientVersion',()=>{this.overrideHint='';this.page='clientVersion';})}
-          this.row('操控方案','管理虚拟按键布局','settingsVirtualPlans',()=>{this.getUIContext().getRouter().pushUrl({url:'pages/VirtualPlanPage'}).catch(()=>{});})
-          this.row('诊断与反馈','遇阻时复制最小连接记录用于反馈','settingsDiagnostics',()=>{this.diagCount=diag.count();this.page='diagnostics';})
+          this.row('操控方案','','settingsVirtualPlans',()=>{this.getUIContext().getRouter().pushUrl({url:'pages/VirtualPlanPage'}).catch(()=>{});})
+          this.row('诊断与反馈','','settingsDiagnostics',()=>{this.diagCount=diag.count();this.page='diagnostics';})
           this.row('关于','版本 '+this.version,'settingsAbout',()=>{this.page='about';})
         }else if(this.page==='appearance'){
-          this.row('跟随系统','与鸿蒙系统的浅色、深色模式同步','appearanceSystem',()=>this.chooseAppearance(0))
-          this.row('浅色','白色标题栏和菜单','appearanceLight',()=>this.chooseAppearance(1))
-          this.row('深色','深色标题栏和菜单','appearanceDark',()=>this.chooseAppearance(2))
+          this.row('跟随系统','','appearanceSystem',()=>this.chooseAppearance(0))
+          this.row('浅色','','appearanceLight',()=>this.chooseAppearance(1))
+          this.row('深色','','appearanceDark',()=>this.chooseAppearance(2))
         }else if(this.page==='codec'){
           this.row('H.265 优先','不支持时自动回退 H.264','settingsCodecAuto',()=>this.chooseCodec(0))
-          this.row('H.264 兼容','优先兼容性','settingsCodecH264',()=>this.chooseCodec(1))
+          this.row('H.264 兼容','','settingsCodecH264',()=>this.chooseCodec(1))
           Text(this.connected?'请结束当前远控后更改编码设置。':'下次连接生效。').fontSize(UiFont.bodySm).fontColor(UiColor.secondary).width('100%').padding(6)
         }else if(this.page==='cursor'){
           this.row('请求隐藏远端指针','保留即时的本地系统指针','settingsCursorLocal',()=>this.chooseCursorCapture(false))
@@ -203,7 +203,7 @@ struct AppSettings {
             TextInput({text:this.overrideBuild,placeholder:JOIN_DEFAULT_BUILD}).id('settingsBuildInput').accessibilityText('客户端构建号').width('100%').height(48).fontSize(UiFont.body).type(InputType.Number).maxLength(8).onChange((value:string)=>{this.overrideBuild=value;})
             Text('默认 '+JOIN_DEFAULT_VERSION+' / '+JOIN_DEFAULT_BUILD+'，留空两项即恢复默认。修改后需重启应用生效。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
             if(this.overrideHint.length>0){Text(this.overrideHint).fontSize(UiFont.caption).fontColor(UiColor.primary).width('100%')}
-            Button('保存').id('settingsVersionSave').accessibilityText('保存客户端版本').width('100%').height(50).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).enabled(!this.saving).onClick(()=>{this.saveClientVersion();})
+            Button('保存').id('settingsVersionSave').accessibilityText('保存客户端版本').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).enabled(!this.saving).onClick(()=>{this.saveClientVersion();})
             Button('恢复默认').id('settingsVersionReset').accessibilityText('恢复默认客户端版本').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.text).backgroundColor(UiColor.surface).borderRadius(UiSpace.controlRadius).enabled(!this.saving).onClick(()=>{this.overrideVersion='';this.overrideBuild='';this.saveClientVersion();})
           }.padding(UiSpace.card).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius)
         }else if(this.page==='diagnostics'){
@@ -212,16 +212,16 @@ struct AppSettings {
             Text('只记录入房请求画像、HTTP/业务码、固定服务端原因分类和 WebSocket 阶段；不含账号、令牌、房间地址、请求正文、设备名或设备标识，也不会上传。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
             Text('如需定位：先进入设备发起一次连接，再点「运行连接自检」，结果会并入下方诊断。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
             Button('运行连接自检').id('settingsRunSelfCheck').accessibilityText('运行连接自检').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.text).backgroundColor(UiColor.surface).borderRadius(UiSpace.controlRadius).onClick(async()=>{const r=await session.runSelfCheck();this.diagCount=diag.count();const msg=r==='no_endpoint'?'请先发起一次连接（进入设备）再运行自检':r==='done'?'自检完成，可复制诊断信息':'自检未完成，请重试';this.getUIContext().getPromptAction().showToast({message:msg,duration:2500});})
-            Button('复制诊断信息').id('settingsCopyDiagnostics').accessibilityText('复制诊断信息').width('100%').height(52).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).onClick(()=>{this.getUIContext().getPromptAction().showToast({message:'正在生成…'});diag.copy().then((ok:boolean)=>{this.diagCount=diag.count();this.getUIContext().getPromptAction().showToast({message:ok?'已复制，可直接粘贴反馈':'复制失败，请重试'});},()=>{this.getUIContext().getPromptAction().showToast({message:'复制失败，请重试'});});})
+            Button('复制诊断信息').id('settingsCopyDiagnostics').accessibilityText('复制诊断信息').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).onClick(()=>{this.getUIContext().getPromptAction().showToast({message:'正在生成…'});diag.copy().then((ok:boolean)=>{this.diagCount=diag.count();this.getUIContext().getPromptAction().showToast({message:ok?'已复制，可直接粘贴反馈':'复制失败，请重试'});},()=>{this.getUIContext().getPromptAction().showToast({message:'复制失败，请重试'});});})
             Button('清空记录').id('settingsClearDiagnostics').accessibilityText('清空诊断记录').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.error).backgroundColor(UiColor.errorSoft).borderRadius(UiSpace.controlRadius).onClick(()=>{diag.clear();this.diagCount=0;this.getUIContext().getPromptAction().showToast({message:'已清空'});})
             Text('当前记录 '+this.diagCount+' 条').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
           }.padding(UiSpace.card).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius)
         }else if(this.page==='update'){
           Column({space:14}){
             Text('当前版本 '+this.version).fontSize(UiFont.item).fontColor(UiColor.text).width('100%')
-            Text('选择检查来源后点“检查更新”。直连失败会自动回退到镜像。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
+            Text('直连失败会自动回退到镜像。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
             Row({space:10}){this.channelChip('GitHub 直连',0);this.channelChip('GitHub 镜像',1)}.width('100%')
-            Button(this.updateState==='checking'?'正在检查…':'检查更新').id('settingsCheckUpdate').accessibilityText(this.updateState==='checking'?'正在检查更新':'检查更新').width('100%').height(50).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).enabled(this.updateState!=='checking'&&!this.downloading).onClick(()=>{this.runCheckUpdate();})
+            Button(this.updateState==='checking'?'正在检查…':'检查更新').id('settingsCheckUpdate').accessibilityText(this.updateState==='checking'?'正在检查更新':'检查更新').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).enabled(this.updateState!=='checking'&&!this.downloading).onClick(()=>{this.runCheckUpdate();})
             if(this.updateMessage.length>0){Text(this.updateMessage).fontSize(UiFont.bodySm).fontColor(this.updateState==='error'?UiColor.error:UiColor.text).width('100%')}
             if(this.updateState==='available'&&this.updateNotes.length>0){Text(this.updateNotes).fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')}
             if(this.updateState==='available'||this.updateState==='downloading'||this.updateState==='done'){

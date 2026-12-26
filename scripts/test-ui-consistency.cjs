@@ -621,9 +621,11 @@ test('page scaffold preserves safe insets, top alignment and explicit width exce
   assert.equal(scaffold.content().maxWidth, 720);
   assert.equal(scaffold.content(1360).maxWidth, 1360);
   assert.equal(scaffold.scrollAlign, 'top');
-  for (const name of ['AppSettings', 'PortMapping', 'TerminalHub', 'Assistance', 'PcShare', 'VirtualPlanPage']) {
+  for (const name of ['AppSettings', 'PortMapping', 'TerminalHub', 'VirtualPlanPage']) {
     assert.match(page(name), /\.padding\(UiPageScaffold\.padding\(this\.safeTop,\s*this\.safeBottom/, name);
   }
+  assert.match(page('Assistance'), /:UiPageScaffold\.padding\(this\.safeTop,this\.safeBottom/);
+  assert.match(read('ets/pc/AppNavigation.ets'), /UiPageScaffold\.padding\(safeTop, safeBottom, UiSpace\.page, UiSpace\.gap, 0\)/);
   for (const name of ['AppSettings', 'PortMapping', 'PcShare']) {
     assert.match(page(name), /\.align\(UiPageScaffold\.scrollAlign\)\.scrollBar\(BarState\.Off\)/, name);
   }
@@ -633,6 +635,167 @@ test('page scaffold preserves safe insets, top alignment and explicit width exce
   assert.match(page('AppSettings'), /UiPageScaffold\.content\(.*'about'.*'update'\?600:undefined\)/);
   assert.match(page('PcShare'), /windowWidth>=1240/);
   assert.doesNotMatch(page('Devices') + page('RemoteDesktop'), /UiPageScaffold\.content\(/);
+});
+
+test('all four PC tabs anchor the same full-height sidebar below the same drag strip', () => {
+  const nav = read('ets/pc/AppNavigation.ets');
+  const layout = foundation.slice(foundation.indexOf('export class UiPageScaffold')).split('@Component')[0];
+  const pc = run(palette + layout + nav.slice(nav.indexOf('export class PcNavigationLayout')).split('@Component')[0] +
+    '\nPcNavigationLayout', { Alignment: { Top: 'top' } });
+  assert.deepEqual([pc.wideAt, pc.width, pc.gap], [840, 156, 24]);
+  const frames = [
+    ['Devices', "this.accountOpen?'account':'devices'"],
+    ['PcShare', "'share'"],
+    ['Assistance', "'assistance'"]
+  ];
+  for (const [name, selected] of frames) {
+    const body = page(name).split('  build() {')[1];
+    assert.match(body, /^\s*Column\(\) \{\s*MainWindowTitle\(\{ chrome: this\.chrome \}\)/, name);
+    assert.ok(body.includes('if(pcHost.supported&&this.windowWidth>=PcNavigationLayout.wideAt){AppNavigation({selected:' + selected + ',wide:true,'), name);
+    assert.ok(body.includes('if(pcHost.supported&&this.windowWidth<PcNavigationLayout.wideAt){AppNavigation({selected:' + selected + ',onSelect:'), name);
+    const components = componentChains(body);
+    const sidebar = components.filter(c => c.name === 'AppNavigation');
+    assert.equal(sidebar.length, 2, name);
+    const rows = components.filter(c => c.name === 'Row' && c.start < sidebar[0].start && c.end > sidebar[1].end);
+    assert.equal(rows.length, 1, name);
+    const row = rows[0];
+    assert.equal(attribute(row, 'width'), "'100%'", name);
+    assert.equal(attribute(row, 'layoutWeight'), '1', name);
+    assert.equal(attribute(row, 'alignItems'), 'VerticalAlign.Top', name);
+    assert.equal(attribute(components[0], 'width'), "'100%'", name);
+    assert.equal(attribute(components[0], 'height'), "'100%'", name);
+    assert.equal(attribute(components[0], 'padding'), undefined, name);
+    for (const target of [components[0], row, ...sidebar]) {
+      for (const attr of ['constraintSize', 'margin', 'position', 'offset', 'translate', 'justifyContent']) {
+        assert.equal(attribute(target, attr), undefined, name + '.' + attr);
+      }
+    }
+    const space = body.slice(row.start).match(/^Row\(\{space:(.*?)\}\)/)[1];
+    const frame = { PcNavigationLayout: pc, pcHost: { supported: true }, safeTop: 8, safeBottom: 12 };
+    assert.equal(run(space, frame), pc.gap);
+    assert.deepEqual({ ...run('(' + attribute(row, 'padding') + ')', frame) },
+      { left: 24, right: 24, top: 20, bottom: 12 }, name);
+    const content = components.find(c => c.name === 'Column' && c.start > sidebar[0].end && c.end > sidebar[1].end);
+    assert.equal(attribute(content, 'layoutWeight'), '1', name);
+    assert.equal(attribute(content, 'height'), "'100%'", name);
+  }
+  const wide = nav.split('if(this.wide){')[1].split('}else{')[0];
+  assert.match(wide, /Column\(\{space:16\}\)\s*\{\s*Text\('UUHarmony'\)[\s\S]*?\.width\('100%'\)\.padding\(\{bottom:4\}\)/);
+  assert.deepEqual([...wide.matchAll(/this\.item\('([^']+)'/g)].map(m => m[1]), ['devices','share','assistance','account']);
+  assert.match(wide, /\.width\(PcNavigationLayout\.width\)\.height\('100%'\)\.alignItems\(HorizontalAlign.Start\)\.padding\(\{right:16\}\)/);
+  const item = componentChains(nav).find(c => c.name === 'Button');
+  assert.equal(attribute(item, 'padding'), '14');
+  assert.equal(attribute(item, 'width'), "'100%'");
+  assert.equal(attribute(item, 'constraintSize'), '{minHeight:48}');
+  const labels = componentChains(nav).filter(c => c.name === 'Text');
+  assert.deepEqual(labels.map(c => attribute(c, 'maxLines')), ['1','1']);
+  assert.deepEqual(labels.map(c => attribute(c, 'maxFontSize')), ['UiFont.action','UiFont.titleSm']);
+  // HarmonyOS Sans SC Bold at 22 fp needs 130.57 vp. The longest item has five 16 fp glyphs.
+  assert.ok(pc.width - 16 >= 131);
+  assert.ok(pc.width - 16 - 2 * Number(attribute(item, 'padding')) >= 5 * 16);
+});
+
+test('detail action headers have identical metrics and empty pinned apps add no space', () => {
+  const space = run(palette + '\nUiSpace');
+  for (const [compact, height, inset] of [[false,56,16],[true,44,10]]) {
+    assert.equal(space.deviceActionHeight(compact), height);
+    assert.deepEqual({ ...space.deviceActionPadding(compact) }, {left: inset, right: inset});
+  }
+  const devices = page('Devices');
+  const details = devices.split('  details(card:DeviceCard){')[1].split('  @Builder')[0];
+  const action = devices.split('  actionRow(')[1].split('  @Builder')[0];
+  const pinned = page('PinnedApplications').split('  build(){')[1];
+  for (const source of [action, pinned]) {
+    const row = componentChains(source).find(c => c.name === 'Row');
+    assert.equal(attribute(row, 'alignItems'), 'VerticalAlign.Center');
+    assert.equal(attribute(row, 'constraintSize').replace('compact()', 'compact'), '{minHeight:UiSpace.deviceActionHeight(this.compact)}');
+    assert.equal(attribute(row, 'padding').replace('compact()', 'compact'), 'UiSpace.deviceActionPadding(this.compact)');
+  }
+  assert.equal(attribute(componentChains(pinned)[0], 'padding'), undefined);
+  assert.match(pinned, /if\(this\.apps\.length>0\)\{\s*Flex\([\s\S]*this\.launch\(app.id,app.name\)/);
+  assert.match(details, /PinnedApplications\(\{.*compact:this\.compact\(\)/);
+  for (const title of ['文件传输', '观看模式', '终端', '端口映射', '更多']) {
+    assert.ok(details.includes("'" + title + "','',"), title);
+  }
+  assert.doesNotMatch(devices + page('DeviceWallpapers'), /非实时桌面|普通终端、Codex|默认插画|查看详情，或连接后使用远程工具/);
+  assert.match(details, /进入桌面[\s\S]*sys.symbol.arrow_up_right[\s\S]*linearGradient\(.*UiColor.mediaScrim.*\s*\}.width\('100%'\).borderRadius\(UiSpace.radius\).clip\(true\)/);
+  const hero = details.slice(details.indexOf('Stack({alignContent:Alignment.BottomStart})'), details.indexOf('this.actionRow('));
+  assert.doesNotMatch(hero, /DEVICE_COVER_RATIO|maxWidth/);
+  assert.match(hero, /if\(this\.compact\(\)\)\{Image\(.*?\.width\('100%'\)\.height\(compactDeviceCoverHeight\(this\.windowHeight,this\.safeTop,this\.safeBottom\)\)\.objectFit\(ImageFit\.Cover\)\}else\{Image\(.*?\.width\('100%'\)\.aspectRatio\(1\.7\)\.objectFit\(ImageFit\.Cover\)/);
+  assert.match(hero, /id\('connectDevice_'\+card\.key\)[\s\S]*\.width\('100%'\)\.height\('auto'\)\.padding\(0\)/);
+  assert.match(page('DeviceWallpapers'), /上次设备壁纸.*设备壁纸加载中/);
+  assert.match(devices, /此设备未报告可用的远程开机能力/);
+});
+
+test('control status and both actions share one centered row, without changing confirmation gates', () => {
+  const strip = page('Devices').split('private detailControlStatus(key:string){')[1].split('private controllable(')[0];
+  const rows = componentChains(strip).filter(c => c.name === 'Row');
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].start < strip.indexOf('Column({space:2})') && rows[0].end > rows[1].end);
+  assert.ok(strip.indexOf('deviceControlStatus') < rows[1].start);
+  for (const row of rows) {
+    assert.ok(strip.slice(row.start).startsWith('Row({space:8})'));
+    assert.equal(attribute(row, 'alignItems'), 'VerticalAlign.Center');
+  }
+  assert.match(strip, /Text\('被控中 控制端'\).*UiFont.caption.*UiColor.secondary/);
+  assert.match(strip, /Text\(this.selected\(\)\?\.controllerNames.*UiColor.text\)\s*\.maxLines\(1\).textOverflow\(\{overflow:TextOverflow.Ellipsis\}\)/);
+  assert.match(strip, /id\('deviceControlStatus'\).layoutWeight\(1\).alignItems\(HorizontalAlign.Start\)/);
+  assert.match(strip, /if\(this.controlDisconnectTarget\(key\)\)\{\s*Row/);
+  const actions = strip.slice(rows[1].start, rows[1].end);
+  const buttons = componentChains(actions).filter(c => c.name === 'Button');
+  assert.equal(buttons.length, 2);
+  assert.deepEqual(buttons.map(b => [attribute(b, 'id'), attribute(b, 'fontColor'), attribute(b, 'backgroundColor')]), [
+    ["'takeoverDeviceControl'", 'UiColor.primary', 'UiColor.primarySoft'],
+    ["'disconnectDeviceControl'", 'UiColor.error', 'UiColor.errorSoft']
+  ]);
+  const { UiFont, UiSpace } = run(palette + '\n({UiFont, UiSpace})');
+  assert.deepEqual([UiFont.caption, UiSpace.gapSm], [13, 8]);
+  for (const button of buttons) {
+    assert.equal(attribute(button, 'height'), '44');
+    assert.equal(attribute(button, 'padding'), '{left:UiSpace.gapSm,right:UiSpace.gapSm}');
+    assert.equal(attribute(button, 'fontSize'), 'UiFont.caption');
+    for (const style of ['borderRadius','borderWidth','border','stateStyles','scale','constraintSize']) {
+      assert.equal(attribute(button, style), undefined, style);
+    }
+  }
+  assert.match(actions, /takeoverDeviceControl[\s\S]*this.requestTakeover\(card\)/);
+  assert.match(actions, /disconnectDeviceControl[\s\S]*UiColor.error\).backgroundColor\(UiColor.errorSoft\)[\s\S]*!session.isClosing[\s\S]*this.requestControlDisconnect\(key\)/);
+});
+
+function contrastRatio(foreground, background) {
+  function luminance(hex) {
+    assert.match(hex, /^#[0-9a-f]{6}$/);
+    const [r, g, b] = hex.slice(1).match(/../g).map(pair => {
+      const v = parseInt(pair, 16) / 255;
+      return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const ink = luminance(foreground), fill = luminance(background);
+  return (Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05);
+}
+
+test('takeover and disconnect labels keep at least 4.5:1 contrast on their soft backgrounds', () => {
+  for (const theme of ['base', 'dark']) {
+    const values = colors(theme);
+    for (const key of ['primary', 'error']) {
+      const ratio = contrastRatio(values[UiColor[key]], values[UiColor[key + 'Soft']]);
+      assert.ok(ratio >= 4.5, theme + ' ' + key + ' ' + ratio);
+    }
+  }
+});
+
+test('settings and operations remove static duplicates while preserving warnings, live state and file data', () => {
+  const settings = page('AppSettings'), ops = page('RemoteOperationsPanel'), form = page('Assistance');
+  assert.doesNotMatch(settings, /管理虚拟按键布局|遇阻时复制最小连接记录用于反馈|与鸿蒙系统的浅色、深色模式同步|白色标题栏和菜单|深色标题栏和菜单|优先兼容性|选择检查来源后点/);
+  assert.match(settings, /不支持时自动回退 H\.264[\s\S]*填错会导致连接被拒绝[\s\S]*直连失败会自动回退到镜像/);
+  assert.doesNotMatch(ops, /等比缩放及实际画面|指针速度与虚拟按键|浏览、上传与下载|手动发送或接收文字|锁屏与电源|已添加的电脑应用|支持点击、拖动和滚动/);
+  assert.match(ops, /this\.thumbnailHint[\s\S]*需要在电脑端解锁[\s\S]*将中断会话/);
+  assert.doesNotMatch(form, /输入对方提供的设备 ID 和临时验证码/);
+  assert.match(form, /验证码仅用于本次连接，不会保存。请只协助你认识且已同意的人。/);
+  const files = page('SharedFileTransfer');
+  assert.match(files, /已选择：.*this.choiceName.*发送到：.*this.choiceDirectory/);
+  assert.equal((files.match(/\.height\(114\)/g) || []).length, 2);
 });
 
 test('menu typography and shape tokens cover standard sizes and only the group clips about rows', () => {
@@ -704,8 +867,8 @@ test('system symbols replace legacy checks and arrows outside highlight-only opt
   assert.match(option, /this.selected \? UiColor.primary : UiColor.neutralSoft/);
 });
 
-test('portrait library tabs keep the 52 vp capsule clear of navigation indicators', () => {
-  const tabs = page('LibraryTabs'), devices = page('Devices'), assistance = page('Assistance');
+test('portrait library tabs blur only the capsule and leave hits to the 44 vp buttons', () => {
+  const tabs = page('LibraryTabs');
   const { UiSpace, UiFont } = run(palette + '\n({UiSpace, UiFont})');
   const capsule = run(tabs.slice(tabs.indexOf('class Capsule'), tabs.indexOf('@Component')) + '\nCapsule');
   assert.deepEqual([capsule.height, capsule.button, capsule.inset], [52, 44, 4]);
@@ -716,21 +879,110 @@ test('portrait library tabs keep the 52 vp capsule clear of navigation indicator
   assert.match(tabs, /UiColor.primary:UiColor.secondary/);
   assert.match(tabs, /Row\(\{space:this.floating\?Capsule.inset:UiSpace.gapSm\}\)[\s\S]*\.padding\(this.floating\?Capsule.inset:0\)/);
   assert.deepEqual([...tabs.matchAll(/this\.tab\('([^']+)'/g)].map(m => m[1]), ['我的设备', '远程协助', '我的']);
-  assert.match(tabs, /width\(72\)\.height\('100%'\)/);
-  assert.match(tabs, /\.height\(Capsule.height\)\.borderRadius\(Capsule.height\/2\)\s*\.backgroundColor\(UiColor.surface\)\.shadow\(\{radius:8,offsetY:2,color:UiColor.tabShadow\}\)/);
+  const components = componentChains(tabs);
+  const blurred = components.filter(c => attribute(c, 'backdropBlur') !== undefined);
+  assert.equal(blurred.length, 1);
+  const [glass] = blurred;
+  assert.equal(glass.name, 'Stack');
+  assert.equal(attribute(glass, 'height'), 'Capsule.height');
+  assert.equal(attribute(glass, 'borderRadius'), 'Capsule.height/2');
+  assert.equal(attribute(glass, 'backgroundColor'), 'UiColor.floatingTabBg');
+  assert.equal(attribute(glass, 'backdropBlur'), '24');
+  assert.equal(attribute(glass, 'shadow'), '{radius:8,offsetY:2,color:UiColor.tabShadow}');
+  assert.equal(attribute(glass, 'hitTestBehavior'), 'HitTestMode.None');
+  const root = components.find(c => attribute(c, 'id') === "'libraryTabs'");
+  assert.equal(attribute(root, 'hitTestBehavior'), 'this.floating&&!this.vertical?HitTestMode.None:HitTestMode.Default');
+  const row = components.find(c => c.name === 'Row' && attribute(c, 'padding') === 'this.floating?Capsule.inset:0');
+  assert.equal(attribute(row, 'hitTestBehavior'), 'this.floating?HitTestMode.None:HitTestMode.Default');
+  const button = components.find(c => c.name === 'Button' && attribute(c, 'layoutWeight') === '1');
+  assert.equal(attribute(button, 'hitTestBehavior'), 'HitTestMode.Default');
+  assert.equal(attribute(button, 'fontColor'), 'this.selected===value?UiColor.primary:UiColor.secondary');
+  assert.equal(attribute(button, 'enabled'), "value!=='assistance'||this.assistanceAvailable");
+  assert.equal(attribute(button, 'onClick'), '()=>this.onSelect(value)');
+  const shield = components.find(c => attribute(c, 'hitTestBehavior') === 'HitTestMode.Block');
+  assert.equal(shield.name, 'Row');
+  assert.equal(attribute(shield, 'height'), 'Capsule.button');
+  assert.equal(attribute(shield, 'layoutWeight'), '1');
+  assert.match(tabs.slice(0, shield.start), /if\(this\.floating&&value==='assistance'&&!this\.assistanceAvailable\)\{\s*(?:\/\/[^\n]*\s*)?$/);
   assert.match(tabs, /\.border\(\{width:1,color:UiColor.divider\}\)\.hitTestBehavior\(HitTestMode.None\)/);
   assert.equal(colors('base')[UiColor.tabShadow], '#14000000');
   assert.equal(colors('dark')[UiColor.tabShadow], '#33000000');
   assert.equal(tabs.match(/accessibilityText\(label\)\.accessibilitySelected\(this.selected===value\)/g)?.length, 2);
-  for (const text of [devices, assistance]) {
-    assert.match(text, /floatingTabs\(\):boolean\{return !pcHost.supported&&this.windowWidth<=this.windowHeight/);
-    assert.match(text, /floating:this.floatingTabs\(\)/);
+});
+
+test('translucent tabs retain 4.5:1 label contrast without blur over the worst backdrop', () => {
+  assert.equal(UiColor.floatingTabBg, 'ui_floating_tab_bg');
+  for (const [theme, backdrop] of [['base', 0], ['dark', 255]]) {
+    const values = colors(theme), fill = values[UiColor.floatingTabBg];
+    assert.match(fill, /^#[0-9a-f]{8}$/);
+    const [alpha, ...rgb] = fill.slice(1).match(/../g).map(pair => parseInt(pair, 16));
+    assert.ok(alpha > 0 && alpha < 255);
+    const composite = '#' + rgb.map(channel => Math.round((channel * alpha + backdrop * (255 - alpha)) / 255)
+      .toString(16).padStart(2, '0')).join('');
+    const ratio = contrastRatio(values[UiColor.secondary], composite);
+    assert.ok(ratio >= 4.5, theme + ' ' + ratio);
+    assert.ok(contrastRatio(values[UiColor.primary], values[UiColor.primarySoft]) >= 4.5, theme);
   }
-  assert.match(devices, /left:UiSpace.page-UiSpace.pageInset,right:UiSpace.page-UiSpace.pageInset/);
-  assert.match(devices, /space:this.floatingTabs\(\)\?UiSpace.gapSm:UiSpace.gap/);
-  assert.match(devices, /bottom:this.floatingTabs\(\)\?this.safeBottom:/);
-  assert.match(assistance, /LibraryTabs\(\{selected:'assistance',floating:this.floatingTabs\(\),onSelect:.*\s*\.width\('100%'\)\.margin\(\{top:this.floatingTabs\(\)\?UiSpace.gapSm:0\}\)/);
-  assert.match(assistance, /this.compact\(\)\?UiSpace.compactPage:UiSpace.page,.*this.floatingTabs\(\)\?0:/);
+});
+
+test('only mobile portrait overlays the full-height content below the fixed page chrome', () => {
+  const tabs = page('LibraryTabs'), devices = page('Devices'), assistance = page('Assistance');
+  for (const [source, content, nav] of [[devices, 'this.devicePanels()', 'this.navigation()'],
+    [assistance, 'this.assistanceForm()', "LibraryTabs({selected:'assistance',floating:true"]]) {
+    assert.match(source, /floatingTabs\(\):boolean\{return !pcHost\.supported&&this\.windowWidth<=this\.windowHeight;/);
+    const body = source.split('  build() {')[1];
+    const overlay = componentChains(body).find(c => c.name === 'Stack');
+    assert.match(body.slice(0, overlay.start), /if\(this\.floatingTabs\(\)\)\{\s*$/);
+    assert.equal(attribute(overlay, 'layoutWeight'), '1');
+    assert.equal(attribute(overlay, 'width'), "'100%'");
+    const stack = body.slice(overlay.start, overlay.end + 1);
+    assert.match(stack, /^Stack\(\{alignContent:Alignment\.Bottom\}\)/);
+    assert.ok(stack.includes("Column(){" + content + "}.width('100%').height('100%')"));
+    assert.ok(stack.indexOf(nav) > stack.indexOf(content));
+    assert.ok(body.slice(overlay.end + 1).trimStart().startsWith('}else{'));
+    assert.match(body.slice(0, overlay.start), /MainWindowTitle\(\{ chrome: this\.chrome \}\)/);
+    assert.match(body, /Row\(\{space:pcHost\.supported\?PcNavigationLayout\.gap:\(this\.sideNavigation\(\)\?8:(24|20)\)\}\)\s*\{\s*if\(!pcHost\.supported&&this\.sideNavigation\(\)\)/);
+  }
+  assert.match(devices, /Row\(\)\{this\.navigation\(\)\}\.width\('100%'\)\.padding\(\{left:UiSpace\.page-UiSpace\.pageInset,right:UiSpace\.page-UiSpace\.pageInset\}\)\s*\.hitTestBehavior\(HitTestMode\.None\)/);
+  assert.match(devices, /LibraryTabs\(\{vertical:this\.sideNavigation\(\),floating:this\.floatingTabs\(\)/);
+  assert.match(assistance, /id\('assistanceTitle'\).*\s+if\(this\.floatingTabs\(\)\)\{\s*Stack\(/);
+  assert.match(assistance, /LibraryTabs\(\{selected:'assistance',vertical:true/);
+  assert.match(tabs, /if\(this\.vertical\)\{\s*Column\(\{space:6\}\)[\s\S]*?\.width\(72\)\.height\('100%'\)\s*\}else if\(!this\.floating\)/);
+  assert.match(tabs, /Row\(\)\{this\.horizontalTabs\(\)\}\.width\('100%'\)\.padding\(\{top:UiSpace\.gapSm\}\)/);
+});
+
+test('each portrait scroll reserves 52 + 8 vp after its last item and pays safeBottom once', () => {
+  const tabs = page('LibraryTabs');
+  const scaffold = foundation.slice(foundation.indexOf('export class UiPageScaffold')).split('@Component')[0];
+  const model = run(palette + scaffold + tabs.slice(tabs.indexOf('class Capsule'), tabs.indexOf('@Component')) +
+    '\n({ UiSpace, UiPageScaffold, libraryScrollBottom })', { Alignment: { Top: 'top' } });
+  for (const [name, sections] of [
+    ['Devices', [['allDevicesPage', "title:'全部设备'", 0], ['library', "id('refreshDevices')", 0],
+      ['details', 'title:card.name', 24], ['moreTools', "title:'更多'", 24], ['account', null, 12]]],
+    ['Assistance', [['private assistanceForm', null, 16]]]
+  ]) {
+    const source = page(name), body = source.split('  build() {')[1];
+    const frame = componentChains(body).find(c => c.name === 'Row');
+    assert.equal(componentChains(source).filter(c => c.name === 'Scroll').length, sections.length);
+    for (const [section, header, extra] of sections) {
+      const builder = source.split('  ' + section + '(')[1].split('  @Builder')[0];
+      const components = componentChains(builder), scroll = components.find(c => c.name === 'Scroll');
+      if (header) assert.ok(builder.slice(0, scroll.start).includes(header), section);
+      const content = components.find(c => c.name === 'Column' && c.start > scroll.start && c.end < scroll.end);
+      assert.equal(attribute(scroll, 'padding'), undefined, section);
+      for (const floating of [true, false]) {
+        const context = { ...model, pcHost: { supported: false }, safeTop: 8, safeBottom: 32,
+          floatingTabs: () => floating, compact: () => false };
+        const outer = run('(' + attribute(frame, 'padding') + ')', context);
+        const inner = run('(' + attribute(content, 'padding') + ')', context);
+        assert.equal(inner.bottom, extra + (floating ? 52 + 8 : 0), section);
+        if (floating) {
+          assert.equal(outer.bottom + inner.bottom, 32 + 52 + 8 + extra, section);
+          assert.equal(outer.left, name === 'Devices' ? 18 : 24, section);
+        }
+      }
+    }
+  }
   const policy = page('WindowPolicy');
   const insets = policy.slice(policy.indexOf('  insets():WindowInsets'), policy.indexOf('  private publishSnapshot'));
   assert.match(insets, /TYPE_NAVIGATION_INDICATOR/);
@@ -804,10 +1056,10 @@ test('leave seals input and the renderer before back, keeps the acknowledged roo
   assert.match(cancel, /this.multi\?\.seal\(\);[\s\S]*hardStopVideo\(\)/);
   assert.match(cancel, /peer_release_all[\s\S]*peer_end_media[\s\S]*session_cancel[\s\S]*leaveOwnRoom[\s\S]*if\(acknowledged&&[^}]+setTimeout\(resolve,300\);[\s\S]*if\(!acknowledged&&[\s\S]*sendRust[\s\S]*await this.closeResources\(\)/);
   assert.match(page('MultiVideoClient'), /seal\(\): void \{[\s\S]*this.revision\+\+;[\s\S]*hardStopVideoSlot\(renderer.slot, renderer.generation\)/);
+  assert.match(page('MainWindowChrome'), /show\(\): void \{[\s\S]*windowPolicy\.applyRemote\(false, this\.keepRemoteOrientation\)/);
   for (const name of ['Devices','Assistance','TerminalHub']) {
     const target = page(name);
     assert.match(target, /onPageShow\(\):\s*void\s*\{\s*this\.chrome\.show\(\)/);
-    assert.match(page('MainWindowChrome'), /show\(\): void \{[\s\S]*windowPolicy\.applyRemote\(false, this\.keepRemoteOrientation\)/);
     assert.match(target, /正在断开连接/);
     assert.match(target, /session.monitorState/);
   }

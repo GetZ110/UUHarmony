@@ -83,15 +83,15 @@ export struct PcDeviceCover {
   build() {
     Column({space: 10}) {
       Text('设备封面').fontSize(UiFont.heading).fontWeight(FontWeight.Bold).fontColor(UiColor.text).width('100%')
-      Text('可选用和桌面相同的图片。确认同步后，图片将显示在 UU 设备卡片上。')
+      Text('确认同步后，图片将显示在 UU 设备卡片上。')
         .fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
       if (this.preview) {
         Image(this.preview).accessibilityText('所选设备封面预览').objectFit(ImageFit.Contain).width('100%').height(110)
       }
       Row({space: 8}) {
-        Button('选择图片').enabled(this.online && !this.busy).onClick(() => { this.choose(); })
+        Button('选择图片').height(44).enabled(this.online && !this.busy).onClick(() => { this.choose(); })
         if (this.preview) {
-          Button('同步封面').enabled(this.online && !this.busy).onClick(() => { this.publish(); })
+          Button('同步封面').height(44).enabled(this.online && !this.busy).onClick(() => { this.publish(); })
         }
       }.width('100%')
       if (this.message) { Text(this.message).fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%') }

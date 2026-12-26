@@ -420,7 +420,7 @@ export struct RemoteOperationsPanel {
           SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(UiFont.bodySm).fontColor([UiColor.secondary]).accessibilityLevel('no')
         }
       }.width('100%')
-    }.id(key).width('100%').height('auto').constraintSize({minHeight:50}).padding(UiSpace.gap).borderRadius(UiSpace.controlRadius)
+    }.id(key).width('100%').height('auto').constraintSize({minHeight:UiSpace.operationHeight}).padding(UiSpace.operationPadding()).borderRadius(UiSpace.controlRadius)
       .backgroundColor(this.dangerAction(key) ? UiColor.errorSoft : this.actionSelected(key) ? UiColor.primary : UiColor.neutralSoft)
       .accessibilityText(this.actionTitle(key,title)).accessibilityDescription(this.actionDetail(key,description))
       .accessibilitySelected(this.actionSelected(key))
@@ -512,8 +512,8 @@ export struct RemoteOperationsPanel {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(UiFont.caption).fontColor([UiColor.secondary])
           .accessibilityLevel('no')
       }.width('100%')
-    }.id('openKeyMapping').width('100%').height('auto').constraintSize({ minHeight: 50 })
-      .padding(UiSpace.gap).borderRadius(UiSpace.controlRadius).backgroundColor(UiColor.neutralSoft)
+    }.id('openKeyMapping').width('100%').height('auto').constraintSize({minHeight:UiSpace.operationHeight})
+      .padding(UiSpace.operationPadding()).borderRadius(UiSpace.controlRadius).backgroundColor(UiColor.neutralSoft)
       .accessibilityText('按键映射')
       .accessibilityDescription(this.virtualPlanName + (this.virtualKeysOn ? '，已启用' : '，未启用'))
       .onClick(() => this.open('key_mapping'))
@@ -659,7 +659,7 @@ export struct RemoteOperationsPanel {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(UiFont.bodySm).fontColor([UiColor.secondary])
           .accessibilityLevel('no')
       }.width('100%').alignItems(VerticalAlign.Center)
-    }.id(key).width('100%').height('auto').constraintSize({minHeight:50}).padding(UiSpace.gap).borderRadius(UiSpace.controlRadius)
+    }.id(key).width('100%').height('auto').constraintSize({minHeight:UiSpace.operationHeight}).padding(UiSpace.operationPadding()).borderRadius(UiSpace.controlRadius)
       .backgroundColor(UiColor.neutralSoft)
       .accessibilityText(title+'，'+value)
       .enabled(this.displayModeAvailable)
@@ -844,7 +844,7 @@ export struct RemoteOperationsPanel {
       if(!this.multiMode){
         Text(this.fpsStatus).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
       }
-      this.action('传输尺寸与请求状态','等比缩放及实际画面','openQuality',this.ready&&!this.multiMode,this.onQuality)
+      this.action('传输尺寸与请求状态','','openQuality',this.ready&&!this.multiMode,this.onQuality)
       this.section('本机屏幕方向')
       Row({space:6}){
         this.orientationButton('跟随\n系统','orientationSystem',0)
@@ -869,7 +869,7 @@ export struct RemoteOperationsPanel {
           Text(this.privacyLabel()).fontSize(UiFont.caption).fontColor(UiColor.secondary)
           SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(UiFont.bodySm).fontColor([UiColor.secondary]).accessibilityLevel('no')
         }.width('100%')
-      }.id('securityPrivacy').accessibilityText('防窥模式').accessibilityDescription(this.privacyLabel()).width('100%').height('auto').constraintSize({ minHeight: 48 }).padding(UiSpace.gap)
+      }.id('securityPrivacy').accessibilityText('防窥模式').accessibilityDescription(this.privacyLabel()).width('100%').height('auto').constraintSize({minHeight:UiSpace.operationHeight}).padding(UiSpace.operationPadding())
         .borderRadius(UiSpace.controlRadius).backgroundColor(UiColor.neutralSoft).onClick(() => this.openPrivacy())
       this.section('被控电脑')
       Text(this.secureStateText).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
@@ -918,12 +918,12 @@ export struct RemoteOperationsPanel {
       }
     }
     if(this.route==='external'){
-      this.action('鼠标','指针速度与虚拟按键','openMouse',true,()=>this.open('mouse'))
+      this.action('鼠标','','openMouse',true,()=>this.open('mouse'))
       this.action('外接键盘',this.externalKeyboard?'直控已开启':'直控已关闭','openHardware',true,()=>this.open('hardware'))
       this.keyMappingEntry()
       if(this.desktopControls){
         Button('虚拟键盘', { type: ButtonType.Normal }).id('openSoftKeyboard').accessibilityText('打开虚拟键盘')
-          .width('100%').height(44).fontSize(UiFont.item).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
+          .width('100%').height('auto').constraintSize({minHeight:UiSpace.operationHeight}).padding(UiSpace.operationPadding()).fontSize(UiFont.item).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
           .backgroundColor(UiColor.neutralSoft).enabled(this.inputControlsAllowed())
           .onClick(() => { if (this.inputControlsAllowed()) { this.onKeyboard('virtual'); } })
       }
@@ -945,8 +945,6 @@ export struct RemoteOperationsPanel {
       if(this.mode !== TouchMode.VirtualMouse){
         Text('选择虚拟鼠标后，可调整按键大小、底板不透明度和位置。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
       }
-      this.section('外接鼠标')
-      Text('支持点击、拖动和滚动。').fontSize(UiFont.bodySm).fontColor(UiColor.secondary).width('100%')
     }
     if(this.route==='more'){
       if(!this.desktopControls){
@@ -964,14 +962,14 @@ export struct RemoteOperationsPanel {
       if(this.desktopControls && this.portMappingAvailable){
         this.action('端口映射','','openPortMapping',this.ready,()=>this.open('port_mapping'))
       }
-      this.action('文件传输','浏览、上传与下载','openFiles',this.ready,this.onFiles)
-      this.action('剪贴板','手动发送或接收文字','openClipboard',this.ready,this.onClipboard)
+      this.action('文件传输','','openFiles',this.ready,this.onFiles)
+      this.action('剪贴板','','openClipboard',this.ready,this.onClipboard)
       this.action('网络状态','','openNetwork',true,()=>this.open('net'))
       this.section('设备与会话')
       this.action('保存桌面封面',this.thumbnailHint,'saveDesktopThumbnail',this.ready&&!this.thumbnailPending,this.onThumbnail)
-      this.action('设备控制','锁屏与电源','openPower',true,()=>this.open('power'))
+      this.action('设备控制','','openPower',true,()=>this.open('power'))
       if(this.deviceKey.length&&this.deviceKey!=='assistance'){
-        this.action('快速启动','已添加的电脑应用','openPinnedApps',this.ready,()=>this.openApps())
+        this.action('快速启动','','openPinnedApps',this.ready,()=>this.openApps())
       }
       this.action('交互终端','使用当前授权会话，手动输入','openTerminal',this.ready,this.onTerminal)
       this.action('释放全部输入','','releaseAllInputs',true,this.onRelease)

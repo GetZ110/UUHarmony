@@ -1,8 +1,8 @@
 import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
-import { AppNavigation } from '../pc/AppNavigation';
+import { AppNavigation, PcNavigationLayout } from '../pc/AppNavigation';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { phoneLandscape, compactPhoneLayout } from './DeviceLayoutModel';
-import { LibraryTabs } from './LibraryTabs';
+import { LibraryTabs, libraryScrollBottom } from './LibraryTabs';
 import { libraryTabState } from './LibraryTabState';
 import { client } from './AuthClient';
 import { session } from './SessionClient';
@@ -67,29 +67,39 @@ struct Assistance {
   }
   @Builder
   private pageBody() {
-    Row({space:this.sideNavigation()?8:20}) {
+    Row({space:pcHost.supported?PcNavigationLayout.gap:(this.sideNavigation()?8:20)}) {
       if(!pcHost.supported&&this.sideNavigation()){LibraryTabs({selected:'assistance',vertical:true,onSelect:(tab:string)=>this.navigate(tab)})}
-      if(pcHost.supported&&this.windowWidth>=840){AppNavigation({selected:'assistance',wide:true,onSelect:(page:string)=>this.navigate(page)})}
+      if(pcHost.supported&&this.windowWidth>=PcNavigationLayout.wideAt){AppNavigation({selected:'assistance',wide:true,onSelect:(page:string)=>this.navigate(page)})}
     Column({space:this.floatingTabs()?0:(this.compact()?UiSpace.gapSm:UiSpace.pageInset)}) {
-      if(pcHost.supported&&this.windowWidth<840){AppNavigation({selected:'assistance',onSelect:(page:string)=>this.navigate(page)})}
+      if(pcHost.supported&&this.windowWidth<PcNavigationLayout.wideAt){AppNavigation({selected:'assistance',onSelect:(page:string)=>this.navigate(page)})}
       Text('远程协助').id('assistanceTitle').fontSize(this.compact()?UiFont.section:UiFont.title).fontWeight(FontWeight.Bold).fontColor(UiColor.text).width('100%')
-      Scroll(){
-        Column({space:this.compact()?UiSpace.gapSm:UiSpace.card}) {
-          Text('输入对方提供的设备 ID 和临时验证码。').fontSize(this.compact()?UiFont.caption:UiFont.body).fontColor(UiColor.secondary).width('100%')
-          TextInput({text:this.partnerId,placeholder:'对方设备 ID'}).height(this.compact()?44:undefined).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).maxLength(256).onChange((value:string)=>{this.partnerId=value;}).id('assistancePartnerId').accessibilityText('对方设备 ID')
-          TextInput({text:this.code,placeholder:'临时验证码'}).height(this.compact()?44:undefined).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).type(InputType.Password).maxLength(1024).onChange((value:string)=>{this.code=value;}).id('assistanceCode').accessibilityText('临时验证码')
-          if(this.sessionClosing){UiNotice({text:'正在断开连接，完成后即可再次协助。'})}
-          else if(this.message){UiNotice({text:this.message})}
-          UiActionButton({label:'发起远程协助',available:this.partnerId.trim().length>0&&this.code.trim().length>0&&!this.sessionBlocked,onAction:()=>this.connect()}).id('assistanceConnect')
-          Text('验证码仅用于本次连接，不会保存。请只协助你认识且已同意的人。').fontSize(this.compact()?UiFont.captionSm:UiFont.caption).fontColor(UiColor.secondary).width('100%')
-        }.width('100%').constraintSize(UiPageScaffold.content(760)).padding({bottom:this.floatingTabs()?0:UiSpace.panel}).alignItems(HorizontalAlign.Start)
-      }.id('assistanceFormScroll').margin({top:this.floatingTabs()?UiSpace.pageInset:0}).layoutWeight(1).width('100%').align(Alignment.TopStart).scrollBar(BarState.Off)
-      if(!pcHost.supported&&!this.sideNavigation()){
-        Row(){LibraryTabs({selected:'assistance',floating:this.floatingTabs(),onSelect:(tab:string)=>this.navigate(tab)})}
-          .width('100%').margin({top:this.floatingTabs()?UiSpace.gapSm:0})
+      if(this.floatingTabs()){
+        Stack({alignContent:Alignment.Bottom}){
+          Column(){this.assistanceForm()}.width('100%').height('100%')
+          LibraryTabs({selected:'assistance',floating:true,onSelect:(tab:string)=>this.navigate(tab)})
+        }.layoutWeight(1).width('100%').margin({top:UiSpace.pageInset})
+      }else{
+        this.assistanceForm()
+        if(!pcHost.supported&&!this.sideNavigation()){
+          Row(){LibraryTabs({selected:'assistance',floating:false,onSelect:(tab:string)=>this.navigate(tab)})}.width('100%')
+        }
       }
     }.layoutWeight(1).height('100%')
-    }.width('100%').layoutWeight(1).padding(UiPageScaffold.padding(this.safeTop,this.safeBottom,
+    }.width('100%').layoutWeight(1).alignItems(VerticalAlign.Top)
+      .padding(pcHost.supported?PcNavigationLayout.padding(this.safeTop,this.safeBottom):UiPageScaffold.padding(this.safeTop,this.safeBottom,
       this.compact()?UiSpace.compactPage:UiSpace.page,this.compact()?4:UiSpace.gap,this.floatingTabs()?0:(this.compact()?2:4))).backgroundColor(UiColor.background)
+  }
+  @Builder
+  private assistanceForm() {
+    Scroll(){
+      Column({space:this.compact()?UiSpace.gapSm:UiSpace.card}) {
+        TextInput({text:this.partnerId,placeholder:'对方设备 ID'}).height(this.compact()?44:undefined).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).maxLength(256).onChange((value:string)=>{this.partnerId=value;}).id('assistancePartnerId').accessibilityText('对方设备 ID')
+        TextInput({text:this.code,placeholder:'临时验证码'}).height(this.compact()?44:undefined).fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).backgroundColor(UiColor.surface).type(InputType.Password).maxLength(1024).onChange((value:string)=>{this.code=value;}).id('assistanceCode').accessibilityText('临时验证码')
+        if(this.sessionClosing){UiNotice({text:'正在断开连接，完成后即可再次协助。'})}
+        else if(this.message){UiNotice({text:this.message})}
+        UiActionButton({label:'发起远程协助',available:this.partnerId.trim().length>0&&this.code.trim().length>0&&!this.sessionBlocked,onAction:()=>this.connect()}).id('assistanceConnect')
+        Text('验证码仅用于本次连接，不会保存。请只协助你认识且已同意的人。').fontSize(this.compact()?UiFont.captionSm:UiFont.caption).fontColor(UiColor.secondary).width('100%')
+      }.width('100%').constraintSize(UiPageScaffold.content(760)).padding({bottom:libraryScrollBottom(this.floatingTabs(),UiSpace.panel)}).alignItems(HorizontalAlign.Start)
+    }.id('assistanceFormScroll').layoutWeight(1).width('100%').align(Alignment.TopStart).scrollBar(BarState.Off)
   }
 }

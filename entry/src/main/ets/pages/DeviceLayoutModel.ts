@@ -1,3 +1,5 @@
+export const DEVICE_COVER_RATIO: number = 4 / 3;
+
 export function compactPhoneLayout(deviceType:string,width:number,height:number,top:number,bottom:number):boolean {
   return deviceType==='phone' && width>height && height>0 && height-Math.max(0,top)-Math.max(0,bottom)<500;
 }

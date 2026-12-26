@@ -25,6 +25,16 @@ struct DecodeSize {
     int width = 0, height = 0;
     constexpr int64_t Pixels() const { return static_cast<int64_t>(width) * height; }
 };
+// A PC panel can fit more pixels than 1440p yet still miss the host's UHD tier.
+// Reserve that tier only when the hardware can also honor the requested frame rate.
+constexpr DecodeSize kUhd{3840, 2160};
+constexpr bool CanReserveUhd(DecodeSize panel, DecodeSize candidate, uint32_t targetFps, uint32_t supportedFps)
+{
+    return panel.height > 0 && panel.width >= panel.height && panel.width <= kUhd.width &&
+        panel.height <= kUhd.height && panel.Pixels() < kUhd.Pixels() &&
+        candidate.width == kUhd.width && candidate.height == kUhd.height &&
+        targetFps > 0 && supportedFps >= targetFps;
+}
 constexpr bool FitsDecodeAllocation(DecodeSize allocation, DecodeSize picture)
 {
     return picture.Pixels() <= allocation.Pixels();

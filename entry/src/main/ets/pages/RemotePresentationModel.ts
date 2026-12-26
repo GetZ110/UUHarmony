@@ -2,6 +2,7 @@ export interface RemotePresentationInput {
   width:number;height:number;left:number;right:number;top:number;bottom:number;
   railWidth:number;railHeight:number;mobile:boolean;panel:boolean;frameWidth:number;frameHeight:number;railTop?:number;
   pcControlsRight?:number;
+  nativePixelVp?:number; // vp per physical pixel when 1:1 display is requested
 }
 export interface RemotePresentation {
   x:number;y:number;width:number;height:number;panelX:number;panelY:number;panelWidth:number;panelHeight:number;
@@ -35,7 +36,14 @@ export function remotePresentation(v:RemotePresentationInput):RemotePresentation
     const panelWidth=Math.min(400,width-margin*2);
     const right=Math.min(Math.max(margin,positive(v.pcControlsRight??8)),width-margin-panelWidth);
     const panelHeight=Math.max(1,Math.min(620,available*0.8,Math.max(1,available-gap*2)));
-    return {x:x,y:y,width:width,height:available,panelX:x+width-panelWidth-right,panelY:y+gap,panelWidth:panelWidth,panelHeight:panelHeight};
+    // Resize the input stage and video together. Keep the controls anchored to the window.
+    const unit=positive(v.nativePixelVp??0);
+    const fw=positive(v.frameWidth)*unit,fh=positive(v.frameHeight)*unit;
+    const nativeSize=unit>0&&fw>0&&fh>0&&fw<=width&&fh<=available;
+    const stageX=nativeSize?Math.round((x+(width-fw)/2)/unit)*unit:x;
+    const stageY=nativeSize?Math.round((y+(available-fh)/2)/unit)*unit:y;
+    return {x:stageX,y:stageY,width:nativeSize?fw:width,height:nativeSize?fh:available,
+      panelX:x+width-panelWidth-right,panelY:y+gap,panelWidth:panelWidth,panelHeight:panelHeight};
   }
   const portrait=h>w;
   let height=available,panelHeight=!portrait?available:Math.min(340,available*0.72);

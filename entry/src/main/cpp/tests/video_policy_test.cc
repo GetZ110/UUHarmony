@@ -23,6 +23,14 @@ constexpr auto portrait = s5video::ChooseDecodeSize({3840,3840}, {1600,2560}, s5
 static_assert(landscape.width == 3840 && landscape.height == 2160);
 static_assert(portrait.width == 1600 && portrait.height == 2560);
 static_assert(!Supports4K({4096,4096}));
+static_assert(s5video::CanReserveUhd({3120,2080}, landscape, 90, 96));
+static_assert(s5video::CanReserveUhd({2560,1600}, landscape, 60, 60));
+static_assert(!s5video::CanReserveUhd({3120,2080}, landscape, 144, 96));
+static_assert(!s5video::CanReserveUhd({3120,2080}, landscape, 0, 96));
+static_assert(!s5video::CanReserveUhd({3120,2080}, {2560,1440}, 60, 96));
+static_assert(!s5video::CanReserveUhd({2080,3120}, landscape, 60, 96));
+static_assert(!s5video::CanReserveUhd({3840,2160}, landscape, 60, 96));
+static_assert(!s5video::CanReserveUhd({5120,1440}, landscape, 60, 96));
 
 constexpr auto wide = s5video::ChooseDecodeSize({5120,1440}, {}, s5video::kMultiPixelsPerDecoder,
     [](int, int64_t bound) { return static_cast<int>(std::min<int64_t>(1440, bound)); },

@@ -13,7 +13,8 @@ import { TabletEvent, TabletPoint } from './TabletTouch';
 import { RemoteInput } from './MobileInput';
 import { http, webSocket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
-import { BusinessError } from '@kit.BasicServicesKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { pcPlatform } from '../pc/PcHostModel';
 import { client } from './AuthClient';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CursorShapeData, isValidCursorShape } from './RemoteCursorModel';
@@ -612,7 +613,9 @@ class SessionClient {
     // envelope matches it; a zero size keeps the previous preset behaviour.
     const desiredW=this.viewerKnown?this.viewerWidth:0,desiredH=this.viewerKnown?this.viewerHeight:0;
     hilog.info(0x0303,'UUP0','decoder_desired viewerKnown=%{public}d viewer=%{public}dx%{public}d desired=%{public}dx%{public}d codecPref=%{public}d',this.viewerKnown?1:0,this.viewerWidth,this.viewerHeight,desiredW,desiredH,this.decoderPreference());
-    try{this.videoTask=startVideo(this.surface,this.decoderPreference(),desiredW,desiredH).then((raw:string)=>{this.videoSettled=true;const state=JSON.parse(raw) as VideoState;hilog.info(0x0303,'UUP0','video_release phase=%{public}s error=%{public}d first_failure=%{public}s code=%{public}d',state.phase||'released',state.error||0,state.failureStage||'none',state.systemCode||0);return raw;}).catch(()=>{this.videoSettled=true;return '{"error":-101,"failureStage":"napi_worker","failureKind":"local"}';});}
+    const pcTargetFps=this.viewerKnown&&!this.assistancePending&&!this.detailOwner&&pcPlatform(deviceInfo.deviceType)?
+      (this.pendingViewerFps||selectableFps(this.viewerRefresh,null)):0;
+    try{this.videoTask=startVideo(this.surface,this.decoderPreference(),desiredW,desiredH,pcTargetFps).then((raw:string)=>{this.videoSettled=true;const state=JSON.parse(raw) as VideoState;hilog.info(0x0303,'UUP0','video_release phase=%{public}s error=%{public}d first_failure=%{public}s code=%{public}d',state.phase||'released',state.error||0,state.failureStage||'none',state.systemCode||0);return raw;}).catch(()=>{this.videoSettled=true;return '{"error":-101,"failureStage":"napi_worker","failureKind":"local"}';});}
     catch(_){this.videoSettled=true;this.preparingFailure='video/napi_start code=-101 kind=local';return false;}
     const until=Date.now()+10000;
     while(run===this.epoch&&Date.now()<until){
@@ -783,11 +786,11 @@ class SessionClient {
     center.updateConnection();
     this.roomCodec=0;this.portraitStatus=[];this.latestDisplay=undefined;this.lastFrameDiagnostic='';this.lastReportDiagnostic='';this.lastConfigDiagnostic='';this.lastCaptureDiagnostic='';this.lastRtpDiagnosticAt=0;this.lastFailure='';this.connectionPhase=this.dataOnly?'preparing_data':'preparing_video';this.lastConnectionSummary='';this.diagnostic=this.dataOnly?'独立安全数据通道':'等待Surface';this.offline=false;this.busy=true;this.began=Date.now();const run=++this.epoch;
     try{
+      const assist=deviceKey==='assistance'&&this.assistancePending;
+      this.pendingViewerFps=!assist&&!this.dataOnly&&!this.multi&&!this.detailOwner?(this.videoPreferences?.loadTargetFps(deviceKey)??0):0;
       if(!this.dataOnly&&!await this.prepareVideo(run)){if(run===this.epoch){await this.cancel(this.preparingFailure||'video/initialize_unclassified code=-103 kind=local');}return;}if(run!==this.epoch){return;}
       this.markTiming(this.roomCodec===2?'hevc':'avc');
-      const assist=deviceKey==='assistance'&&this.assistancePending;
       const allowForce=forceJoin===true&&!retryH264&&!assist&&!this.dataOnly&&!this.detailOwner&&/^[a-f0-9]{64}$/.test(deviceKey);
-      this.pendingViewerFps=!assist&&!this.dataOnly&&!this.multi&&!this.detailOwner?(this.videoPreferences?.loadTargetFps(deviceKey)??0):0;
       const cursorPreference=this.videoPreferences?.loadWindowsCursorCapture();
       this.cursorCaptureFlag=cursorPreference===true;
       this.resetCursorShape();

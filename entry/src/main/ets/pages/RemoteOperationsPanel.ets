@@ -84,6 +84,8 @@ export struct BitrateSlider {
 @Component
 export struct RemoteOperationsPanel {
   @Prop desktopControls:boolean=false;
+  @Prop nativePixels:boolean=false;
+  onNativePixels:(value:boolean)=>void=()=>{};
   @Prop maxPanelHeight:number=0;
   private pcShrinkWrap():boolean { return this.desktopControls && this.maxPanelHeight > 0; }
   private pcBodyMaxHeight():number {
@@ -794,6 +796,19 @@ export struct RemoteOperationsPanel {
       },(screen:ScreenRow)=>this.screenKey(screen))
       this.superScreenSection()
       Divider().color(UiColor.divider).strokeWidth(1)
+      if(this.desktopControls&&!this.multiMode){
+        Text('本地显示').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+        Row({space:5}){
+          DisplayOption({controlId:'displayFit',label:'适应窗口',selected:!this.nativePixels,
+            onSelect:()=>this.onNativePixels(false)})
+          DisplayOption({controlId:'displayNativePixels',label:'1:1 像素',selected:this.nativePixels,
+            onSelect:()=>this.onNativePixels(true)})
+        }.width('100%')
+        if(this.nativePixels){
+          Text('按视频原大小居中，窗口较小时自动缩小。仅本次连接生效。')
+            .fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+        }
+      }
       if(this.multiMode){Text('请切换到单窗口模式调整码率').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')}
       Text('视频编码（下次连接生效） · 当前：'+(this.actualCodec===2?'H.265':this.actualCodec===1?'H.264':'尚未确定')).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
       Row({ space: 5 }) {

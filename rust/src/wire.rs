@@ -262,6 +262,28 @@ pub fn capability_rows_with(_active_codec:u32,width:u32,height:u32,declared_fps:
 pub fn capability_rows(active_codec:u32,width:u32,height:u32,declared_fps:u32)->(Vec<Decoder>,Vec<Codec>){
  capability_rows_with(active_codec,width,height,declared_fps,size_fps)
 }
+// A larger PC HEVC allocation must not also upgrade the inactive AVC decoder.
+// Keep the display modes and the existing local-size rows separate from the UHD ceiling.
+pub(crate) fn retain_pc_display_rows(shape:&mut Shape, active:u32, size_rate:fn(u32,u32)->u32) {
+    let (w,h)=(shape.width,shape.height);
+    if shape.platform!=3 || active!=2 || w>3840 || h>2160 || (w,h)==(3840,2160) ||
+       !shape.codecs.iter().any(|c|c.video_codec==active && (c.width,c.height)==(3840,2160)) {
+        return;
+    }
+    shape.decoders.retain(|d| d.codec==active || (d.width,d.height)!=(3840,2160));
+    let fps=size_rate(w,h);
+    if fps==0 {
+        shape.codecs.retain(|c|c.video_codec==active);
+        shape.decoders.retain(|d|d.codec==active);
+        return;
+    }
+    for c in &mut shape.codecs {
+        if c.video_codec!=active { c.width=w; c.height=h; }
+        if !shape.decoders.iter().any(|d|d.codec==c.video_codec && (d.width,d.height)==(w,h)) {
+            shape.decoders.push(Decoder{fps,codec:c.video_codec,width:w,height:h,chroma:1});
+        }
+    }
+}
 pub fn desktop_shape()->Shape {
  let mut shape:Shape=serde_json::from_str(r#"{"capture_type":1,"platform":3,"client_version":"","width":1280,"height":720,"fps":30,"chroma":1,"decoders":[{"fps":30,"codec":1,"width":1280,"height":720,"chroma":1}],"display_modes":[[1280,720,30]],"displays":[{"id":1,"fps":30,"type":0,"hdr":0}],"codecs":[{"video_codec":1,"chroma_sampling":1,"codec_impl":34,"bit_depth":8,"width":1280,"height":720}],"feature_flag":[[1,6],[2,2],[3,1],[4,2],[6,2],[7,2],[9,1]]}"#).unwrap();
  shape.client_version=CLIENT_VERSION.into();
@@ -287,6 +309,28 @@ pub fn desktop_shape()->Shape {
 #[cfg(test)]mod handshake_tests{
  use super::*;
  #[test]fn handshake_preserves_compatible_profile_and_remote_mode(){assert_eq!(H264_FMTP,"level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f");let options=desktop_shape().connect_options("synthetic",false).unwrap();let fields=decode_wire(&options).unwrap();let cap=fields.iter().find_map(|f|match(f.number,&f.value){(3,WireValue::Bytes(v))=>Some(*v),_=>None}).unwrap();assert!(decode_wire(cap).unwrap().iter().any(|f|f.number==4&&f.value==WireValue::Varint(3)));}
+ #[test]fn pc_uhd_preserves_display_and_only_raises_live_hevc() {
+    let mut shape=desktop_shape();
+    shape.width=3120;shape.height=2080;shape.display_modes=vec![[3120,2080,120]];
+    (shape.decoders,shape.codecs)=capability_rows_with(2,3840,2160,96,|_,_|144);
+    retain_pc_display_rows(&mut shape,2,|_,_|122);
+    assert_eq!(shape.display_modes,vec![[3120,2080,120]]);
+    assert_eq!(shape.decoders.iter().filter(|d|d.width==3840).count(),1);
+    assert!(shape.decoders.iter().any(|d|d.width==3840 && d.height==2160 && d.codec==2 && d.fps==96 && d.chroma==1));
+    assert_eq!(shape.decoders.iter().filter(|d|d.width==3120 && d.height==2080 && d.fps==122).count(),2);
+    assert!(shape.codecs.iter().any(|c|c.video_codec==1 && (c.width,c.height)==(3120,2080)));
+    assert!(shape.connect_options("synthetic",false).is_ok());
+ }
+ #[test]fn pc_uhd_ignores_mobile_avc_and_native_allocations() {
+    let mut shape=desktop_shape();
+    shape.width=1920;shape.height=1080;
+    for (platform,codec,w,h) in [(2,2,3840,2160),(3,1,3840,2160),(3,2,1920,1080)] {
+        shape.platform=platform;
+        (shape.decoders,shape.codecs)=capability_rows_with(codec,w,h,60,|_,_|0);
+        retain_pc_display_rows(&mut shape,codec,|_,_|panic!("unexpected probe"));
+        assert_eq!(shape.decoders.len(),2);
+    }
+ }
  #[test]fn capability_rows_declare_h265_h264_420_and_tiered_fps(){
   let(d,c)=capability_rows_with(1,3120,2080,60,|w,h| match(w,h){(3120,2080)=>240,(1920,1080)=>216,(3840,2160)=>240,_=>0});
   // 4:4:4 is deliberately not declared until the decoder proves stable.

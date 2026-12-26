@@ -457,6 +457,24 @@ const presentationGeometry = vm.runInNewContext(stripTypeScriptTypes(
   read('RemotePresentationModel.ts').replace(/^export /gm,'')+
   '\n({remotePresentation})'));
 
+test('PC 1:1 display aligns the video and input stage without moving controls or cropping', () => {
+  const { remotePresentation } = presentationGeometry;
+  const pc = { width: 1560, height: 989, left: 0, right: 0, top: 48, bottom: 0, railWidth: 0,
+    railHeight: 0, mobile: false, panel: true, frameWidth: 2560, frameHeight: 1600 };
+  const normal = remotePresentation(pc);
+  const native = remotePresentation({ ...pc, nativePixelVp: 0.5 });
+  assert.deepEqual([native.x, native.y, native.width, native.height], [140, 118.5, 1280, 800]);
+  for (const key of ['panelX','panelY','panelWidth','panelHeight']) assert.equal(native[key], normal[key]);
+  for (const change of [{width: 1100}, {height: 800}, {frameWidth: 3840, frameHeight: 2160},
+                        {mobile: true}, {frameWidth: 0}, {frameHeight: 0}]) {
+    const v = {...pc, ...change};
+    assert.deepEqual(remotePresentation({...v, nativePixelVp: 0.5}), remotePresentation(v));
+  }
+  const odd = remotePresentation({...pc, width:1561, nativePixelVp:1/1.9});
+  assert.equal(Math.round(odd.width*1.9),2560);
+  assert.ok(Math.abs(odd.x*1.9 - Math.round(odd.x*1.9))<1e-8);
+});
+
 test('PC remote menu caps width/height with breathing room while mobile presentation stays unchanged', () => {
   const { remotePresentation } = presentationGeometry;
   const large = remotePresentation({

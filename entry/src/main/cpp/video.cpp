@@ -179,6 +179,7 @@ struct Request {
     std::string Status() { std::lock_guard<std::mutex> lock(statusMutex); return status; }
     napi_deferred deferred = nullptr;
     s5video::DecodeSize desiredSize;
+    uint32_t pcTargetFps = 0;
     uint64_t surfaceId = 0;
     std::deque<Frame> frames; size_t queueBytes = 0, peakFrames = 0, peakBytes = 0;
     std::atomic_bool needIdr{true}, accepting{false};
@@ -370,7 +371,14 @@ bool Initialize(Request &r)
     { std::lock_guard<std::mutex> lock(r.diagnosticMutex); r.capabilities = "[" + hw.json + "," + sw.json + "]"; }
     r.Record(0, "QueryCapabilities");
     const bool multi = !r.legacyMode;
-    const auto hwEnvelope = DecodeEnvelope(hw.cap, codec, multi, r.desiredSize);
+    const auto localEnvelope = DecodeEnvelope(hw.cap, codec, multi, r.desiredSize);
+    auto hwEnvelope = localEnvelope;
+    if (!multi && hw.hardware && codec == 2 && r.pcTargetFps &&
+        localEnvelope.width == r.desiredSize.width && localEnvelope.height == r.desiredSize.height) {
+        const auto uhd = DecodeEnvelope(hw.cap, codec, false, s5video::kUhd);
+        const auto fps = DecoderFpsLimit(hw.cap, s5video::kUhd.width, s5video::kUhd.height);
+        if (s5video::CanReserveUhd(r.desiredSize, {uhd.width, uhd.height}, r.pcTargetFps, fps)) hwEnvelope = uhd;
+    }
     const auto swEnvelope = DecodeEnvelope(sw.cap, codec, multi, r.desiredSize);
     const bool swEligible = sw.cap && !sw.hardware && sw.sizeSupported && !sw.name.empty() && sw.name != hw.name && swEnvelope.width > 0;
     const Capability *selected = hw.cap && hw.hardware && hw.sizeSupported && !hw.name.empty() && hwEnvelope.width > 0 ? &hw : (swEligible ? &sw : nullptr);
@@ -379,7 +387,7 @@ bool Initialize(Request &r)
         if (codec == 2 && r.requestedCodec == 0) { Log("FALLBACK codec=HEVC reason=capability next=AVC"); continue; }
         r.Fail(-2, codec == 2 ? "NoHEVCCapabilityFor1280x720" : "NoH264CapabilityFor1280x720"); return false;
     }
-    for (unsigned attempt = 1; attempt <= 2 && selected; ++attempt) {
+    for (unsigned attempt = 1; attempt <= 2 && selected;) {
         if (r.Stopping() || r.error.load()) return false;
         const bool rgba = s5video::UseSoftwareRgba(selected->hardware, selected->pixelCode == AV_ERR_OK, selected->rgba);
         const auto envelope = selected == &hw ? hwEnvelope : swEnvelope;
@@ -445,18 +453,28 @@ bool Initialize(Request &r)
             }
             if (!configureUnsupported) { r.Fail(cc, "Configure", true); return false; }
         }
+        const bool retryLocal = selected == &hw && configureUnsupported &&
+            (envelope.width != localEnvelope.width || envelope.height != localEnvelope.height) &&
+            !r.Stopping() && !r.error.load();
         const bool fallback = s5video::CanFallback(selected->hardware, attempt, swEligible, createUnavailable, configureUnsupported, r.Stopping() || r.error.load());
         const bool nextCodec = codec == 2 && r.requestedCodec == 0 && !fallback && (createUnavailable || configureUnsupported) && !r.Stopping() && !r.error.load();
-        if (!fallback && !nextCodec) { r.Fail(createUnavailable ? -3 : AV_ERR_UNSUPPORT, createUnavailable ? "CreateByName" : "Configure", !createUnavailable); return false; }
+        if (!retryLocal && !fallback && !nextCodec) { r.Fail(createUnavailable ? -3 : AV_ERR_UNSUPPORT, createUnavailable ? "CreateByName" : "Configure", !createUnavailable); return false; }
         if (r.codec) {
             r.Phase("fallback_destroy"); const auto dc = OH_VideoDecoder_Destroy(r.codec); r.Record(dc, "FallbackDestroy");
             if (dc != AV_ERR_OK) { r.safeToDelete = false; r.nativeBlocked.store(true); r.Fail(dc, "FallbackDestroy", true); return false; }
             r.codec = nullptr;
             { std::lock_guard<std::mutex> lock(r.mutex); r.inputs.clear(); r.outputs.clear(); }
         }
+        if (retryLocal) {
+            // Retry the original allocation once before using the normal software/AVC fallback.
+            hwEnvelope = localEnvelope;
+            Log("FALLBACK reason=uhd_configure_unsupported next=local_envelope");
+            continue;
+        }
         if (nextCodec) { Log("FALLBACK codec=HEVC reason=%s next=AVC", createUnavailable ? "create_unavailable" : "configure_unsupported"); break; }
         Log("FALLBACK reason=%s next=system_software attempts_max=2", createUnavailable ? "hardware_create_unavailable" : "configure_unsupported");
         selected = &sw;
+        ++attempt;
     }
     }
     return false;
@@ -842,7 +860,7 @@ bool Surface(napi_env env, napi_value value, uint64_t &sid)
     char surface[32]{}; size_t len = 0;
     return napi_get_value_string_utf8(env, value, surface, sizeof(surface), &len) == napi_ok && s5video::ParseSurfaceId(surface, len, sid);
 }
-napi_value StartRequest(napi_env env, const RequestPtr &r, uint64_t sid, uint32_t codec, s5video::DecodeSize desired = {})
+napi_value StartRequest(napi_env env, const RequestPtr &r, uint64_t sid, uint32_t codec, s5video::DecodeSize desired = {}, uint32_t pcTargetFps = 0)
 {
     const char *failure = nullptr;
     {
@@ -852,7 +870,7 @@ napi_value StartRequest(napi_env env, const RequestPtr &r, uint64_t sid, uint32_
             for (const auto &other : gSlots) {
                 if (other && other != r && other->surfaceId == sid && (other->running.load() || other->nativeBlocked.load())) { failure = "Surface is already leased by another renderer"; break; }
             }
-            if (!failure) { r->surfaceId = sid; r->requestedCodec = static_cast<int>(codec); r->desiredSize = desired; r->startConsumed = true; }
+            if (!failure) { r->surfaceId = sid; r->requestedCodec = static_cast<int>(codec); r->desiredSize = desired; r->pcTargetFps = pcTargetFps; r->startConsumed = true; }
         }
     }
     if (failure) { napi_throw_error(env, nullptr, failure); return nullptr; }
@@ -892,7 +910,7 @@ napi_value StartRequest(napi_env env, const RequestPtr &r, uint64_t sid, uint32_
 }
 napi_value Play(napi_env env, napi_callback_info info)
 {
-    size_t argc = 4; napi_value argv[4]; napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    size_t argc = 5; napi_value argv[5]; napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     {
         std::lock_guard<std::mutex> lock(gRegistryMutex);
         if (gSlots[0] && (gSlots[0]->nativeBlocked.load() || gSlots[0]->running.load())) {
@@ -900,10 +918,11 @@ napi_value Play(napi_env env, napi_callback_info info)
         }
     }
     uint64_t sid = 0;
-    uint32_t codec = 0, width = 0, height = 0;
-    if (argc < 1 || argc == 3 || argc > 4 || !Surface(env, argv[0], sid) ||
+    uint32_t codec = 0, width = 0, height = 0, pcTargetFps = 0;
+    if (argc < 1 || argc == 3 || argc > 5 || !Surface(env, argv[0], sid) ||
         (argc >= 2 && (!Uint32(env, argv[1], codec) || codec > 2)) ||
-        (argc == 4 && (!Uint32(env, argv[2], width) || !Uint32(env, argv[3], height) ||
+        (argc == 5 && !Uint32(env, argv[4], pcTargetFps)) ||
+        (argc >= 4 && (!Uint32(env, argv[2], width) || !Uint32(env, argv[3], height) ||
                        width > s5video::kMaxViewerDimension || height > s5video::kMaxViewerDimension))) {
         const std::string text = R"({"ready":false,"starting":false,"running":false,"phase":"failed","error":-42,"failureStage":"SurfaceId","firstError":-42,"systemCode":null,"failureKind":"local"})";
         if (auto r = Legacy()) r->SetStatus(text);
@@ -914,7 +933,7 @@ napi_value Play(napi_env env, napi_callback_info info)
     if (!r) { napi_throw_error(env, nullptr, failure); return nullptr; }
     // A caller-supplied desired size lets Envelope keep the native screen size
     // (e.g. 3120x2080) instead of falling back to a smaller preset envelope.
-    napi_value result = StartRequest(env, r, sid, codec, {static_cast<int>(width), static_cast<int>(height)});
+    napi_value result = StartRequest(env, r, sid, codec, {static_cast<int>(width), static_cast<int>(height)}, pcTargetFps);
     // Legacy callers have no reservation handle to cancel after a failed start.
     if (!result) RequestStop(r, true);
     return result;

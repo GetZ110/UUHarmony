@@ -74,6 +74,9 @@ impl SignalCore {
    if !self.multi_video {
     let(decoders,codecs)=crate::wire::capability_rows(codec as u32,w as u32,h as u32,fps.max(1));
     shape.decoders=decoders;shape.codecs=codecs;
+    if self.capture_type==1 {
+     crate::wire::retain_pc_display_rows(&mut shape,codec as u32,crate::wire::size_fps);
+    }
    }}else if self.multi_video{return self.fail("primary_decoder_not_ready")}
   if self.capture_type == crate::port_mapping::CAPTURE_TYPE {
    shape.decoders.clear();

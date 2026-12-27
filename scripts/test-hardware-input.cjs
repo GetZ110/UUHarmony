@@ -24,6 +24,19 @@ function load() {
   return { api, advance: ms => { now += ms; } };
 }
 
+test('Mac keypad retains extended Enter, separator and equals across cancellation',()=>{
+  const {api}=load();
+  const events=[];
+  const input=new api.HardwareInput(batch=>{events.push(...batch);return true;},()=>true);
+  input.setGate(true,true,true);
+  for(const code of [2054,2119,2118,2120])assert.equal(input.key(code,true),true);
+  assert.deepEqual(events.map(e=>e.key),[13,0xe8,108,0x92]);
+  assert.equal(input.cancel(),true);
+  assert.deepEqual(events.slice(4).map(e=>e.key),[0x92,108,0xe8,13]);
+  assert.equal(api.harmonyKeyToVk(2119),13);
+  assert.equal(api.harmonyKeyToVk(2118),108);
+  assert.equal(api.harmonyKeyToVk(2120),undefined);
+});
 const BACKSPACE = 2055;
 const TAB = 2049;
 const DELETE = 2071;

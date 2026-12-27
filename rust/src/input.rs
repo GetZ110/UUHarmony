@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! CONTROL input for the Windows target. Upstream @ 6bf05a6361e58dbeec5846f044d234bed04fcf02:
+//! CONTROL input for Windows-compatible and Mac desktops. Upstream @ 6bf05a6361e58dbeec5846f044d234bed04fcf02:
 //! src/viewer/input.rs:4-17,70-102 (VK, buttons, scroll, releases, heartbeat),
 //! src/viewer/sdl.rs:369 (left=1/right=2/middle=4),
 //! src/control_protocol.rs:18,30-70 (relative deltas and text_input.content).
@@ -126,9 +126,96 @@ impl InputEvent {
     }
 }
 
+// Physical VK positions from HardwareInputModel / RemoteKeyboardKeys. Derived
+// by matching the same HID usage in the upstream viewer's Windows and Darwin
+// tables. Zero is a valid emitted CGKeyCode (A), never a valid incoming VK.
+fn mac_keycode(vk: u8) -> Option<u8> {
+    const LETTERS: [u8; 26] = [
+        0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46,
+        45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6,
+    ];
+    const DIGITS: [u8; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25];
+    const FUNCTION: [u8; 19] = [
+        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111,
+        105, 107, 113, 106, 64, 79, 80,
+    ];
+    const KEYPAD: [u8; 10] = [82, 83, 84, 85, 86, 87, 88, 89, 91, 92];
+    Some(match vk {
+        b'A'..=b'Z' => LETTERS[(vk - b'A') as usize],
+        b'0'..=b'9' => DIGITS[(vk - b'0') as usize],
+        0x70..=0x82 => FUNCTION[(vk - 0x70) as usize],
+        0x60..=0x69 => KEYPAD[(vk - 0x60) as usize],
+        // The UI reserves 0xe8 (unassigned VK) exclusively as a local marker
+        // for extended Return on Mac. Never sent over CONTROL.
+        0xe8 => 76, 0x6c => 95, 0x92 => 81,
+        0x6a => 67, 0x6b => 69, 0x6d => 78, 0x6e => 65, 0x6f => 75, 0x90 => 71,
+        8 => 51, 9 => 48, 13 => 36, 20 => 57, 27 => 53, 32 => 49,
+        33 => 116, 34 => 121, 35 => 119, 36 => 115, // Page Up/Down, End, Home
+        37 => 123, 38 => 126, 39 => 124, 40 => 125,
+        45 => 114, 46 => 117, // Insert (Help), Forward Delete
+        0xba => 41, 0xbb => 24, 0xbc => 43, 0xbd => 27, 0xbe => 47, 0xbf => 44,
+        0xc0 => 50, 0xdb => 33, 0xdc => 42, 0xdd => 30, 0xde => 39, 0xe2 => 10,
+        0x5b => 55, 0x5c => 54, // Command
+        16 | 0xa0 => 56, 0xa1 => 60, // Shift
+        17 | 0xa2 => 59, 0xa3 => 62, // Control
+        18 | 0xa4 => 58, 0xa5 => 61, // Option
+        44 => 105, 145 => 107, 19 => 113, 93 => 110,
+        _ => return None,
+    })
+}
+
+#[cfg(any(test,target_env="ohos"))]
+pub struct HoldHeartbeat(tokio::sync::watch::Sender<bool>);
+#[cfg(any(test,target_env="ohos"))]
+impl Default for HoldHeartbeat {
+    fn default()->Self { Self(tokio::sync::watch::channel(false).0) }
+}
+#[cfg(any(test,target_env="ohos"))]
+impl HoldHeartbeat {
+    pub fn subscribe(&self)->tokio::sync::watch::Receiver<bool>{self.0.subscribe()}
+    pub fn stop(&self){self.0.send_replace(false);}
+    // Failed Up remains in InputState for cleanup, but must not renew the
+    // remote watchdog. Only successful regular input can enable it again.
+    pub fn sent(&self,held:&InputState,allowed:bool){
+        self.0.send_replace(allowed&&(held.key_count()>0||held.button_count()>0));
+    }
+}
 #[derive(Default)]
 pub struct InputState { keys: BTreeSet<u8>, buttons: BTreeSet<u8>, pad_attached: bool }
 impl InputState {
+    pub fn starts_hold(&self, event:&InputEvent, mac:bool)->bool {
+        mac && self.keys.is_empty() && self.buttons.is_empty()
+            && matches!(event,InputEvent::Key{down:true,..}|InputEvent::Button{down:true,..})
+    }
+    // Map only on ingress. The held registry, normal Up, and release_all all
+    // use wire codes. Never translate a release from the registry a second time.
+    pub fn for_target(&self, event: InputEvent, mac: bool) -> Option<InputEvent> {
+        if !mac {
+            // An old saved shortcut may contain the private Mac keypad Enter marker.
+            return (!matches!(event,InputEvent::Key{key:0xe8,..})).then_some(event);
+        }
+        match event {
+            InputEvent::Key { key, down } => {
+                let code = mac_keycode(key)?;
+                // Windows-only shortcuts can also arrive from a hardware keyboard
+                // or a saved macro. An ignored Down must not leak its later Up.
+                if down && ((key == b'D' && (self.keys.contains(&55) || self.keys.contains(&54)))
+                    || (key == 9 && (self.keys.contains(&58) || self.keys.contains(&61)))) {
+                    return None;
+                }
+                if !down && !self.keys.contains(&code) { return None; }
+                Some(InputEvent::Key { key: code, down })
+            }
+            // Mac heartbeat is issued only by the peer-scoped hold timer.
+            InputEvent::Heartbeat => None,
+            // Upstream viewer #232 uses MK_MBUTTON. Side buttons and native
+            // gamepads have no confirmed Mac mapping.
+            InputEvent::Button { button: 4, down } => Some(InputEvent::Button { button: 16, down }),
+            InputEvent::Button { button: 8 | 16, .. } |
+            InputEvent::PadConnect | InputEvent::PadUpdate(_) | InputEvent::PadDisconnect => None,
+            _ => Some(event),
+        }
+    }
     /// Register a press BEFORE awaiting transport: a cancelled/failed send may have
     /// enqueued bytes. Keep it until a release succeeds. Repeated downs are suppressed,
     /// as in upstream Input::key/button; unmatched ups are allowed for recovery.
@@ -176,6 +263,130 @@ impl InputState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_physical_keys_and_windows_passthrough() {
+        let cases: &[(u8, &[u8])] = &[
+            (65, &[0,11,8,2,14,3,5,4,34,38,40,37,46,45,31,35,12,15,1,17,32,9,13,7,16,6]),
+            (48, &[29,18,19,20,21,23,22,26,28,25]),
+            (112, &[122,120,99,118,96,97,98,100,101,109,103,111,105,107,113,106,64,79,80]),
+            (96, &[82,83,84,85,86,87,88,89,91,92,67,69,95]), (146,&[81]), (232,&[76]), (109, &[78,65,75]),
+            (8, &[51,48]), (13, &[36]), (16, &[56,59,58,113,57]), (27, &[53]),
+            (32, &[49,116,121,119,115,123,126,124,125]), (44, &[105,114,117]),
+            (91, &[55,54,110]), (144, &[71,107]), (160, &[56,60,59,62,58,61]),
+            (186, &[41,24,43,27,47,44,50]), (219, &[33,42,30,39]), (226, &[10]),
+        ];
+        let mut state = InputState::default();
+        for &(start, codes) in cases {
+            for (index, &code) in codes.iter().enumerate() {
+                let vk = start + index as u8;
+                for down in [true, false] {
+                    let event = state.for_target(InputEvent::Key {key:vk, down}, true).unwrap();
+                    assert_eq!(event.wire()["key"], code, "VK {vk}");
+                    assert!(state.before_send(&event).unwrap());
+                    state.sent(&event);
+                }
+                assert_eq!(state.key_count(), 0);
+            }
+        }
+        for vk in 1..=254 {
+            let event = InputEvent::Key {key:vk, down:true};
+            let original = event.wire();
+            if vk == 0xe8 {
+                for down in [true,false] {
+                    assert!(state.for_target(InputEvent::Key{key:vk,down},false).is_none());
+                }
+            } else {assert_eq!(state.for_target(event, false).unwrap().wire(), original);}
+        }
+        assert!(state.for_target(InputEvent::Key {key:254,down:true},true).is_none());
+    }
+
+    #[test]
+    fn mac_release_retries_wire_codes_and_blocks_windows_combos() {
+        let mut state = InputState::default();
+        let key = |vk,down| InputEvent::Key {key:vk, down};
+        for vk in [91,164,162,65,49,8,32] {
+            let event = state.for_target(key(vk,true),true).unwrap();
+            assert!(state.before_send(&event).unwrap());
+            assert!(!state.before_send(&event).unwrap());
+        }
+        for vk in [68,9] {
+            for down in [true,false] { assert!(state.for_target(key(vk,down),true).is_none()); }
+        }
+        let up = state.for_target(key(49,false),true).unwrap();
+        assert_eq!(up.wire()["key"],18);
+        state.sent(&up);
+        let releases = state.releases();
+        let codes:Vec<_> = releases.iter().map(|e|e.wire()["key"].as_u64().unwrap()).collect();
+        assert_eq!(codes, [0,49,51,55,58,59]);
+        for event in releases {
+            assert_eq!(event.wire()["action"],"kbd_release");
+            if event.wire()["key"]!=55 { state.sent(&event); }
+        }
+        assert_eq!(state.releases()[0].wire(),json!({"action":"kbd_release","key":55}));
+        state.sent(&key(55,false));
+        assert!(state.releases().is_empty());
+        assert!(state.for_target(key(91,false),true).is_none());
+    }
+
+    #[test]
+    fn idle_to_pressed_primes_watchdog_before_even_a_short_press() {
+        let mut state=InputState::default();
+        for down in [InputEvent::Button{button:1,down:true},InputEvent::Key{key:55,down:true}] {
+            assert!(!state.starts_hold(&down,false));
+            assert!(state.starts_hold(&down,true));
+            assert!(state.before_send(&down).unwrap());
+            assert!(!state.starts_hold(&down,true));
+            assert!(!state.starts_hold(&InputEvent::Button{button:4,down:true},true));
+            for up in state.releases() {
+                assert!(!state.starts_hold(&up,true));
+                state.sent(&up);
+            }
+            assert!(state.starts_hold(&down,true));
+        }
+        assert!(!state.starts_hold(&InputEvent::Heartbeat,true));
+    }
+
+    #[test]
+    fn heartbeat_requires_held_keys_or_buttons_and_stops_even_on_failed_release() {
+        let mut state=InputState::default();
+        let hold=HoldHeartbeat::default();
+        let mut ticks=hold.subscribe();
+        assert!(!*ticks.borrow_and_update());
+        for press in [InputEvent::Key{key:0,down:true},InputEvent::Button{button:16,down:true}] {
+            assert!(state.before_send(&press).unwrap());
+            state.sent(&press);
+            hold.sent(&state,true);
+            assert!(*ticks.borrow_and_update());
+            hold.stop(); // blur / background, even if release times out
+            assert!(ticks.has_changed().unwrap());
+            assert!(!*ticks.borrow_and_update());
+            assert_eq!(state.held_count(),1);
+            hold.sent(&state,false); // watch
+            assert!(!*ticks.borrow_and_update());
+            state.sent(&state.releases()[0]);
+            hold.sent(&state,true);
+            assert!(!*ticks.borrow_and_update());
+        }
+        assert!(state.for_target(InputEvent::Heartbeat,true).is_none());
+    }
+
+    #[test]
+    fn mac_middle_and_wheel_use_viewer_conventions() {
+        let mut state=InputState::default();
+        for (button,code) in [(1,1),(2,2),(4,16)] {
+            let button_down=InputEvent::Button{button,down:true};
+            let press=state.for_target(button_down,true).unwrap();
+            assert_eq!(press.wire()["button"],code);
+            assert!(state.before_send(&press).unwrap());
+            assert_eq!(state.releases()[0].wire()["button"],code);
+            state.sent(&state.for_target(InputEvent::Button{button,down:false},true).unwrap());
+        }
+        for event in [InputEvent::Absolute{x:0.2,y:0.8},InputEvent::Scroll{x:-120,y:120}] {
+            let wire=event.wire();
+            assert_eq!(state.for_target(event,true).unwrap().wire(),wire);
+        }
+    }
+
     #[test]
     fn gamepad_validation_order_and_release() {
         let mut state = InputState::default();

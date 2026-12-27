@@ -4,6 +4,7 @@ import { toolbarStep } from './RemoteToolbarModel';
 // This overlay never owns the Surface, session or model subscriptions.
 @Component
 export struct RemoteToolsRail {
+  @Prop macTarget:boolean=false;
   @Prop @Watch('restartIdle') idleSeconds:number=0;
   onIdle:()=>void=()=>{};
   private idleTimer:number=-1;
@@ -54,12 +55,12 @@ export struct RemoteToolsRail {
   build(){
     Flex({direction:this.horizontal?FlexDirection.Row:FlexDirection.Column}){
       this.action($r('sys.symbol.gearshape'),'操作','railControls',this.onControls)
-      this.action($r('sys.symbol.desktop'),'显示器','railMonitors',this.onMonitors)
+      this.action($r('sys.symbol.desktop'),this.macTarget?'显示':'显示器','railMonitors',this.onMonitors)
       this.action($r('sys.symbol.keyboard'),'键盘','railKeyboard',this.onKeyboard)
-      this.action($r('sys.symbol.display'),'显示桌面','railDesktop',this.onDesktop)
-      this.action($r('sys.symbol.rectangle_on_rectangle'),'切换窗口','railWindows',this.onWindows)
+      if(!this.macTarget){this.action($r('sys.symbol.display'),'显示桌面','railDesktop',this.onDesktop)}
+      this.action($r('sys.symbol.rectangle_on_rectangle'),this.macTarget?'切换应用':'切换窗口','railWindows',this.onWindows)
     }.id('remoteToolsRail').backgroundColor(UiColor.surface).borderRadius(UiSpace.buttonRadius).padding(4).height(this.availableHeight).width(this.availableWidth).hitTestBehavior(HitTestMode.Default)
-      .accessibilityDescription(this.screenLabel+(this.horizontal?'。左右滑动切换显示器。':'。上下滑动切换显示器。'))
+      .accessibilityDescription(this.macTarget?'Mac 单屏模式':this.screenLabel+(this.horizontal?'。左右滑动切换显示器。':'。上下滑动切换显示器。'))
       .onTouch((e:TouchEvent)=>{
         e.stopPropagation();
         if(e.type===TouchType.Down){this.pressed=true;this.cancelIdle();this.swiping=false;this.onBegin();}

@@ -55,6 +55,23 @@ test('validates cursor shapes with PNG or non-zero cursorType', () => {
   }), true);
 });
 
+test('Mac Retina overlay applies each video scale to the logical size and hotspot', () => {
+  const shape = { revision:1, hash:'mac', cursorType:0, width:16, height:12, hotX:3, hotY:4,
+    scaleX:2, scaleY:1.5, pngBase64:'AAA=' };
+  const layout = model.mobileCursorLayout(shape, 1, undefined, 0.75);
+  assert.deepEqual([layout.widthVp,layout.heightVp,layout.hotXvp,layout.hotYvp], [24,13.5,4.5,4.5]);
+  const fallback=model.mobileCursorLayout({...shape,scaleX:undefined,scaleY:undefined},1,undefined,1);
+  for(const bad of [0,undefined,Infinity,NaN,-1,17,1e-310]){
+    const both=model.mobileCursorLayout({...shape,scaleX:bad,scaleY:bad},1,undefined,1);
+    assert.deepEqual(both,fallback);
+    assert.ok([both.widthVp,both.heightVp,both.hotXvp,both.hotYvp].every(Number.isFinite));
+    const defaults=model.mobileCursorLayout({...shape,scaleX:bad,scaleY:bad,hotX:NaN,hotY:Infinity},1,undefined,1);
+    assert.deepEqual([defaults.hotXvp,defaults.hotYvp],[0,0]);
+    assert.deepEqual(model.mobileCursorLayout({...shape,scaleX:bad},1,undefined,1),fallback);
+    assert.deepEqual(model.mobileCursorLayout({...shape,scaleY:bad},1,undefined,1),fallback);
+  }
+});
+
 test('scales mobile cursor bitmaps with the displayed video and keeps hotspot aligned', () => {
   const ibeam = {
     revision: 1, hash: 'h1', cursorType: 32513, width: 32, height: 32, hotX: 8, hotY: 9, pngBase64: 'AAA=',

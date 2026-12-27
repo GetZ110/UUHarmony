@@ -237,17 +237,17 @@ export class RemotePreferences {
     this.tail=next;return next;
   }
 
-  loadCustomShortcuts(): string {
+  loadCustomShortcuts(mac:boolean=false): string {
     try {
-      const value = this.getStore().getSync('customShortcuts', '');
+      const value = this.getStore().getSync(mac?'customShortcutsMac':'customShortcuts', '');
       return typeof value === 'string' ? value : '';
     } catch (_) { return ''; }
   }
-  saveCustomShortcuts(json: string): Promise<boolean> {
+  saveCustomShortcuts(json: string, mac:boolean=false): Promise<boolean> {
     const next = this.tail.then(async () => {
       try {
         const store = this.getStore();
-        store.putSync('customShortcuts', json);
+        store.putSync(mac?'customShortcutsMac':'customShortcuts', json);
         await store.flush();
         return true;
       } catch (_) { return false; }

@@ -98,13 +98,21 @@ struct Devices {
     this.offSession=session.monitorState((blocked:boolean)=>{
       const wasClosing=this.sessionClosing;
       this.sessionClosing=session.isClosing;this.sessionBlocked=blocked;
-      if(!blocked&&wasClosing&&this.visible){this.ensureActiveAccount();this.rebuild();}
+      if(!blocked&&wasClosing&&this.visible){
+        this.ensureActiveAccount();this.rebuild();
+        this.showUnconfirmedLeave();
+      }
       if(!blocked&&this.refreshQueued){this.autoRefresh(true);}
     });
     this.offShare=pcHost.observe(()=>{this.sharing=pcHost.blocksOutgoing;});
     this.offAccounts=accounts.monitor(()=>this.onAccountsChanged());
     this.timer = setInterval(() => { this.rebuild();this.autoRefresh(); }, 5000);
     this.autoRefresh(true);
+  }
+  private showUnconfirmedLeave():void{
+    if(session.cloudCleanupUnconfirmed&&session.text.includes('云端清理未确认')){
+      this.showResult('云端清理未确认，请刷新设备列表后重试');
+    }
   }
   aboutToDisappear(): void {
     this.clearNotice();deviceLockRequest.takeResult(this.selectedKey);this.actionEpoch++;this.confirming=false;this.closeDetailSession();this.visible = false;this.offThumbnails();this.offWallpapers();deviceWallpapers.setVisible(false);
@@ -117,7 +125,7 @@ struct Devices {
     this.sessionClosing=session.isClosing;this.sessionBlocked=session.busy||session.isClosing||session.detailSessionActive;
     this.navigating = false;this.confirming=false;
     deviceLockRequest.takeResult(this.selectedKey);
-    this.clearNotice();
+    this.clearNotice();this.showUnconfirmedLeave();
     this.filterAllAccounts=accountMeta.filterAllAccounts();
     this.ensureActiveAccount();this.refreshQueuedSlots=accounts.views().map((view:AuthView)=>view.loggedIn);this.refreshQueued=true;
     this.autoRefresh(true);this.rebuild();
@@ -260,6 +268,7 @@ struct Devices {
   }
   private controlDisconnectTarget(key:string):DeviceCard|undefined {
     const card=this.selected();
+    if(card?.macProtocol){return undefined;}
     return card?.key===key&&!card.current&&!this.stale&&card.participantToken?card:undefined;
   }
   private requestControlDisconnect(key:string):void{
@@ -347,6 +356,7 @@ struct Devices {
     this.message = '';
     session.startTiming();
     const target=await this.freshTarget(key,label);if(action!==this.actionEpoch||!this.visible){return;}if(!target){this.navigating=false;return;}
+    if(target.macProtocol&&initialTool!==''&&initialTool!=='watch'){this.message='Mac 仅支持桌面控制和观看。';this.navigating=false;return;}
     session.markTiming('target');
     const selected=await session.select(key,label,current);if(action!==this.actionEpoch||!this.visible){return;}
     if (!selected||!current()) {
@@ -430,7 +440,7 @@ struct Devices {
   private moreIcon(tool:string):Resource{return tool==='files'?$r('app.media.device_files'):tool==='watch'?$r('app.media.device_eye'):$r('app.media.device_grid');}
   private clearNotice():void{if(this.lockNoticeTimer>=0){clearTimeout(this.lockNoticeTimer);this.lockNoticeTimer=-1;}this.message='';}
   private showResult(result:string):void{this.clearNotice();const notice=lockResultNotice(result);if(notice){this.message=notice;const key=this.selectedKey;this.lockNoticeTimer=setTimeout(()=>{if(this.selectedKey===key){this.message='';}this.lockNoticeTimer=-1;},3500);}else{this.message=result;}}
-  private action(card:DeviceCard,tool:string):void{this.clearNotice();if(tool==='terminal'&&card.windowsProtocol){this.openTerminalHub(card);}else if(tool==='port_mapping'){this.openPortMapping(card);}else if(tool==='more'){this.more(card);}else if(tool==='files'){this.openFiles(card);}else if(tool==='watch'){this.connect(card,'watch');}else if(tool==='lock_now'){this.requestDetailSession(card,true);}else if(tool!=='wake'){this.connect(card,tool);}}
+  private action(card:DeviceCard,tool:string):void{this.clearNotice();if(card.macProtocol&&tool!=='watch'){this.message='Mac 仅支持桌面控制和观看。';return;}if(tool==='terminal'&&card.windowsProtocol){this.openTerminalHub(card);}else if(tool==='port_mapping'){this.openPortMapping(card);}else if(tool==='more'){this.more(card);}else if(tool==='files'){this.openFiles(card);}else if(tool==='watch'){this.connect(card,'watch');}else if(tool==='lock_now'){this.requestDetailSession(card,true);}else if(tool!=='wake'){this.connect(card,tool);}}
   private async openPortMapping(card:DeviceCard):Promise<void>{
     if(!this.visible||!pcHost.supported||!this.ready(card)||!card.windowsProtocol){return;}
     this.navigating=true;
@@ -669,7 +679,7 @@ struct Devices {
   }
   @Builder
   details(card:DeviceCard){
-    if(this.moreOpen){this.moreTools(card)}else{
+    if(this.moreOpen&&!card.macProtocol){this.moreTools(card)}else{
     Column({space:this.compact()?8:16}){
       UiPageHeader({title:card.name,titleLines:2,showBack:!this.split(),showClose:this.split(),
         statusLabel:this.selected()?.statusLabel||card.statusLabel,statusTone:this.stale?'unknown':(this.selected()?.presence||card.presence),
@@ -701,13 +711,17 @@ struct Devices {
           .accessibilityText(this.navigating?'正在打开…':card.connectable?'进入桌面，'+card.name:card.actionLabel)
           .accessibilityDescription(deviceWallpapers.label(card.key,client.activeSlot())).width('100%').height('auto').padding(0).backgroundColor(Color.Transparent).enabled(this.ready(card)).onClick(()=>this.connect(card))
         }
-        this.actionRow(card,$r('app.media.device_files'),'文件传输','','files')
+        if(card.macProtocol){
+          UiNotice({text:'Mac 支持单屏控制和观看，文件、终端及 Windows 专属工具暂未开放。'})
+        }else{
+          this.actionRow(card,$r('app.media.device_files'),'文件传输','','files')
+        }
         this.actionRow(card,$r('app.media.device_eye'),'观看模式','','watch')
-        this.actionRow(card,$r('app.media.device_grid'),'终端','','terminal')
+        if(!card.macProtocol){this.actionRow(card,$r('app.media.device_grid'),'终端','','terminal')}
         if(pcHost.supported&&card.windowsProtocol&&!card.current){
           this.actionRow(card,$r('app.media.device_grid'),'端口映射','','port_mapping')
         }
-        this.actionRow(card,$r('app.media.device_grid'),'更多','','more')
+        if(!card.macProtocol){this.actionRow(card,$r('app.media.device_grid'),'更多','','more')}
         if(card.category==='computer'&&card.windowsProtocol){PinnedApplications({deviceKey:card.key,deviceName:card.name,compact:this.compact(),ready:this.ready(card),launch:(id:string,name:string)=>this.connect(card,'app-'+id,name)})}
         if(!card.connectable){UiSecondaryButton({label:'刷新设备状态',onAction:()=>this.refresh()})}
       }.width('100%').padding({bottom:libraryScrollBottom(this.floatingTabs(),UiSpace.page)})}.layoutWeight(1).width('100%').align(Alignment.TopStart).id('deviceDetailsScroll').scrollBar(BarState.Off)

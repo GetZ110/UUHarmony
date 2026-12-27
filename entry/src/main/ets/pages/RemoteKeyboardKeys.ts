@@ -51,6 +51,13 @@ export const NUMBER_ROWS:ComputerKey[][]=[
   [new ComputerKey('0',96,2),new ComputerKey('.',110),new ComputerKey('Del',46)]
 ];
 
+// Extended Return uses the same Mac-only local marker as HardwareInputModel.
+export const MAC_NUMBER_ROWS:ComputerKey[][]=[
+  NUMBER_ROWS[0],NUMBER_ROWS[1],NUMBER_ROWS[2],
+  [new ComputerKey('1',97),new ComputerKey('2',98),new ComputerKey('3',99),new ComputerKey('Enter',0xe8)],
+  [new ComputerKey('0',96),new ComputerKey('.',110),new ComputerKey(',',108),new ComputerKey('=',0x92)]
+];
+
 // Six desktop rows. Reuse the original VK definitions and modifier dispatch.
 export const FULL_ROWS:ComputerKey[][]=[
   [new ComputerKey('Esc',27,1.5),...FUNCTION_ROWS[1].slice(0,3),...FUNCTION_ROWS[2].slice(0,3),

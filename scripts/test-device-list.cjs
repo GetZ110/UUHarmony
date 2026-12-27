@@ -144,7 +144,40 @@ test('names, hardware models, substrings and a controller header number are not 
     const row = card({ platform, os, name: 'HUAWEI MateBook Pro S', alias: 'HarmonyOS',
       device_name: 'OpenHarmony', model: 'MOR-M1', device_type: 'SGT-AL10' });
     assert.equal(row.platformLabel, label);
-    assert.equal(row.connectable, platform === 1);
+    assert.equal(row.connectable, platform === 1 || platform === 4);
+    assert.equal(row.windowsProtocol, platform === 1);
+    assert.equal(row.macProtocol, platform === 4);
+  }
+});
+
+test('Mac desktop and watch are independent of Windows tools', () => {
+  for (const fields of [{platform:4}, {platform:4, os:'macOS'}, {os:'Apple macOS 15'},
+    {os:'Darwin 24'}, {os:'Mac OS X 14'}, {os:'macOS',model:'Mac14,2'}, {os:'Darwin',device_model:'Mac16,10'}]) {
+    const mac = card(fields);
+    assert.equal(mac.platformLabel, 'Mac 电脑');
+    assert.equal(mac.category, 'computer');
+    assert.ok(mac.connectable && mac.macProtocol && !mac.windowsProtocol);
+    assert.equal(visibleDeviceCards([mac], false).length, 1);
+    assert.equal(detailSessionInvalidated([mac], key, mac.name, 1, 2, false), false);
+    assert.equal(detailSessionInvalidated([{...mac,presence:'offline'}], key, mac.name, 1, 2, false), true);
+  }
+  for (const fields of [{platform:4, status:'DISCONNECTED'}, {platform:4,status:'UNKNOWN'},
+    {platform:4,previousMobile:true}, {platform:4,localMobile:true}, {platform:4,os:'Windows 11'},
+    {platform:4,os:'HarmonyOS'}, {platform:4,os:'iOS Darwin'}, {platform:4,os:'Android'},
+    {platform:2,os:'macOS'}, {platform:3,os:'Darwin'}, {platform:5,os:'OS X'},
+    {platform:'4',os:'macOS'}, {os:'macOS',device_type:'tablet'}, {os:'Darwin',type:'phone'},
+    {os:'macOS',model:'Mac14,2',type:'iPhone15,2'}, {os:'OpenHarmony Darwin'}, {os:'NotMacOS'}, {os:'Windows OS X'}]) {
+    assert.equal(card(fields).connectable, false, JSON.stringify(fields));
+  }
+  for (const kind of ['Mac14','Mac,2','Mac14,','Mac14,2xx','Mac14,2,3','iPhone15,2','iPad12,1','iPod9','Android14','HarmonyOS 5','OHOS4','unknown',123]) {
+    for (const field of ['type','device_type','device_model','model','localDeviceType']) {
+      assert.equal(card({os:'Darwin',[field]:kind}).connectable,false,field+' '+kind);
+    }
+  }
+  assert.equal(card({platform:4}, true).connectable, false);
+  for(const os of ['Windows 11','macOS','Darwin','HarmonyOS 6']) {
+    const pc=card({platform:1,os});
+    assert.ok(pc.windowsProtocol && pc.connectable && !pc.macProtocol);
   }
 });
 

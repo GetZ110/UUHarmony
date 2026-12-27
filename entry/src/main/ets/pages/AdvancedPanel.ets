@@ -73,15 +73,15 @@ export struct AdvancedPanel {
   clipboardTools(){
     Text('手动文本剪贴板').fontSize(UiFont.heading).fontColor(UiColor.text).width('100%')
     Row({space:UiSpace.gapSm}){Text('自动同步纯文本').fontSize(UiFont.item).fontColor(UiColor.text).layoutWeight(1);Toggle({type:ToggleType.Switch,isOn:this.view.autoClipboard}).id('autoClipboard').accessibilityText('自动同步纯文本').onChange((on:boolean)=>this.client.setAutoClipboard(on))}.width('100%')
-    Text('鸿蒙 → Windows').fontSize(UiFont.item).fontColor(UiColor.text).width('100%')
+    Text('鸿蒙 → '+this.client.clipboardHost).fontSize(UiFont.item).fontColor(UiColor.text).width('100%')
     Flex({wrap:FlexWrap.Wrap}){
       PasteButton({icon:PasteIconStyle.LINES,text:PasteDescription.PASTE,buttonType:ButtonType.Normal}).padding({top:UiSpace.gap,bottom:UiSpace.gap,left:UiSpace.page,right:UiSpace.page}).onClick((event:ClickEvent,result:PasteButtonOnClickResult)=>{if(result===PasteButtonOnClickResult.SUCCESS){this.client.pushLocalClipboardNow().then((res:ClipboardPushResult)=>{this.getUIContext().getPromptAction().showToast({message:res.message,duration:2000});}).catch(()=>{this.getUIContext().getPromptAction().showToast({message:'剪贴板发送未完成，请重试',duration:2000});});}else{hilog.warn(0x0303,'UUS5','paste_button_denied result=%{public}d',result);this.getUIContext().getPromptAction().showToast({message:'剪贴板未获系统授权，请重试',duration:2000});}})
       Button('确认发送本机文本',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).constraintSize({minHeight:48}).id('sendLocalClipboard').enabled(this.view.clipHasDraft).onClick(()=>this.client.sendLocalClipboard())
     }
-    Text('Windows → 鸿蒙').fontSize(UiFont.item).fontColor(UiColor.text).width('100%')
-    Button('开启60秒接收窗口',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).constraintSize({minHeight:48}).id('listenClipboard').onClick(()=>this.client.listenClipboard())
+    Text(this.client.clipboardHost+' → 鸿蒙').fontSize(UiFont.item).fontColor(UiColor.text).width('100%')
+    Button('开启60秒接收窗口',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).constraintSize({minHeight:48}).id('listenClipboard').enabled(!this.view.autoClipboard).onClick(()=>this.client.listenClipboard())
     Button('获取远端文本到本机剪贴板',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).constraintSize({minHeight:48}).id('applyRemoteClipboard').onClick(()=>this.client.applyRemoteClipboard())
-    Button('关闭并清除缓存',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).fontColor(UiColor.error).backgroundColor(UiColor.errorSoft).constraintSize({minHeight:48}).onClick(()=>this.client.disableClipboard())
+    Button('关闭同步并清除缓存',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).fontColor(UiColor.error).backgroundColor(UiColor.errorSoft).constraintSize({minHeight:48}).onClick(()=>this.client.disableClipboard())
     Text(this.view.clipText).id('clipboardStatus').fontSize(UiFont.caption).fontColor(UiColor.text).width('100%')
   }
   @Builder

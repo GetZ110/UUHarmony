@@ -73,6 +73,18 @@ export const DEFAULT_KEYBOARD_SHORTCUTS: KeyboardShortcut[] = [
   new KeyboardShortcut('default_win_d', 'Win+D', [91], 68, false),
 ];
 
+// Keep the persisted Windows defaults untouched. Win is the physical Command
+// key on Mac, while Ctrl stays Control (including terminal interrupts).
+export const MAC_KEYBOARD_SHORTCUTS: KeyboardShortcut[] = [
+  new KeyboardShortcut('mac_cmd_a', 'Cmd+A', [91], 65, false),
+  new KeyboardShortcut('mac_cmd_c', 'Cmd+C', [91], 67, false),
+  new KeyboardShortcut('mac_cmd_v', 'Cmd+V', [91], 86, false),
+  new KeyboardShortcut('mac_cmd_x', 'Cmd+X', [91], 88, false),
+  new KeyboardShortcut('mac_cmd_z', 'Cmd+Z', [91], 90, false),
+  new KeyboardShortcut('mac_cmd_f', 'Cmd+F', [91], 70, false),
+  new KeyboardShortcut('mac_cmd_tab', 'Cmd+Tab', [91], 9, false),
+];
+
 export const SHORTCUT_KEY_CHOICES: ShortcutKeyChoice[] = [
   { label: 'A', code: 65 }, { label: 'B', code: 66 }, { label: 'C', code: 67 },
   { label: 'D', code: 68 }, { label: 'E', code: 69 }, { label: 'F', code: 70 },
@@ -123,6 +135,7 @@ export const EXTRA_KEY_LABELS: Record<number, string> = {
 };
 
 export function shortcutKeyLabelByCode(code: number): string {
+  if (code===0xe8) { return 'Num Enter'; }
   const choice = SHORTCUT_KEY_CHOICES.find((item: ShortcutKeyChoice): boolean => item.code === code);
   if (choice) {
     return choice.label;
@@ -145,7 +158,12 @@ export function formatShortcutLabel(modifiers: number[], keyLabel: string): stri
   return parts.join('+');
 }
 
-export function parseCustomShortcuts(raw: string): KeyboardShortcut[] {
+export function shortcutAllowed(code:number,modifiers:number[],mac:boolean):boolean {
+  // Older releases could persist Mac keypad Enter in the shared preferences.
+  return !modifiers.includes(0xe8) && (mac || code!==0xe8);
+}
+
+export function parseCustomShortcuts(raw: string, mac:boolean=false): KeyboardShortcut[] {
   if (!raw) {
     return [];
   }
@@ -180,6 +198,7 @@ export function parseCustomShortcuts(raw: string): KeyboardShortcut[] {
         modifiers.push(modifier);
       }
     }
+    if (!shortcutAllowed(item.code,modifiers,mac)) { continue; }
     const id = typeof item.id === 'string' && item.id.length > 0
       ? item.id
       : 'custom_' + item.code.toString() + '_' + modifiers.join('_');

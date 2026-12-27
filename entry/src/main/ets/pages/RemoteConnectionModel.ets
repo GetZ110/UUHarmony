@@ -1,4 +1,9 @@
-export interface MobileDesktopReturn {
+export interface DesktopPlatform {
+  macTarget: boolean;
+  harmonyHost: boolean;
+}
+
+export interface MobileDesktopReturn extends DesktopPlatform {
   deviceKey: string;
   accountKey: string;
   watch: boolean;

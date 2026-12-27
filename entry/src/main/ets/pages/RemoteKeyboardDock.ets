@@ -1,12 +1,12 @@
 import { UiColor, UiFont, UiSpace } from './UiFoundation';
 import { RemoteImeClient } from './RemoteImeClient';
 import { inputMethod } from '@kit.IMEKit';
-import { ComputerKey, FULL_ROWS, CONTROL_ROWS, COMPUTER_ROWS, FUNCTION_ROWS, MODIFIER_KEYS, NUMBER_ROWS } from './RemoteKeyboardKeys';
+import { ComputerKey, FULL_ROWS, CONTROL_ROWS, COMPUTER_ROWS, FUNCTION_ROWS, MODIFIER_KEYS, NUMBER_ROWS, MAC_NUMBER_ROWS } from './RemoteKeyboardKeys';
 import { validCommittedText } from './MobileInput';
 import { MOBILE_TEXT_DOCK_HEIGHT } from './RemotePresentationModel';
-import { DEFAULT_KEYBOARD_SHORTCUTS, KeyboardShortcut, MODIFIER_CHOICES, ModifierChoice,
+import { MAC_KEYBOARD_SHORTCUTS, DEFAULT_KEYBOARD_SHORTCUTS, KeyboardShortcut, MODIFIER_CHOICES, ModifierChoice,
   formatShortcutLabel, shortcutRows, shortcutWidth, parseCustomShortcuts, serializeCustomShortcuts,
-  shortcutKeyLabelByCode } from './KeyboardShortcutModel';
+  shortcutKeyLabelByCode, shortcutAllowed } from './KeyboardShortcutModel';
 import { DraftSwipeBackspaceSession, LiveSwipeAction, LiveSwipeBackspaceTracker,
   SwipeStepResult } from './SwipeBackspaceModel';
 
@@ -28,6 +28,7 @@ const BACKSPACE_LIVE_FIRST_DELAY:number=400;
 
 @Component
 export struct RemoteKeyboardDock {
+  @Prop @Watch('shortcutTargetChanged') macTarget:boolean=false;
   @Link composing:boolean;
   @Link batchMode:boolean;
   @Prop @Watch('gateChanged') available:boolean=false;
@@ -114,7 +115,7 @@ export struct RemoteKeyboardDock {
     this.page=this.nativeOnly?1:0;
     this.collapsed=this.initialCollapsed;
     this.draft=this.initialDraft;
-    this.customShortcuts=parseCustomShortcuts(this.loadShortcuts());
+    this.shortcutTargetChanged();
     if(this.available&&this.editingDraft()){this.draftReady=true;}
     this.focusTimer=setTimeout(()=>this.activate(false),150);
   }
@@ -448,6 +449,7 @@ export struct RemoteKeyboardDock {
     this.focusRetries=0;
   }
   private pressKey(key:ComputerKey):void {
+    if(!shortcutAllowed(key.code,[],this.macTarget)){return;}
     // The shortcut editor reuses this matrix as a key picker: never send keys
     // to the remote while choosing the main key for a custom shortcut.
     if(this.shortcutEditorOpen){
@@ -481,14 +483,28 @@ export struct RemoteKeyboardDock {
       this.computerSwiper.changeIndex(index,true);
     }
   }
-  private allShortcuts():KeyboardShortcut[] {return DEFAULT_KEYBOARD_SHORTCUTS.concat(this.customShortcuts);}
+  private keyLabel(label:string):string {
+    return this.macTarget?label.replace(/Win/g,'Cmd').replace(/Alt/g,'Opt'):label;
+  }
+  private shortcutTargetChanged():void {
+    this.customShortcuts=parseCustomShortcuts(this.loadShortcuts(),this.macTarget);
+    this.editorModifiers=[];this.editorKeyCode=65;this.shortcutPage=0;
+    if(this.shortcutEditorOpen){this.setEditorOpen(false);}
+  }
+  private allShortcuts():KeyboardShortcut[] {
+    if(!this.macTarget){return DEFAULT_KEYBOARD_SHORTCUTS.concat(this.customShortcuts.filter((item:KeyboardShortcut)=>
+      shortcutAllowed(item.code,item.modifiers,false)));}
+    const custom=this.customShortcuts.filter((item:KeyboardShortcut)=>
+      !(item.code===68&&item.modifiers.includes(91))&&!(item.code===9&&item.modifiers.includes(164)));
+    return MAC_KEYBOARD_SHORTCUTS.concat(custom);
+  }
   private sendShortcut(item:KeyboardShortcut):void {
-    if(!this.available||this.composing){return;}
+    if(!this.available||this.composing||!shortcutAllowed(item.code,item.modifiers,this.macTarget)){return;}
     this.liveSwipe.invalidateHistory();
     this.onCombo(item.modifiers,item.code,item.label);
   }
   private editorKeyLabel():string {return shortcutKeyLabelByCode(this.editorKeyCode);}
-  private editorPreview():string {return formatShortcutLabel(this.editorModifiers,this.editorKeyLabel());}
+  private editorPreview():string {return this.keyLabel(formatShortcutLabel(this.editorModifiers,this.editorKeyLabel()));}
   private toggleEditorModifier(code:number):void {
     if(this.editorModifiers.includes(code)){
       this.editorModifiers=this.editorModifiers.filter((item:number)=>item!==code);
@@ -501,6 +517,7 @@ export struct RemoteKeyboardDock {
     this.onLayoutChange(this.collapsed,this.page,this.shortcutEditorOpen);
   }
   private addCustomShortcut():void {
+    if(!shortcutAllowed(this.editorKeyCode,this.editorModifiers,this.macTarget)){return;}
     const modifiers=this.editorModifiers.slice();
     const label=formatShortcutLabel(modifiers,this.editorKeyLabel());
     const id='custom_'+this.editorKeyCode.toString()+'_'+modifiers.join('_');
@@ -559,12 +576,12 @@ export struct RemoteKeyboardDock {
   }
   @Builder
   keyCap(key:ComputerKey,height:number,direction:boolean=false){
-    Button(key.label,{type:ButtonType.Normal}).focusOnTouch(false).id('computerKey'+key.code).width('100%').height(height)
+    Button(this.keyLabel(key.label),{type:ButtonType.Normal}).focusOnTouch(false).id('computerKey'+key.code).width('100%').height(height)
       .fontSize(direction?UiFont.section:key.label.length>=4?UiFont.label:UiFont.caption).fontWeight(FontWeight.Medium).padding(1)
       .backgroundColor(this.selected(key)||this.editorSelected(key)?UiColor.primary:direction?UiColor.primarySoft:UiColor.neutralSoft)
       .fontColor(this.selected(key)||this.editorSelected(key)?UiColor.onPrimary:direction?UiColor.primary:UiColor.text)
       .border({width:1,color:this.selected(key)||this.editorSelected(key)?UiColor.primary:UiColor.divider}).borderRadius(UiSpace.keyRadius)
-      .accessibilityText(key.accessibilityLabel+(this.selected(key)||this.editorSelected(key)?'，已选择':''))
+      .accessibilityText(this.keyLabel(key.accessibilityLabel)+(this.selected(key)||this.editorSelected(key)?'，已选择':''))
       .enabled(this.shortcutEditorOpen||(this.available&&!this.composing)).onClick(()=>this.pressKey(key))
   }
   @Builder
@@ -656,9 +673,9 @@ export struct RemoteKeyboardDock {
   @Builder
   shortcutChip(item:KeyboardShortcut){
     Button({type:ButtonType.Normal}){
-      Text(item.label).fontSize(UiFont.label).fontColor(UiColor.text).maxLines(1)
+      Text(this.keyLabel(item.label)).fontSize(UiFont.label).fontColor(UiColor.text).maxLines(1)
         .textOverflow({overflow:TextOverflow.Ellipsis}).textAlign(TextAlign.Center).width('100%')
-    }.focusOnTouch(false).id('shortcut_'+item.id).accessibilityText(item.label)
+    }.focusOnTouch(false).id('shortcut_'+item.id).accessibilityText(this.keyLabel(item.label))
       .width(shortcutWidth(item.label,this.shortcutSpace)).height(34).padding({left:4,right:4})
       .backgroundColor(UiColor.neutralSoft).border({width:1,color:UiColor.divider}).borderRadius(UiSpace.keyRadius)
       .enabled(this.available&&!this.composing)
@@ -728,11 +745,11 @@ export struct RemoteKeyboardDock {
   }
   @Builder
   editorModifierChip(choice:ModifierChoice){
-    Button(choice.label,{type:ButtonType.Normal}).focusOnTouch(false).id('shortcutModifier'+choice.code)
+    Button(this.keyLabel(choice.label),{type:ButtonType.Normal}).focusOnTouch(false).id('shortcutModifier'+choice.code)
       .height(30).padding({left:10,right:10}).fontSize(UiFont.label).borderRadius(UiSpace.keyRadius)
       .fontColor(this.editorModifiers.includes(choice.code)?UiColor.onPrimary:UiColor.text)
       .backgroundColor(this.editorModifiers.includes(choice.code)?UiColor.primary:UiColor.neutralSoft)
-      .accessibilityText(choice.label+(this.editorModifiers.includes(choice.code)?'，已选择':''))
+      .accessibilityText(this.keyLabel(choice.label)+(this.editorModifiers.includes(choice.code)?'，已选择':''))
       .onClick(()=>this.toggleEditorModifier(choice.code))
   }
   @Builder
@@ -758,7 +775,7 @@ export struct RemoteKeyboardDock {
           .backgroundColor(UiColor.primarySoft).onClick(()=>{this.numberPad=!this.numberPad;})
       }.width('100%')
       if(this.numberPad){
-        this.keyboardGrid(NUMBER_ROWS)
+        if(this.macTarget){this.keyboardGrid(MAC_NUMBER_ROWS)}else{this.keyboardGrid(NUMBER_ROWS)}
       }else{
         Swiper(this.computerSwiper){
           this.keyboardGrid(COMPUTER_ROWS)
@@ -776,7 +793,7 @@ export struct RemoteKeyboardDock {
         Flex({wrap:FlexWrap.Wrap}){
           ForEach(this.customShortcuts,(item:KeyboardShortcut)=>{
             Row({space:4}){
-              Text(item.label).fontSize(UiFont.captionSm).fontColor(UiColor.text)
+              Text(this.keyLabel(item.label)).fontSize(UiFont.captionSm).fontColor(UiColor.text)
               Button({type:ButtonType.Normal}){
                 SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([UiColor.error]).accessibilityLevel('no')
               }.focusOnTouch(false).id('removeShortcut_'+item.id)
@@ -833,7 +850,7 @@ export struct RemoteKeyboardDock {
           Column(){this.matrix(FULL_ROWS,this.fullHeight())}.layoutWeight(15)
           Column({space:KEY_ROW_GAP}){
             Row({space:2}){this.sideTab('控制键',false);this.sideTab('数字键',true)}.width('100%')
-            if(this.fullNumbers){this.matrix(NUMBER_ROWS,this.fullHeight())}
+            if(this.fullNumbers){this.matrix(this.macTarget?MAC_NUMBER_ROWS:NUMBER_ROWS,this.fullHeight())}
             else{this.matrix(CONTROL_ROWS,this.fullHeight())}
           }.layoutWeight(4)
         }.width(Math.max(640,this.dockWidth-22))
@@ -907,7 +924,7 @@ export struct RemoteKeyboardDock {
       }else if(!this.collapsed&&this.page===1){
         this.modifierBar()
         if(this.numberPad){
-          this.keyboardGrid(NUMBER_ROWS)
+          if(this.macTarget){this.keyboardGrid(MAC_NUMBER_ROWS)}else{this.keyboardGrid(NUMBER_ROWS)}
         }else{
           Swiper(this.computerSwiper){
             this.keyboardGrid(COMPUTER_ROWS)
@@ -924,7 +941,7 @@ export struct RemoteKeyboardDock {
           if(!this.available){Text('远程输入已暂停').fontSize(UiFont.label).fontColor(UiColor.warning).width('100%')}
           if(this.modifiers.length>0){
             Row(){
-              Text(this.modifiers+' · 下一键生效').fontSize(UiFont.label).fontColor(UiColor.primary)
+              Text(this.keyLabel(this.modifiers)+' · 下一键生效').fontSize(UiFont.label).fontColor(UiColor.primary)
               Blank()
               this.clearModifiersButton()
             }.width('100%')

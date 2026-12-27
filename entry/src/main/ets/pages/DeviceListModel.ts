@@ -23,6 +23,7 @@ export interface DeviceCard {
   participantToken: string;
   platformLabel: string;
   windowsProtocol: boolean;
+  macProtocol: boolean;
   category: string;
   tablet: boolean;
   current: boolean;
@@ -50,12 +51,28 @@ export function devicePresence(row: DeviceRow): string {
 function harmonySystem(value: string | number | boolean): boolean {
   return typeof value === 'string' && /^(harmonyos|openharmony|ohos)(?:$|[\s-])/i.test(value.trim());
 }
-function platformLabel(row: DeviceRow, harmony: boolean): string {
+// Mirrors devices::mac_desktop. Never override a reported non-Mac platform.
+function macDesktop(row: DeviceRow): boolean {
+  const platform = row.fields['platform'];
+  if ((platform !== undefined && platform !== 4) || row.fields['localMobile'] === true || row.fields['previousMobile'] === true) { return false; }
+  for (const field of ['device_type', 'type', 'localDeviceType', 'model', 'device_model']) {
+    const kind = row.fields[field];
+    if (kind === undefined) { continue; }
+    if (typeof kind !== 'string') { if (platform === undefined) { return false; } continue; }
+    if (/(^|[^a-z0-9])(phone|tablet|mobile|iphone|ipad|ipod|android|ios|harmony|openharmony|ohos|windows|linux)/i.test(kind)) { return false; }
+    if (platform === undefined && kind.trim() && !/^(pc$|desktop$|computer$|laptop$|mac$|macos$|mac[0-9]+,[0-9]+$|macbook|imac|macmini|macpro|macstudio)/i.test(kind.trim())) { return false; }
+  }
+  const os = row.fields['os'];
+  const words = typeof os === 'string' ? os.toLowerCase().split(/[^a-z0-9]+/).join(' ') : '';
+  if (/(^| )(windows|harmonyos|openharmony|ohos|android|ios|ipados|iphone|ipad|ipod|mobile|phone|tablet|harmony|linux)/.test(words)) { return false; }
+  return platform === 4 || /(^| )(macos|darwin|os x)( |$)/.test(words);
+}
+function platformLabel(row: DeviceRow, harmony: boolean, mac: boolean): string {
   const platform = row.fields['platform'];
   if (row.fields['previousMobile'] === true) { return '历史本机手机或平板'; }
   if (harmony) { return 'HarmonyOS'; }
   if (platform === 1) { return 'Windows'; }
-  if (platform === 4) { return 'Mac 电脑'; }
+  if (mac) { return 'Mac 电脑'; }
   if (platform === 2) { return '安卓手机或平板'; }
   if (platform === 3) { return 'iPhone 或 iPad'; }
   if (platform === 5) { return '电视'; }
@@ -83,11 +100,13 @@ export function deviceCards(rows: DeviceRow[], stale: boolean, checkingEndedDevi
     const harmonyMobile = !kind && harmonySystem(row.fields['os']) && typeof platform === 'number' &&
       Number.isInteger(platform) && platform > 0 && platform !== 1 && platform !== 4;
     const mobile = platform === 2 || platform === 3 || harmonyMobile || (harmony && (kind === 'phone' || kind === 'tablet'));
-    const category = localMobile ? 'mobile' : platform === 1 || platform === 4 ? 'computer' : mobile ? 'mobile' : 'unknown';
+    const macProtocol = !harmony && macDesktop(row);
+    const category = localMobile ? 'mobile' : platform === 1 || macProtocol ? 'computer' : mobile ? 'mobile' : 'unknown';
     // Keep the existing Windows-compatible desktop controls independent of the displayed OS.
     const windows = platform === 1;
     const windowsProtocol = windows && !localMobile && row.fields['previousMobile'] !== true;
-    const connectable: boolean = !row.current && row.fields['previousMobile']!==true && windows && presence === 'online';
+    const desktop = windowsProtocol || macProtocol;
+    const connectable: boolean = !row.current && desktop && presence === 'online';
     let statusLabel: string = presence === 'online' ? '在线' : presence === 'offline' ? '离线' : '状态未知';
     const participants = row.participants;
     const locallyEnded = row.key === checkingEndedDevice && Array.isArray(participants) &&
@@ -103,9 +122,9 @@ export function deviceCards(rows: DeviceRow[], stale: boolean, checkingEndedDevi
     const participantToken = control.state === 'active' && typeof row.participantToken === 'string' ? row.participantToken : '';
     cards.push({ key: row.key, controlState: control.state, controlLabel: control.label, controllerNames: controllerNames,
       participantToken: participantToken, name: deviceName(row), recordLabel: recordLabel(row, rows), wallpaperRevision: typeof row.wallpaperRevision === 'string' && /^[a-f0-9]{64}$/.test(row.wallpaperRevision) ? row.wallpaperRevision : '', wallpaperState: typeof row.wallpaperState==='string'?row.wallpaperState:'none', presence: presence,
-      statusLabel: statusLabel, platformLabel: platformLabel(row, harmony), windowsProtocol: windowsProtocol, category:category, tablet:kind==='tablet', current: row.current,
-      connectable: connectable, actionLabel: row.current ? '本机身份，无需连接' : !windows ? '暂不支持此设备' : presence === 'offline' ? '设备离线' : presence === 'unknown' ? '等待状态确认' : '进入远程桌面',
-      rank: row.current ? 4 : presence === 'online' ? (windows ? 0 : 1) : presence === 'unknown' ? 2 : 3 });
+      statusLabel: statusLabel, platformLabel: platformLabel(row, harmony, macProtocol), windowsProtocol: windowsProtocol, macProtocol: macProtocol, category:category, tablet:kind==='tablet', current: row.current,
+      connectable: connectable, actionLabel: row.current ? '本机身份，无需连接' : !desktop ? '暂不支持此设备' : presence === 'offline' ? '设备离线' : presence === 'unknown' ? '等待状态确认' : '进入远程桌面',
+      rank: row.current ? 4 : presence === 'online' ? (desktop ? 0 : 1) : presence === 'unknown' ? 2 : 3 });
   }
   return cards.sort((a: DeviceCard, b: DeviceCard) => a.rank - b.rank || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
 }

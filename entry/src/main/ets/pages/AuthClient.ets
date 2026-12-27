@@ -289,13 +289,21 @@ export class AuthClient {
     await this.drive(op);
   }
   // Page/return/timer/connection callers share one real refresh; none cancels another.
-  async refreshDevices(force:boolean=false):Promise<boolean>{
+  async refreshDevices(force:boolean=false,independent:boolean=false):Promise<boolean>{
     await this.boot();
     if(!this.ready||!this.foreground||!this.view.loggedIn){return false;}
-    if(this.operation&&this.operationEpoch===this.epoch){await this.operation;return this.devicesConfirmed();}
+    const account=this.view.wallpaperAccountKey;
+    if(this.operation&&this.operationEpoch===this.epoch){
+      await this.operation;
+      if(!independent){return this.devicesConfirmed();}
+      if(!this.ready||!this.foreground||!this.view.loggedIn||account!==this.view.wallpaperAccountKey){return false;}
+    }
     if(this.busy||this.view.pending){return false;}
-    if(!force&&this.devicesConfirmed()){return true;}
-    await this.drive('refresh');return this.devicesConfirmed();
+    if(!force&&!independent&&this.devicesConfirmed()){return true;}
+    // Room cleanup needs a request started after the preceding clear, not a cached list.
+    const before=this.view.refreshes;
+    await this.drive('refresh');
+    return this.devicesConfirmed()&&(!independent||(this.view.refreshes>before&&account===this.view.wallpaperAccountKey));
   }
   async clearDeviceControl(deviceKey:string,participantToken:string):Promise<boolean>{
     if(!this.ready||!this.foreground||this.busy||this.view.pending||!this.view.loggedIn){return false;}
@@ -546,7 +554,7 @@ class AuthRouter {
   logout():Promise<void>{return this.slots[this.activeIndex].logout();}
   start(op:string):Promise<void>{return this.slots[this.activeIndex].start(op);}
   cancel():Promise<void>{return this.slots[this.activeIndex].cancel();}
-  refreshDevices(force:boolean=false):Promise<boolean>{return this.slots[this.activeIndex].refreshDevices(force);}
+  refreshDevices(force:boolean=false,independent:boolean=false):Promise<boolean>{return this.slots[this.activeIndex].refreshDevices(force,independent);}
   clearDeviceControl(deviceKey:string,participantToken:string):Promise<boolean>{return this.slots[this.activeIndex].clearDeviceControl(deviceKey,participantToken);}
   removeDevice(deviceKey:string,name:string):Promise<string>{return this.slots[this.activeIndex].removeDevice(deviceKey,name);}
   renameCurrentDevice(value:string,deviceKey:string):Promise<string>{return this.slots[this.activeIndex].renameCurrentDevice(value,deviceKey);}

@@ -83,6 +83,7 @@ export struct BitrateSlider {
 // Presentation only. The parent owns preferences, input gates and the live Surface.
 @Component
 export struct RemoteOperationsPanel {
+  @Prop macTarget:boolean=false;
   @Prop desktopControls:boolean=false;
   @Prop nativePixels:boolean=false;
   onNativePixels:(value:boolean)=>void=()=>{};
@@ -254,6 +255,7 @@ export struct RemoteOperationsPanel {
     finally{if(revision===this.privacyRevision){this.privacyLoading=false;}}
   }
   aboutToAppear():void {
+    if(this.macTarget&&!['display','external','mouse','hardware','more','net'].includes(this.initialPage)){this.route='ops';return;}
     if (this.initialPage === 'privacy') { this.openPrivacy(); }
     else { this.route = this.initialPage; }
   }
@@ -606,7 +608,7 @@ export struct RemoteOperationsPanel {
     }
     GridRow({ columns: this.compact ? 2 : 1 }) {
       GridCol() { this.category('显示', $r('sys.symbol.display'), 'openDisplay', 'display') }
-      GridCol() { this.category('安全', $r('sys.symbol.lock'), 'openSecurity', 'security') }
+      if(!this.macTarget){GridCol() { this.category('安全', $r('sys.symbol.lock'), 'openSecurity', 'security') }}
       GridCol() { this.category('外设', $r('sys.symbol.keyboard'), 'openExternal', 'external') }
       GridCol() { this.category('更多', $r('sys.symbol.line_3_horizontal'), 'openMore', 'more') }
     }.width('100%').backgroundColor(UiColor.neutralSoft).borderRadius(UiSpace.buttonRadius)
@@ -790,11 +792,13 @@ export struct RemoteOperationsPanel {
       Text(this.quality===6?'已选择自定义码率，返回后可切换预设。':this.quality===5?'当前为自动，滑杆起点为 20 Mbps。调整后切换为自定义。':'当前使用预设，调整后切换为自定义。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     }
     if(this.route==='display'){
-      this.displayList()
-      ForEach(this.currentScreenRows(),(screen:ScreenRow)=>{
-        this.currentScreenCard(screen)
-      },(screen:ScreenRow)=>this.screenKey(screen))
-      this.superScreenSection()
+      if(!this.macTarget){
+        this.displayList()
+        ForEach(this.currentScreenRows(),(screen:ScreenRow)=>{
+          this.currentScreenCard(screen)
+        },(screen:ScreenRow)=>this.screenKey(screen))
+        this.superScreenSection()
+      }
       Divider().color(UiColor.divider).strokeWidth(1)
       if(this.desktopControls&&!this.multiMode){
         Text('本地显示').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
@@ -817,34 +821,38 @@ export struct RemoteOperationsPanel {
         DisplayOption({ controlId: 'codecH264', label: 'H.264', selected: this.codecPreference === 1,
           onSelect: () => this.onCodecPreference(1) })
       }.width('100%')
-      Text('色度抽样（暗色文字清晰度）').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
-      Row({ space: 5 }) {
-        DisplayOption({ controlId: 'chroma420', label: '4:2:0 (默认)', selected: this.chroma !== 3,
-          available: this.ready && !this.multiMode, onSelect: () => this.onChroma(1) })
-        DisplayOption({ controlId: 'chroma444', label: '4:4:4 (真彩)', selected: this.chroma === 3,
-          available: this.ready && !this.multiMode, onSelect: () => this.onChroma(3) })
-      }.width('100%')
-      if(this.desktopControls){
-        Text(this.multiMode?'独立窗口模式 · 可把显示器拖出为独立窗口。码率、帧率和传输尺寸在单窗口模式调整。':
-          '单窗口模式 · 在同一窗口切换显示器，可调整码率、帧率和传输尺寸。')
-          .fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
-        if(this.singleModeAvailable){
-          Button('重连到单窗口模式',{type:ButtonType.Normal}).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
-            .backgroundColor(UiColor.neutralSoft).id('switchSingleWindowMode').width('100%').onClick(()=>this.onSingleMode())
-        }
-        if(this.multiModeAvailable){
-          Button('重连到独立窗口模式',{type:ButtonType.Normal}).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
-            .backgroundColor(UiColor.neutralSoft).id('switchMultiWindowMode').width('100%').onClick(()=>this.onMultiMode())
+      if(!this.macTarget){
+        Text('色度抽样（暗色文字清晰度）').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+        Row({ space: 5 }) {
+          DisplayOption({ controlId: 'chroma420', label: '4:2:0 (默认)', selected: this.chroma !== 3,
+            available: this.ready && !this.multiMode, onSelect: () => this.onChroma(1) })
+          DisplayOption({ controlId: 'chroma444', label: '4:4:4 (真彩)', selected: this.chroma === 3,
+            available: this.ready && !this.multiMode, onSelect: () => this.onChroma(3) })
+        }.width('100%')
+        if(this.desktopControls){
+          Text(this.multiMode?'独立窗口模式 · 可把显示器拖出为独立窗口。码率、帧率和传输尺寸在单窗口模式调整。':
+            '单窗口模式 · 在同一窗口切换显示器，可调整码率、帧率和传输尺寸。')
+            .fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+          if(this.singleModeAvailable){
+            Button('重连到单窗口模式',{type:ButtonType.Normal}).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
+              .backgroundColor(UiColor.neutralSoft).id('switchSingleWindowMode').width('100%').onClick(()=>this.onSingleMode())
+          }
+          if(this.multiModeAvailable){
+            Button('重连到独立窗口模式',{type:ButtonType.Normal}).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
+              .backgroundColor(UiColor.neutralSoft).id('switchMultiWindowMode').width('100%').onClick(()=>this.onMultiMode())
+          }
         }
       }
-      Text(this.actualVideo).id('actualVideoSummary').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
-      RemoteDisplayControls({ quality: this.quality, bitrateMbps: this.bitrateMbps, fps: this.fps,
-        maxFps: this.maxFps, available: this.ready && !this.multiMode,
-        onFps: this.onFpsChoice, onQuality: this.onQualityChoice, onCustom: () => this.open('bitrate') })
-      if(!this.multiMode){
-        Text(this.fpsStatus).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+      Text((this.macTarget?'Mac · 单屏模式 · ':'')+this.actualVideo).id('actualVideoSummary').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+      if(!this.macTarget){
+        RemoteDisplayControls({ quality: this.quality, bitrateMbps: this.bitrateMbps, fps: this.fps,
+          maxFps: this.maxFps, available: this.ready && !this.multiMode,
+          onFps: this.onFpsChoice, onQuality: this.onQualityChoice, onCustom: () => this.open('bitrate') })
+        if(!this.multiMode){
+          Text(this.fpsStatus).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+        }
+        this.action('传输尺寸与请求状态','','openQuality',this.ready&&!this.multiMode,this.onQuality)
       }
-      this.action('传输尺寸与请求状态','','openQuality',this.ready&&!this.multiMode,this.onQuality)
       this.section('本机屏幕方向')
       Row({space:6}){
         this.orientationButton('跟随\n系统','orientationSystem',0)
@@ -920,18 +928,20 @@ export struct RemoteOperationsPanel {
     if(this.route==='external'){
       this.action('鼠标','','openMouse',true,()=>this.open('mouse'))
       this.action('外接键盘',this.externalKeyboard?'直控已开启':'直控已关闭','openHardware',true,()=>this.open('hardware'))
-      this.keyMappingEntry()
+      if(!this.macTarget){this.keyMappingEntry()}
       if(this.desktopControls){
         Button('虚拟键盘', { type: ButtonType.Normal }).id('openSoftKeyboard').accessibilityText('打开虚拟键盘')
           .width('100%').height('auto').constraintSize({minHeight:UiSpace.operationHeight}).padding(UiSpace.operationPadding()).fontSize(UiFont.item).fontColor(UiColor.text).borderRadius(UiSpace.controlRadius)
           .backgroundColor(UiColor.neutralSoft).enabled(this.inputControlsAllowed())
           .onClick(() => { if (this.inputControlsAllowed()) { this.onKeyboard('virtual'); } })
       }
-      this.section('其他外设')
-      UiToggleRow({ title: '手柄直控', controlId: 'gamepadToggle', checked: this.gamepadEnabled,
-        available: this.inputControlsAllowed(),
-        onToggle: () => { if (this.inputControlsAllowed()) { this.onGamepad(); } } })
-      this.action(this.micActive?'关闭麦克风回传':'开启麦克风回传',this.micText,'microphoneToggle',this.micActive||(this.ready&&!this.watch),this.onMicrophone)
+      if(!this.macTarget){
+        this.section('其他外设')
+        UiToggleRow({ title: '手柄直控', controlId: 'gamepadToggle', checked: this.gamepadEnabled,
+          available: this.inputControlsAllowed(),
+          onToggle: () => { if (this.inputControlsAllowed()) { this.onGamepad(); } } })
+        this.action(this.micActive?'关闭麦克风回传':'开启麦克风回传',this.micText,'microphoneToggle',this.micActive||(this.ready&&!this.watch),this.onMicrophone)
+      }
     }
     if(this.route==='hardware'){
       UiToggleRow({ title: '外接键盘直控', hint: '桌面取得焦点时向电脑发送按键',
@@ -957,21 +967,27 @@ export struct RemoteOperationsPanel {
         }.width('100%').padding(3).borderRadius(UiSpace.controlRadius)
         Text('工具栏闲置后收为悬浮按钮，轻点即可展开。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
       }
-      this.action('系统快捷操作','','openShortcuts',true,()=>this.open('shortcuts'))
-      this.section('文件与连接')
+      if(this.macTarget){
+        this.action('切换应用','Cmd+Tab','shortcutWindows',this.ready&&!this.watch&&!this.viewOnly,this.onWindows)
+      }else{
+        this.action('系统快捷操作','','openShortcuts',true,()=>this.open('shortcuts'))
+      }
+      this.section(this.macTarget?'连接':'文件与连接')
       if(this.desktopControls && this.portMappingAvailable){
         this.action('端口映射','','openPortMapping',this.ready,()=>this.open('port_mapping'))
       }
-      this.action('文件传输','','openFiles',this.ready,this.onFiles)
-      this.action('剪贴板','','openClipboard',this.ready,this.onClipboard)
+      if(!this.macTarget){this.action('文件传输','','openFiles',this.ready,this.onFiles)}
+      this.action('剪贴板','','openClipboard',this.ready&&!(this.macTarget&&this.watch),this.onClipboard)
       this.action('网络状态','','openNetwork',true,()=>this.open('net'))
       this.section('设备与会话')
       this.action('保存桌面封面',this.thumbnailHint,'saveDesktopThumbnail',this.ready&&!this.thumbnailPending,this.onThumbnail)
-      this.action('设备控制','','openPower',true,()=>this.open('power'))
-      if(this.deviceKey.length&&this.deviceKey!=='assistance'){
-        this.action('快速启动','','openPinnedApps',this.ready,()=>this.openApps())
+      if(!this.macTarget){
+        this.action('设备控制','','openPower',true,()=>this.open('power'))
+        if(this.deviceKey.length&&this.deviceKey!=='assistance'){
+          this.action('快速启动','','openPinnedApps',this.ready,()=>this.openApps())
+        }
+        this.action('交互终端','使用当前授权会话，手动输入','openTerminal',this.ready,this.onTerminal)
       }
-      this.action('交互终端','使用当前授权会话，手动输入','openTerminal',this.ready,this.onTerminal)
       this.action('释放全部输入','','releaseAllInputs',true,this.onRelease)
     }
     if(this.route==='apps'){

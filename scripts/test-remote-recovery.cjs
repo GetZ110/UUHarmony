@@ -8,13 +8,14 @@ const vm = require('node:vm');
 const source = name => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages', name), 'utf8');
 const arkCode = name => source(name).replace(/^import .*\r?\n/gm, '').replace(/^export /gm, '');
 const desktop = source('RemoteDesktop.ets');
-const retryMethods = desktop.slice(desktop.indexOf('  private maybeResumeMobileDesktop()'),
+const retryMethods = desktop.slice(desktop.indexOf('  private async beginOnSurface()'),
   desktop.indexOf('  private retrySingleWindow()'));
 const code = stripTypeScriptTypes(arkCode('ConnectionDiagnostics.ets') + arkCode('RemoteConnectionModel.ets') +
   arkCode('DisplayModel.ts') + arkCode('FrameRate.ts') + arkCode('RemotePreferences.ets') +
   arkCode('SessionClient.ets') + `
   class DesktopPage {
     ${retryMethods}
+    ${desktop.slice(desktop.indexOf('  private beginWatch():void'),desktop.indexOf('  private toggleViewport():void'))}
     ${desktop.slice(desktop.indexOf('  private leave():void'), desktop.indexOf('  private restoreViewModes():void'))}
     ${desktop.slice(desktop.indexOf('  aboutToDisappear():void'), desktop.indexOf('  onPageShow():void'))}
   }
@@ -28,10 +29,10 @@ const mouse = [{ action: 'mouse_press', button: 1 }];
 function setup(bridgeReply = () => undefined, overrides = {}) {
   let now = 10000;
   const calls = []; const dispatch = async (raw) => { const command = JSON.parse(raw); calls.push(command); const reply = bridgeReply(command); if (reply) return JSON.stringify(reply); return command.op === 'select_device' ? '{"selectionValid":true,"harmonyHost":true}' : '{}'; };
-  const view = { loggedIn: true, wallpaperAccountKey: 'account', devices: [] };
+  const view = { loggedIn: true, wallpaperAccountKey: 'account', devices: [], refreshes: 0 };
   const client = overrides.client
     ? { activeSlot: () => 0, ...overrides.client }
-    : { activeSlot: () => 0, view, refreshDevices: async () => true };
+    : { activeSlot: () => 0, view, refreshDevices: async () => {view.refreshes++;return true;} };
   const center = { view: {}, updateConnection() {}, reset() {}, ...(overrides.center || {}) };
   const { session, DesktopPage, offerAvcRetry, RemotePreferences, diag } = vm.runInNewContext(code, {
     Date: class extends Date { static now() { return now; } },
@@ -46,6 +47,7 @@ function setup(bridgeReply = () => undefined, overrides = {}) {
     hilog: { info() {}, warn() {}, error() {} },
     detached: { hasPane: () => false },
     pcHost: { supported: false },
+    windowPolicy: { async applyRemote() {} },
     util: {
       Base64Helper: class {
         encodeToStringSync(bytes) { return Buffer.from(bytes).toString('base64'); }
@@ -72,9 +74,422 @@ function setup(bridgeReply = () => undefined, overrides = {}) {
   const route = { confirmed: true, deviceKey: key };
   Object.assign(page, { getUIContext: () => ({ getRouter: () => ({ getParams: () => route }) }),
     safeReset() {}, retryRevision: 0, visible: true, surfaceId: 'surface', codecPreference: 0,
-    desktopName: 'Test desktop', failureText: '' });
+    desktopName: 'Test desktop', failureText: '', confirmedPlatform:{macTarget:false,harmonyHost:false} });
   return { session, page, route, view, calls, offerAvcRetry, RemotePreferences, diag, advanceTime: ms => { now += ms; } };
 }
+
+test('platform conflict before peer creation refreshes our participant and compensates leave once',async()=>{
+  const events=[];
+  const {session}=setup(command=>{
+    if(command.op==='join')return {request:{id:23,url:'https://synthetic.invalid/',headers:{},body:''}};
+    if(command.op==='join_response')return {roomJoined:true,error:'publisher_platform_mismatch'};
+    if(command.op==='session_cancel'){
+      assert.equal(command.allowLeaveRetry,true);events.push('cancel');
+      return {leaveGeneration:77}; // No verified route yet. Do not send the installation ID.
+    }
+    if(command.op==='finish_leave'){
+      assert.equal(command.leaveGeneration,77);
+      if(!command.retry){assert.equal(command.acknowledged,true);events.push('confirmed');return {leaveConfirmed:true};}
+      return {leaveRequest:{participantBinding:'registered_device'}};
+    }
+  },{
+    client:{view:{wallpaperAccountKey:'a',loggedIn:true,refreshes:0},async refreshDevices(force,independent){
+      assert.ok(force&&independent);this.view.refreshes++;events.push('refresh');return true;}},
+    http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({
+      request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}
+  });
+  Object.assign(session,{busy:false,peer:false,prepareVideo:async()=>true,
+    leaveOwnRoom:async req=>{events.push(req.participantBinding);return true;}});
+  await session.joinConfirmed(key);
+  assert.deepEqual(events,['refresh','cancel','refresh','registered_device','confirmed']);
+  assert.equal(session.cloudCleanupUnconfirmed,false);
+  assert.equal(session.roomJoined,false);
+});
+
+test('slow participant refresh waits for two distinct device-list responses and keeps compensation until the second',async()=>{
+  const auth=source('AuthClient.ets');
+  const Refresh=vm.runInNewContext(stripTypeScriptTypes(`(class {
+    ${auth.slice(auth.indexOf('  async refreshDevices('),auth.indexOf('  async clearDeviceControl('))}
+    ${auth.slice(auth.indexOf('  private devicesConfirmed()'),auth.indexOf('  private async execute('))}
+  })`));
+  const client=new Refresh(),events=[],pending=[];
+  Object.assign(client,{epoch:0,ready:true,foreground:true,boot:async()=>{},
+    view:{loggedIn:true,wallpaperAccountKey:'slow',devices:[],refreshes:0},
+    execute:async()=>{
+      client.epoch++;events.push('request');
+      await new Promise(resolve=>pending.push(resolve));
+      client.view.devicesUpdatedAtMs=Date.now();client.view.refreshes++;
+    }});
+  const {session}=setup(c=>{
+    events.push(c.op);
+    if(c.op==='session_cancel')return {leaveGeneration:80};
+    if(c.op==='finish_leave')return c.retry?{leaveRequest:{participantBinding:'registered_device'}}:{leaveConfirmed:true};
+  },{client:{view:client.view,refreshDevices:(...args)=>client.refreshDevices(...args)},
+    setTimeout(fn,ms){if(ms===1200)queueMicrotask(fn);return 1;},clearTimeout(){}});
+  Object.assign(session,{roomJoined:true,leaveOwnRoom:async r=>{events.push(r.participantBinding);return true;}});
+  const existing=client.refreshDevices(true);
+  await flush();
+  const closing=session.cancel('publisher_platform_mismatch');
+  await flush();
+  assert.deepEqual(events,['request']);
+  pending.shift()();await existing;await flush();
+  assert.deepEqual(events,['request','request']);
+  pending.shift()();await flush();
+  assert.deepEqual(events,['request','request','session_cancel','request']);
+  assert.equal(session.isClosing,true);
+  pending.shift()();await closing;
+  assert.equal(client.view.refreshes,3);
+  assert.deepEqual(events.slice(4,6),['finish_leave','registered_device']);
+  assert.equal(session.cloudCleanupUnconfirmed,false);
+});
+
+test('an unchanged list revision preserves the pending leave and reports cloud uncertainty on disconnect and 2002',async()=>{
+  const calls=[];
+  let fresh=false;
+  const {session}=setup(command=>{
+    calls.push(command.op);
+    if(command.op==='session_cancel')return {leaveGeneration:75};
+    if(command.op==='join')return {request:{id:1,url:'https://synthetic.invalid/',headers:{},body:''}};
+    if(command.op==='join_response')return {joinCode:2002};
+    if(command.op==='finish_leave')return {leaveUnconfirmed:true};
+  },{client:{view:{wallpaperAccountKey:'a',loggedIn:true,refreshes:1,devices:[]},
+    async refreshDevices(){if(fresh)this.view.refreshes++;return true;}},
+    http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>( {
+      request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}});
+  Object.assign(session,{roomJoined:true,refreshEndedRoom:async()=>{},prepareVideo:async()=>true});
+  await session.cancel('user_disconnect');
+  assert.match(session.text,/云端清理未确认/);assert.doesNotMatch(session.text,/资源已释放/);
+  assert.equal(session.pendingLeaveGeneration,75);
+  assert.equal(calls.includes('finish_leave'),false);
+  fresh=true;
+  Object.assign(session,{selected:key,cursorTargetOs:'mac'});
+  await session.joinConfirmed(key);
+  assert.ok(calls.indexOf('finish_leave')>=0&&calls.indexOf('finish_leave')<calls.indexOf('join'));
+  assert.match(session.text,/云端清理未确认.*2002/);
+  assert.equal(session.pendingLeaveGeneration,75);
+  assert.doesNotMatch(session.text,/其他设备控制/);
+});
+
+for(const failedPost of [false,true]){
+  test('a third refresh recovers the same leave generation after '+(failedPost?'failed HTTP':'two ambiguous lists'),async()=>{
+    const events=[];
+    const view={wallpaperAccountKey:'owner',loggedIn:true,refreshes:0,devices:[]};
+    const {session}=setup(c=>{
+      if(c.op==='session_cancel'&&view.refreshes===1)return {roomJoined:true,leaveGeneration:91};
+      if(c.op==='finish_leave'){
+        assert.equal(c.leaveGeneration,91);
+        if(!c.retry){
+          assert.equal(c.acknowledged,true);events.push('ack');return {leaveConfirmed:true};
+        }
+        events.push('bind'+view.refreshes);
+        if(!failedPost&&view.refreshes===2)return {leaveUnconfirmed:true};
+        return {leaveRequest:{participantBinding:'registered_device',route:view.refreshes}};
+      }
+      if(c.op==='join'){events.push('join');return {request:{id:3,url:'https://synthetic.invalid/',headers:{},body:''}};}
+      if(c.op==='join_response')return {joinCode:2002};
+    },{client:{view,async refreshDevices(force,independent){
+      assert.ok(force&&independent);events.push('refresh'+(++view.refreshes));return true;
+    }},http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({
+      request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}});
+    Object.assign(session,{roomJoined:true,prepareVideo:async()=>true,refreshEndedRoom:async()=>{},
+      leaveOwnRoom:async req=>{events.push('post'+req.route);return req.route===3;}});
+    await session.cancel('user_disconnect');
+    assert.equal(session.pendingLeaveGeneration,91);
+    assert.equal(session.cloudCleanupUnconfirmed,true);
+    assert.deepEqual(events,['refresh1','refresh2','bind2',...(failedPost?['post2']:[])]);
+    Object.assign(session,{selected:key,cursorTargetOs:'mac'});
+    await session.joinConfirmed(key);
+    assert.deepEqual(events.slice(-5),['refresh3','bind3','post3','ack','join']);
+    assert.equal(session.pendingLeaveGeneration,undefined);
+    assert.equal(session.cloudCleanupUnconfirmed,false);
+  });
+}
+
+for(const outcome of ['success','failure','timeout','missing native ACK']){
+  test('cancel during in-flight reconnect leave blocks another clear and join until '+outcome,async()=>{
+    const events=[];
+    const ok={responseCode:200,result:'{"code":0}'};
+    let complete,expire;
+    const {session,view,calls}=setup(c=>{
+      if(c.op==='finish_leave'){
+        if(!c.retry){
+          if(outcome==='missing native ACK'&&view.refreshes===1){events.push('unconfirmed');return {};}
+          events.push('ack');return {leaveConfirmed:true};
+        }
+        events.push('sign');
+        return {leaveRequest:{url:'https://synthetic.invalid/leave',headers:{},body:'',participantBinding:'registered_device'}};
+      }
+      if(c.op==='join'){events.push('join');return {error:'test_end'};}
+    },{
+      http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({
+        request(){events.push('post');return complete?Promise.resolve(ok):new Promise(resolve=>{complete=resolve;});},
+        destroy(){events.push('destroy');}
+      })},
+      setTimeout(fn,ms){if(ms===2200)expire=fn;return 1;},clearTimeout(){}
+    });
+    Object.assign(session,{busy:false,unconfirmedAccount:'account',unconfirmedTarget:key,pendingLeaveGeneration:93,
+      prepareVideo:async()=>true,refreshEndedRoom:async()=>{}});
+    const reconnect=session.joinConfirmed(key);
+    await flush();
+    assert.deepEqual(events,['sign','post']);
+    const exit=session.cancel('user_disconnect');
+    await flush();
+    const selected=await session.select(key);
+    const concurrent=session.joinConfirmed(key);
+    await flush();
+    assert.deepEqual(events,['sign','post']);
+    assert.equal(selected,false);
+    assert.equal(session.isClosing,true);
+    assert.equal(session.cancel(),exit);
+    assert.equal(view.refreshes,1);
+    if(outcome==='timeout')expire();
+    else complete(outcome==='failure'?{responseCode:503,result:'{}'}:ok);
+    await Promise.all([exit,reconnect,concurrent]);
+    assert.equal(session.isClosing||session.busy,false);
+    const confirmed=outcome==='success';
+    const first=['sign','post','destroy',...(outcome==='missing native ACK'?['unconfirmed']:[])];
+    assert.deepEqual(events,[...first,...(confirmed?['ack']:[])]);
+    assert.equal(session.pendingLeaveGeneration,confirmed?undefined:93);
+    assert.equal(session.cloudCleanupUnconfirmed,!confirmed);
+    assert.equal(await session.select(key),true);
+    await session.joinConfirmed(key);
+    if(outcome==='timeout'){complete(ok);await flush();}
+    assert.equal(view.refreshes,confirmed?1:2);
+    assert.deepEqual(events,[...first,...(confirmed?[]:['sign','post','destroy']),'ack','join']);
+    const acks=calls.filter(c=>c.op==='finish_leave'&&!c.retry);
+    assert.equal(acks.length,outcome==='missing native ACK'?2:1);
+    assert.ok(acks.every(c=>c.leaveGeneration===93&&c.acknowledged===true));
+    assert.equal(session.pendingLeaveGeneration,undefined);
+  });
+}
+
+test('a busy assistance request only attributes a pending leave to the same known partner',async()=>{
+  let partner;
+  const {session}=setup(c=>{
+    if(c.op==='assist_join'){
+      partner=c.connectId;
+      return {assistanceTarget:partner==='unknown'?undefined:'assistance:'+partner,
+        request:{id:1,url:'https://synthetic.invalid/',headers:{},body:''}};
+    }
+    if(c.op==='join_response')return initial?{roomJoined:true,error:'publisher_platform_mismatch'}:{joinCode:2002};
+  },{http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({
+    request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}});
+  let initial=true;
+  Object.assign(session,{busy:false,selected:'',prepareVideo:async()=>true});
+  for(const id of ['first','second','unknown','first']){
+    assert.equal(session.prepareAssistance(id,'fixture'),true);
+    await session.joinAssistance();
+    assert.equal(session.assistancePending,false);
+    assert.equal(session.unconfirmedTarget,'assistance:first');
+    if(initial||id==='first'){assert.match(session.text,/云端清理未确认/);}
+    else{assert.match(session.text,/协助设备暂时忙碌.*2002/);assert.doesNotMatch(session.text,/云端清理|其他设备控制|接管/);}
+    initial=false;
+  }
+});
+
+test('an owned installation ACK needs a fresh explicit empty participant list',async()=>{
+  for(const list of [[],undefined,['other']]){
+    const finish=[];
+    const {session,view}=setup(c=>{
+      if(c.op==='session_cancel')return {roomJoined:true,leaveGeneration:10,leaveRequest:{participantBinding:'unobserved'}};
+      if(c.op==='finish_leave'){finish.push(c.retry);return {leaveConfirmed:!c.retry};}
+    });
+    view.devices=[{key,participants:list}];
+    Object.assign(session,{roomJoined:true,leaveOwnRoom:async()=>true,refreshEndedRoom:async()=>{}});
+    await session.cancel();
+    const empty=list?.length===0;
+    assert.deepEqual(finish,[!empty]);
+    assert.equal(session.cloudCleanupUnconfirmed,!empty);
+    assert.equal(session.text.includes('资源已释放'),empty);
+  }
+});
+
+test('cancelling while native join completes still reports an unverified leave',async()=>{
+  const {session}=setup(c=>c.op==='session_cancel'?{roomJoined:true}:undefined);
+  Object.assign(session,{selected:'assistance',roomJoined:false,peer:false});
+  await session.cancel();
+  assert.match(session.text,/云端清理未确认/);
+});
+
+test('assistance compensation reuses its own verified participant without an owned-list refresh',async()=>{
+  const {session}=setup(c=>c.op==='session_cancel'?{leaveRequest:{participantBinding:'registered_device'},assistanceLeave:true,leaveGeneration:2}:
+    c.op==='finish_leave'?(c.retry?{leaveRequest:{participantBinding:'registered_device'}}:{leaveConfirmed:true}):undefined);
+  let sends=0,refreshes=0;
+  Object.assign(session,{roomJoined:true,selected:'assistance',refreshParticipant:async()=>{refreshes++;return false;},
+    leaveOwnRoom:async()=>++sends===2});
+  await session.cancel();
+  assert.equal(refreshes,0);assert.equal(sends,2);assert.equal(session.cloudCleanupUnconfirmed,false);
+});
+
+test('H264 busy retry stops the old renderer and reselects the same target before joining',async()=>{
+  const events=[];
+  let request=0,release;
+  const {session}=setup(command=>{
+    events.push(command.op);
+    if(command.op==='join')return {request:{id:++request,url:'https://synthetic.invalid/',headers:{},body:''}};
+    if(command.op==='join_response')return request===1?{joinCode:2002,error:'remote_session_busy'}:{joinPassed:true};
+    if(command.op==='select_device'){assert.equal(command.deviceKey,key);return {selectionValid:true,macTarget:true,harmonyHost:false};}
+  },{
+    setTimeout(fn,delay){if(delay===600)queueMicrotask(fn);return 1;},clearTimeout(){},
+    stopVideo(){events.push('stop');release();},
+    http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({
+      request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}
+  });
+  Object.assign(session,{busy:false,cursorTargetOs:'mac',readVideo(){},apply:async()=>{},startTimer(){},
+    prepareVideo:async()=>{
+      if(!session.videoSettled)throw Error('previous decoder still running');
+      events.push('prepare');session.videoSettled=false;
+      session.videoTask=new Promise(resolve=>{release=()=>{session.videoSettled=true;resolve('done');};});return true;
+    }});
+  await session.joinConfirmed(key,true);
+  assert.deepEqual(events,['prepare','join','join_response','stop','select_device','prepare','join','join_response']);
+  assert.equal(session.hevcJoin2002Retries,1);
+  release();
+});
+
+for(const changed of ['macTarget','harmonyHost']){
+  test('HEVC downgrade refuses a change in '+changed,async()=>{
+    const {session}=setup(c=>c.op==='select_device'?{selectionValid:true,macTarget:false,harmonyHost:false,[changed]:true}:undefined);
+    let joins=0;
+    Object.assign(session,{roomCodec:2,videoCodecPreference:0,joinConfirmed:async()=>{joins++;}});
+    assert.equal(await session.retryUnsupportedHevc(session.epoch),true);
+    assert.equal(joins,0);assert.equal(session.selected,'');assert.equal(session.lastFailure,'device_selection_changed');
+  });
+  test('H264 2002 retry refuses a change in '+changed,async()=>{
+    let joins=0;
+    const {session}=setup(c=>{
+      if(c.op==='join')return {request:{id:++joins,url:'https://synthetic.invalid/',headers:{},body:''}};
+      if(c.op==='join_response')return {joinCode:2002};
+      if(c.op==='select_device')return {selectionValid:true,macTarget:false,harmonyHost:false,[changed]:true};
+    },{setTimeout(fn,ms){if(ms===600)queueMicrotask(fn);return 1;},clearTimeout(){},
+       http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({
+         request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}});
+    Object.assign(session,{busy:false,prepareVideo:async()=>true});
+    await session.joinConfirmed(key,true);
+    assert.equal(joins,1);assert.equal(session.lastFailure,'device_selection_changed');
+  });
+}
+
+test('Mac peer_start forwards only the generation that delivered the signal config',async()=>{
+  const {session,calls}=setup(c=>c.op==='peer_start'?{offer:'v=0'}:undefined);
+  const accepted={peerConfig:{iceServers:[]},roomGeneration:37};
+  await session.apply(accepted,session.generation-1);
+  assert.equal(calls.length,0);
+  await session.apply(accepted,session.generation);
+  const start=calls.find(c=>c.op==='peer_start');
+  assert.equal(start.roomGeneration,37);
+  assert.deepEqual(start.config,accepted.peerConfig);
+});
+
+test('the watch button synchronously revokes before the first release even with a blocked Up',async()=>{
+  const events=[];
+  let resume,watch;
+  const {session,page}=setup(undefined,{
+    revokeNativeClipboard(room,rev){events.push(['revoke',room,rev]);return true;},
+    center:{apply(request){watch=session.setting(request);}},
+    async invokeNative(raw){
+      const c=JSON.parse(raw);events.push([c.op,c.revokeClipboard]);
+      if(c.op==='peer_release_all')await new Promise(resolve=>{resume=resolve;});
+      return c.op==='peer_setting'?'{"localApplied":true,"watch":true}':'{}';
+    }
+  });
+  Object.assign(session,{cursorTargetOs:'mac',peer:true,peerGeneration:37});
+  Object.assign(page,{controlEnabled:true,watching:()=>false,safeReset(){session.releaseInputs();}});
+  page.beginWatch();
+  assert.deepEqual(events,[['revoke',37,1]]);
+  await flush();
+  assert.deepEqual(events[1],['peer_release_all',true]);
+  assert.ok(JSON.parse(await session.advancedCommand({op:'peer_clipboard',event:{action:'peek'}})).error);
+  resume();await watch;
+  assert.equal(events.filter(e=>e[0]==='peer_release_all').length,1);
+});
+
+test('clipboard disable bypasses a full queue and invalidates older listen/send even while native Up waits',async()=>{
+  const revisions=[];
+  let resume;
+  const {session,calls}=setup(undefined,{revokeNativeClipboard(room,rev){revisions.push([room,rev]);return true;}});
+  Object.assign(session,{peer:true,peerGeneration:23,cursorTargetOs:'mac',chain:new Promise(resolve=>{resume=resolve;})});
+  const queued=Array.from({length:8},(_,i)=>session.advancedCommand({op:'peer_clipboard',event:{action:i%2?'listen':'send'}}));
+  assert.equal(session.advancedPending,8);
+  const disabled=await session.advancedCommand({op:'peer_clipboard',event:{action:'disable'}});
+  assert.deepEqual(JSON.parse(disabled),{listening:false,persistent:false});
+  assert.deepEqual(revisions,[[23,1]]);assert.equal(calls.length,0);
+  resume();await Promise.all(queued);await session.chain;
+  assert.deepEqual(calls.map(c=>c.event.action),['disable']);
+  assert.equal(calls[0].roomGeneration,23);assert.equal(calls[0].clipboardRevision,1);
+  const cancel=session.cancel();
+  assert.deepEqual(revisions.at(-1),[23,2]);
+  await cancel;
+});
+
+test('unconfirmed native revocation fails closed instead of reporting cleared',async()=>{
+  const {session}=setup(undefined,{revokeNativeClipboard:()=>false});
+  Object.assign(session,{peer:true,peerGeneration:5,cursorTargetOs:'mac'});
+  const reply=JSON.parse(await session.advancedCommand({op:'peer_clipboard',event:{action:'disable'}}));
+  assert.equal(reply.error,'clipboard_revoke_failed');
+  await session.cleanupTask;
+  assert.equal(session.busy,false);
+});
+
+test('watch entry revokes held input and rejects clipboard reads and sends before the next poll',async()=>{
+  const {session,calls}=setup(c=>c.op==='peer_setting'?{localApplied:true,watch:c.event.enabled}:undefined);
+  Object.assign(session,{cursorTargetOs:'mac',peer:true});
+  const watch=session.setting({kind:'watch',enabled:true});
+  assert.equal(session.watch,true);
+  for(const action of ['listen','peek','send']){
+    const result=await session.advancedCommand({op:'peer_clipboard',event:{action}});
+    assert.ok(JSON.parse(result).error);
+  }
+  await watch;
+  assert.deepEqual(calls.map(c=>c.op),['peer_release_all','peer_setting']);
+  assert.equal(calls[0].revokeClipboard,true);
+  assert.equal(session.sendInput(mouse),false);
+  await session.setting({kind:'watch',enabled:false});
+  assert.equal(session.watch,false);
+});
+
+test('Mac release and media teardown revoke clipboard before cloud leave',async()=>{
+  const {session,calls}=setup();
+  Object.assign(session,{cursorTargetOs:'mac',peer:true});
+  session.setForeground(false);
+  await session.chain;
+  assert.ok(calls.some(c=>c.op==='peer_release_all'&&c.revokeClipboard===true));
+  assert.ok(!calls.some(c=>c.op==='peer_microphone'));
+  session.setForeground(true);
+  await session.cancel('user_cancel');
+  const last=calls.filter(c=>c.op==='peer_release_all').at(-1);
+  assert.equal(last.revokeClipboard,true);
+  assert.ok(calls.indexOf(last)<calls.findIndex(c=>c.op==='session_cancel'));
+  const peer=fs.readFileSync(path.join(__dirname,'../rust/src/peer.rs'),'utf8');
+  const watch=peer.slice(peer.indexOf('if e["kind"]=="watch"'),peer.indexOf('if e["kind"]=="watch"')+780);
+  assert.match(watch,/p\.state\.hold\.stop\(\)[\s\S]*clipboard\.lock\(\)\.unwrap\(\)\.disable\(\)[\s\S]*if !p\.mac_target \{let _=microphone/);
+  assert.match(peer,/generation\.changed\(\)=>break,[\s\S]*?send_text_bytes\(&packet\)/);
+  const input=peer.slice(peer.indexOf('async fn input('),peer.indexOf('async fn touch_send('));
+  assert.match(input,/starts_hold\(&event,p\.mac_target\)\{transmit_one\(p,&InputEvent::Heartbeat\)\.await\?;\}[\s\S]*?transmit\(p,&event\)\.await\?;[\s\S]*?hold\.sent/);
+  assert.match(peer,/if !\*held\.borrow_and_update\(\)[\s\S]*?held\.changed\(\)=>continue/);
+  assert.match(peer,/Ice::Disconnected\|Ice::Failed\|Ice::Closed=>\{[\s\S]*?observed\.hold\.stop\(\)[\s\S]*?observed\.clipboard\.lock\(\)\.unwrap\(\)\.disable\(\)/);
+  assert.match(peer,/p\.mac_target && p\.room_generation==generation[\s\S]*?p\.ending=true/);
+});
+
+test('Mac selection disables Windows helpers before video setup and does not leak into the next session', async () => {
+  const {session,calls}=setup(command=>command.op==='select_device'
+    ? {selectionValid:true,macTarget:command.deviceKey===key,harmonyHost:false} : undefined);
+  Object.assign(session,{busy:false,prepareVideo:async()=>true,cancel:async()=>{}});
+  assert.equal(await session.select(key,'Mac'),true);
+  assert.equal(session.macTarget,true);
+  assert.equal(session.separateWindowsAvailable,false);
+  Object.assign(session,{controlEcho:true,busy:true});
+  assert.equal(session.windowsUnlockAllowed(),false);
+  Object.assign(session,{busy:false,multiRequested:true});
+  await session.joinConfirmed(key);
+  const join=calls.find(command=>command.op==='join');
+  assert.equal(join.multiVideo,false);
+  assert.equal(join.captureWindowsCursor,false);
+  session.busy=false;
+  assert.equal(await session.select(otherKey,'Windows'),true);
+  assert.equal(session.macTarget,false);
+  assert.equal(session.separateWindowsAvailable,true);
+});
 
 test('saved single-window FPS reaches the join and is restored after a lower setting report', async () => {
   const values = new Map();
@@ -139,6 +554,25 @@ test('a remembered H.264 fallback is applied per device on the next join', async
   assert.equal(session.decoderPreference(), 1);
 });
 
+test('Mac blur, background, and disconnect release input without invoking Windows tools', async () => {
+  const {session,calls}=setup();
+  Object.assign(session,{peer:true,cursorTargetOs:'mac'});
+  session.setWindowActive(false);
+  await session.chain;
+  assert.equal(calls.filter(c=>c.op==='peer_release_all').length,1);
+  assert.equal(session.sendInput(mouse),false);
+  session.setWindowActive(true);
+  session.setForeground(false);
+  await session.chain;
+  assert.equal(calls.filter(c=>c.op==='peer_release_all').length,2);
+  assert.equal(calls.some(c=>c.op==='peer_terminal'||c.op==='peer_microphone'),false);
+  await session.cancel('test');
+  const ops=calls.map(c=>c.op);
+  assert.equal(ops.filter(op=>op==='peer_release_all').length,3);
+  assert.ok(ops.lastIndexOf('peer_release_all')<ops.indexOf('peer_close'));
+  assert.equal(session.macTarget,false);
+});
+
 test('a working room survives foreground changes and background input is blocked', async () => {
   const { session, page, calls } = setup();
   session.suspendMobileDesktop();
@@ -153,7 +587,9 @@ test('a working room survives foreground changes and background input is blocked
 });
 
 test('a dropped room waits for auth and reconnects once to the same device in watch mode', async () => {
-  const { session, page, calls } = setup();
+  const { session, page, calls } = setup(c=>c.op==='select_device'?{selectionValid:true,macTarget:false,harmonyHost:true}:undefined);
+  session.harmonyTargetKey=key;
+  page.confirmedPlatform.harmonyHost=true;
   session.watch = true;
   session.suspendMobileDesktop();
   await session.cancel('peer_failed');
@@ -180,6 +616,51 @@ test('a dropped room waits for auth and reconnects once to the same device in wa
   await joining;
   assert.equal(page.maybeResumeMobileDesktop(), false);
   assert.equal(calls.filter(call => call.op === 'select_device').length, 1);
+});
+
+for(const mobile of [true,false]){
+  for(const initial of ['mac','harmony','windows']){
+    test((mobile?'mobile recovery':'manual H.264 retry')+' checks the confirmed platform for '+initial,async()=>{
+      const {session,page}=setup(c=>c.op==='select_device'?{
+        selectionValid:true,macTarget:initial==='windows',harmonyHost:false
+      }:undefined);
+      let joins=0;
+      Object.assign(session,{busy:false,cursorTargetOs:initial==='mac'?'mac':'',harmonyTargetKey:initial==='harmony'?key:'',
+        joinConfirmed:async()=>{joins++;session.busy=true;session.roomCodec=2;}});
+      await page.beginOnSurface();
+      assert.equal(joins,1);
+      assert.equal(page.confirmedPlatform.macTarget,initial==='mac');
+      assert.equal(page.confirmedPlatform.harmonyHost,initial==='harmony');
+      if(mobile)session.suspendMobileDesktop();
+      await session.cancel(mobile?'peer_failed':'video/no_decode_output');
+      let intent;
+      if(mobile){
+        session.resumeMobileDesktop(Promise.resolve());
+        intent=session.takeMobileDesktopReturn(key);
+        assert.equal(intent.macTarget,initial==='mac');assert.equal(intent.harmonyHost,initial==='harmony');
+      }else{page.failureText='video/no_decode_output';}
+      await page.retryDesktop(false,!mobile,false,intent);
+      assert.equal(joins,1);
+      assert.equal(session.selected,'');
+      assert.equal(page.failureText,'device_selection_changed');
+      assert.match(page.signalText,/重新确认/);
+    });
+  }
+}
+
+test('matching Mac reselect still permits a manual AVC retry after teardown clears the live flags',async()=>{
+  const {session,page}=setup(c=>c.op==='select_device'?{selectionValid:true,macTarget:true,harmonyHost:false}:undefined);
+  const joins=[];
+  Object.assign(session,{busy:false,cursorTargetOs:'mac',joinConfirmed:async()=>{
+    joins.push([session.macTarget,session.harmonyDesktop,session.videoCodecPreference]);
+    session.busy=true;session.roomCodec=2;
+  }});
+  await page.beginOnSurface();
+  await session.cancel('video/no_decode_output');
+  assert.equal(session.macTarget,false);
+  page.failureText='video/no_decode_output';
+  await page.retryDesktop(false,true);
+  assert.deepEqual(joins,[[true,false,0],[true,false,1]]);
 });
 
 test('loss detected after return can recover within the foreground window', async () => {
@@ -260,7 +741,7 @@ test('switching to detached windows waits for device refresh before selecting an
   let ready = false;
   const ctx = setup(command => {
     if (command.op === 'select_device') {
-      return ready ? { selectionValid: true } : { error: 'auth_busy' };
+      return ready ? { selectionValid: true, macTarget:false, harmonyHost:false } : { error: 'auth_busy' };
     }
   }, {
     client: {
@@ -362,6 +843,56 @@ for (const standalone of [false, true]) {
   });
 }
 
+for(const lastRule of [false,true]){
+  test('standalone '+(lastRule?'last rule':'page exit')+' verifies stop before a slow device refresh and keeps room clear before peer close',async()=>{
+    const events=[];
+    let stopped=false,releaseRefresh,confirmStop;
+    const {session}=setup(undefined,{client:{
+      view:{wallpaperAccountKey:'owner',loggedIn:true,devices:[],refreshes:0},
+      async refreshDevices(){
+        events.push('refresh');
+        await new Promise(resolve=>{releaseRefresh=resolve;});
+        this.view.refreshes++;return true;
+      }},
+      async invokeNative(raw){
+        const c=JSON.parse(raw);
+        events.push(c.op);
+        if(c.op==='port_mapping_stop'){
+          assert.equal(c.ruleId,undefined);
+          await new Promise(resolve=>{confirmStop=resolve;});stopped=true;
+          return '{"stopped":true,"remaining":0}';
+        }
+        if(c.op==='session_cancel')return '{"leaveRequest":{"participantBinding":"registered_device"}}';
+        return '{}';
+      }});
+    const rule={ruleId:3};
+    Object.assign(session,{roomJoined:true,peer:true,portMappingOptions:rule,mappingReady:true,
+      leaveOwnRoom:async()=>{events.push('clear');return true;},refreshEndedRoom:async()=>{}});
+    session.mappingRules.set(rule.ruleId,rule);
+    const end=session.stopPortMapping(lastRule?rule.ruleId:undefined,key);
+    await flush();
+    assert.deepEqual(events,['port_mapping_stop']);
+    confirmStop();await flush();
+    assert.equal(stopped,true);
+    assert.deepEqual(events,['port_mapping_stop','refresh']);
+    releaseRefresh();await end;
+    assert.deepEqual(events,['port_mapping_stop','refresh','session_cancel','clear','peer_close']);
+  });
+}
+
+test('a mapping stop that still reports active rules skips the slow refresh until native teardown',async()=>{
+  const events=[];
+  const {session}=setup(c=>{
+    events.push(c.op);
+    if(c.op==='port_mapping_stop')return {stopped:true,remaining:1};
+    if(c.op==='session_cancel')return {mappingStopped:false,leaveGeneration:9};
+  });
+  Object.assign(session,{roomJoined:true,peer:true,portMappingOptions:{ruleId:3},
+    refreshParticipant:async()=>{events.push('unexpected-refresh');return false;},refreshEndedRoom:async()=>{}});
+  await session.stopPortMapping();
+  assert.deepEqual(events,['port_mapping_stop','session_cancel','peer_close']);
+});
+
 for (const [httpStatus, apiCode, sendFallback] of [[200, 0, false], [200, 1, true], [503, 0, true]]) {
   test(`a standalone mapping waits for room clear HTTP ${httpStatus} API ${apiCode} before closing`, async () => {
     const transport = [];
@@ -374,6 +905,7 @@ for (const [httpStatus, apiCode, sendFallback] of [[200, 0, false], [200, 1, tru
       if (command.op === 'session_cancel') {
         return { leaveRequest: { url, body: '', headers: {} }, actions: [{ kind: 'text', text: '41' }] };
       }
+      if (command.op === 'port_mapping_stop') return {stopped:true,remaining:0};
       if (command.op === 'peer_close') transport.push('peer_close');
     }, {
       setTimeout,
@@ -398,7 +930,7 @@ for (const [httpStatus, apiCode, sendFallback] of [[200, 0, false], [200, 1, tru
     respond({ responseCode: httpStatus, result: JSON.stringify({ code: apiCode }) });
     await stopped;
     assert.deepEqual(transport, sendFallback ? ['41', 'ws_close', 'peer_close'] : ['ws_close', 'peer_close']);
-    assert.deepEqual(calls.map(call => call.op), ['session_cancel', 'peer_close']);
+    assert.deepEqual(calls.map(call => call.op), ['port_mapping_stop', 'session_cancel', 'peer_close']);
     assert.equal(session.busy, false);
   });
 }
@@ -724,7 +1256,7 @@ test('join polling is fast, the HEVC answer wait is short and 2002 retries back 
 });
 
 test('an H.265 decode failure starts exactly one automatic H.264 reconnect', async () => {
-  const { session } = setup(() => undefined, { hardStopVideo() {}, stopVideo() {} });
+  const { session } = setup(c=>c.op==='select_device'?{selectionValid:true,macTarget:false,harmonyHost:false}:undefined, { hardStopVideo() {}, stopVideo() {} });
   let joined;
   session.joinConfirmed = async (deviceKey, retryH264) => { joined = { deviceKey, retryH264 }; };
   Object.assign(session, { roomCodec: 2, videoCodecPreference: 0, deviceName: 'Test desktop',
@@ -737,7 +1269,7 @@ test('an H.265 decode failure starts exactly one automatic H.264 reconnect', asy
 });
 
 test('a multi-window H.265 failure still falls back when the window is not focused', async () => {
-  const { session } = setup(() => undefined, { hardStopVideo() {}, stopVideo() {} });
+  const { session } = setup(c=>c.op==='select_device'?{selectionValid:true,macTarget:false,harmonyHost:false}:undefined, { hardStopVideo() {}, stopVideo() {} });
   let joined;
   session.joinConfirmed = async (deviceKey, retryH264) => { joined = { deviceKey, retryH264 }; };
   Object.assign(session, { roomCodec: 2, videoCodecPreference: 0, windowActive: false,

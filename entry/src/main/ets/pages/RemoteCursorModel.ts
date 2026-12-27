@@ -8,6 +8,8 @@ export interface CursorShapeData {
   hotY: number;
   pngBase64?: string;
   screenId?: number;
+  scaleX?: number;
+  scaleY?: number;
 }
 
 export interface MobileCursorLayout {
@@ -111,23 +113,30 @@ export function mobileCursorLayout(
   if (!isValidCursorShape(shape) || !shape.pngBase64 || !cursorMatchesScreen(shape, activeScreenId)) {
     return undefined;
   }
-  if (shape.width <= 0 || shape.height <= 0) {
+  if (!Number.isInteger(shape.width) || !Number.isInteger(shape.height) || shape.width <= 0 || shape.height <= 0 || shape.width > 256 || shape.height > 256) {
     return undefined;
   }
   // Remote cursor bitmaps are reported in Windows/video pixels. Render them at
   // the same proportion as the video (vp per pixel) instead of treating every
   // bitmap pixel as a vp, which made 32x32 cursors huge on phone viewports.
   const factor = safeCursorVideoScale(videoScale) * clampMobileMouseSize(mouseSize);
-  const maxDim = Math.max(shape.width, shape.height);
+  // Mac shape geometry is in points. Convert both axes to video pixels
+  // before applying the existing viewport fit and visibility clamps.
+  const x = shape.scaleX ?? 0;
+  const y = shape.scaleY ?? 0;
+  const validScale = Number.isFinite(x) && Number.isFinite(y) && x >= 1 / 16 && x <= 16 && y >= 1 / 16 && y <= 16;
+  const sx = validScale ? x : 1;
+  const sy = validScale ? y : 1;
+  const maxDim = Math.max(shape.width * sx, shape.height * sy);
   const boxVp = Math.max(MOBILE_CURSOR_MIN_VP, Math.min(MOBILE_CURSOR_MAX_VP, maxDim * factor));
   const scale = boxVp / maxDim;
-  const hotX = Math.max(0, Math.min(shape.width - 1, shape.hotX || 0));
-  const hotY = Math.max(0, Math.min(shape.height - 1, shape.hotY || 0));
+  const hotX = Math.max(0, Math.min(shape.width - 1, Number.isFinite(shape.hotX) ? shape.hotX : 0));
+  const hotY = Math.max(0, Math.min(shape.height - 1, Number.isFinite(shape.hotY) ? shape.hotY : 0));
   return {
-    widthVp: round1(shape.width * scale),
-    heightVp: round1(shape.height * scale),
-    hotXvp: round1(hotX * scale),
-    hotYvp: round1(hotY * scale),
+    widthVp: round1(shape.width * sx * scale),
+    heightVp: round1(shape.height * sy * scale),
+    hotXvp: round1(hotX * sx * scale),
+    hotYvp: round1(hotY * sy * scale),
     dataUri: 'data:image/png;base64,' + shape.pngBase64,
   };
 }

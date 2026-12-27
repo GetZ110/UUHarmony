@@ -1,5 +1,5 @@
-export interface PreviewDevice {key:string;name:string;presence:string;windowsProtocol:boolean;current:boolean;}
-export function detailSessionInvalidated(cards:PreviewDevice[],key:string,name:string,startedAt:number,updatedAt:number,failed:boolean):boolean{if(failed||updatedAt<=startedAt){return false;}const row=cards.find((card:PreviewDevice)=>card.key===key);return !row||row.name!==name||row.current||!row.windowsProtocol||row.presence==='offline';}
+export interface PreviewDevice {key:string;name:string;presence:string;windowsProtocol:boolean;macProtocol:boolean;current:boolean;}
+export function detailSessionInvalidated(cards:PreviewDevice[],key:string,name:string,startedAt:number,updatedAt:number,failed:boolean):boolean{if(failed||updatedAt<=startedAt){return false;}const row=cards.find((card:PreviewDevice)=>card.key===key);return !row||row.name!==name||row.current||(!row.windowsProtocol&&!row.macProtocol)||row.presence==='offline';}
 export interface PreviewSample {generation:number;selected:string;busy:boolean;closing:boolean;control:boolean;echo:boolean;frame:boolean;width:number;height:number;failure:string;focused:boolean;loggedIn:boolean;}
 export interface PreviewRequest {key:string;name:string;surface:string;width:number;height:number;lockToken?:string;}
 export interface PreviewPort {

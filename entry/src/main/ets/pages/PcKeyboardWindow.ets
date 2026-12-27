@@ -43,6 +43,7 @@ struct PcKeyboardWindow {
   }
   private poll():void {
     if(!this.live){return;}
+    if(pcKeyboardWindows.currentBridge!==this.bridge){this.available=false;return;}
     if(!this.bridge.connected()){pcKeyboardWindows.close();return;}
     const available=this.bridge.available();
     if(available!==this.available){this.available=available;}
@@ -70,12 +71,12 @@ struct PcKeyboardWindow {
     this.draft=text;
     if(this.live){this.bridge.setDraftText(text);}
   }
-  private closeWindow():void {pcKeyboardWindows.close();}
-  private dockBack():void {pcKeyboardWindows.dockBack();}
+  private closeWindow():void {if(pcKeyboardWindows.currentBridge===this.bridge){pcKeyboardWindows.close();}}
+  private dockBack():void {if(pcKeyboardWindows.currentBridge===this.bridge){pcKeyboardWindows.dockBack();}}
   build(){
     Column({space:0}){
       Column({space:0}){
-        RemoteKeyboardDock({composing:this.composing,batchMode:this.batch,available:this.available,
+        RemoteKeyboardDock({macTarget:this.bridge.macTarget===true,composing:this.composing,batchMode:this.batch,available:this.available,
           resetToken:0,nativeOnly:true,detachedWindow:true,pcMode:true,modifiers:'',hint:'',
           initialCollapsed:this.collapsed,initialDraft:this.draft,
           maxHeight:this.fullLayout?400:320,imeVisible:false,dockWidth:this.dockWidth,
@@ -91,8 +92,8 @@ struct PcKeyboardWindow {
           onImeKey:(key:number,count:number)=>this.bridge.onImeKey(key,count),
           onPhysicalKey:(_event:KeyEvent)=>false,
           canInput:()=>this.bridge.canInput(),
-          inputEpoch:()=>0,
-          onReset:()=>{},
+          inputEpoch:()=>this.bridge.inputEpoch?.()??0,
+          onReset:()=>this.bridge.onClear(),
           onClose:()=>this.closeWindow(),
           onDockBack:()=>this.dockBack(),
           onDraftChange:(text:string)=>this.draftChanged(text),

@@ -89,16 +89,38 @@ fn decode_windows(data:&[u8])->Result<String,&'static str>{
     let text=String::from_utf16(&chars).map_err(|_|"invalid Unicode clipboard text")?.replace("\r\n","\n");
     if text.len()>MAX_TEXT{return Err("clipboard text exceeds limit");}Ok(text)
 }
+#[test]
+fn mac_utf8_budget_independent_of_windows_crlf_expansion(){
+    let text="A\n".repeat(MAX_TEXT/2);
+    let mut viewer=State::default();
+    assert!(viewer.offer(1,text.clone()).is_err());
+    let offer=viewer.offer_any_host(2,text.clone()).unwrap();
+    assert_eq!(format_ids(&offer),vec![0]);
+    for kind in [TextFormat::Windows,TextFormat::Mac] {
+        let mut ask=Vec::new();
+        int(1,kind.id(),&mut ask);string(2,"k",&mut ask);string(3,kind.name(),&mut ask);
+        let replies=viewer.request(&request(3,2,&ask),&mut||4).unwrap();
+        if kind==TextFormat::Windows{assert_eq!(replies.messages.len(),1);continue;}
+        let data=bytes(&replies.messages[1].1,9).unwrap().unwrap();
+        let block=bytes(data,3).unwrap().unwrap();
+        assert_eq!(bytes(block,3).unwrap().unwrap(),text.as_bytes());
+    }
+    assert!(viewer.offer_any_host(5,text+"a").is_err());
+}
 impl State{
     pub fn offer(&mut self,id:u64,text:String)->Result<Vec<u8>,&'static str>{self.offer_formats(id,text,&[TextFormat::Windows])}
     /// Viewer offers: Windows hosts pick CF_UNICODETEXT, the official Mac host its UTF-8 type.
     pub fn offer_any_host(&mut self,id:u64,text:String)->Result<Vec<u8>,&'static str>{self.offer_formats(id,text,&[TextFormat::Windows,TextFormat::Mac])}
     fn offer_formats(&mut self,id:u64,text:String,formats:&[TextFormat])->Result<Vec<u8>,&'static str>{
         if text.len()>MAX_TEXT{return Err("clipboard text exceeds limit");}
-        if text.contains('\0')||encode_windows(&text).len()>MAX_BYTES{return Err("clipboard encoded text exceeds limit");}
+        if text.contains('\0'){return Err("clipboard encoded text exceeds limit");}
+        // CRLF expansion can exceed the UTF-16 budget even when the Mac UTF-8
+        // bytes fit. Advertise only formats that can actually be served.
+        let windows_fits=encode_windows(&text).len()<=MAX_BYTES;
+        if !windows_fits&&!formats.contains(&TextFormat::Mac){return Err("clipboard encoded text exceeds limit");}
         self.local=Some(text);
         let mut list=Vec::new();
-        for kind in formats {let mut format=Vec::new();int(1,kind.id(),&mut format);string(2,kind.name(),&mut format);nested(1,&format,&mut list);}
+        for kind in formats {if *kind==TextFormat::Windows&&!windows_fits{continue;}let mut format=Vec::new();int(1,kind.id(),&mut format);string(2,kind.name(),&mut format);nested(1,&format,&mut list);}
         Ok(request(id,1,&list))
     }
     pub fn request(&mut self,rpc:&[u8],next:&mut impl FnMut()->u64)->Result<ResultMessages,&'static str>{
@@ -130,7 +152,7 @@ impl State{
             let key=text_field(ask,2)?;
             if key.len()>256||key.is_empty(){return Err("invalid clipboard block key");}
             let format=if number(ask,1)?==UNICODE_TEXT{Some(TextFormat::Windows)}else if text_field(ask,3).is_ok_and(|s|s==MAC_TEXT){Some(TextFormat::Mac)}else{None};
-            let data=format.zip(self.local.as_ref()).map(|(format,text)|format.encode(text));
+            let data=format.zip(self.local.as_ref()).map(|(format,text)|format.encode(text)).filter(|bytes|bytes.len()<=MAX_BYTES);
             let mut confirm=Vec::new();int(1,if data.is_some(){1}else{2},&mut confirm);string(2,key,&mut confirm);
             if let Some(data)=&data{int(3,data.chunks(BLOCK_BYTES).len() as u64,&mut confirm);}
             out.messages.push((22,response(h,2,&confirm)));

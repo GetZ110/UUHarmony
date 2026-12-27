@@ -13,7 +13,7 @@ const arkCode = name => source(name)
 const modelCode = arkCode('KeyboardShortcutModel.ts');
 const preferenceCode = arkCode('RemotePreferences.ets');
 const code = stripTypeScriptTypes(modelCode + '\n' + preferenceCode + `
-  ({ DEFAULT_KEYBOARD_SHORTCUTS, MODIFIER_NAMES, SHORTCUT_KEY_CHOICES, KeyboardShortcut,
+  ({ DEFAULT_KEYBOARD_SHORTCUTS, MAC_KEYBOARD_SHORTCUTS, MODIFIER_NAMES, SHORTCUT_KEY_CHOICES, KeyboardShortcut,
      formatShortcutLabel, shortcutKeyLabelByCode, parseCustomShortcuts, serializeCustomShortcuts,
      paginateShortcuts, deleteDraftBackward, clampDockOffset, RemotePreferences });
 `);
@@ -40,7 +40,7 @@ function load(store) {
 
 const store = createStore();
 const {
-  DEFAULT_KEYBOARD_SHORTCUTS, MODIFIER_NAMES, SHORTCUT_KEY_CHOICES, KeyboardShortcut,
+  DEFAULT_KEYBOARD_SHORTCUTS, MAC_KEYBOARD_SHORTCUTS, MODIFIER_NAMES, SHORTCUT_KEY_CHOICES, KeyboardShortcut,
   formatShortcutLabel, shortcutKeyLabelByCode, parseCustomShortcuts, serializeCustomShortcuts,
   paginateShortcuts, deleteDraftBackward, clampDockOffset, RemotePreferences,
 } = load(store);
@@ -58,6 +58,16 @@ test('default keyboard shortcuts are pure key names', () => {
     assert.ok(Number.isFinite(item.code));
     assert.equal(item.custom, false);
   }
+});
+
+test('Mac presets emit physical Command with edit keys and Tab, never Windows shortcuts', () => {
+  assert.deepEqual(Array.from(MAC_KEYBOARD_SHORTCUTS, item => item.code), [65,67,86,88,90,70,9]);
+  for (const item of MAC_KEYBOARD_SHORTCUTS) {
+    assert.deepEqual(Array.from(item.modifiers), [91]);
+    assert.match(item.label, /^Cmd\+/);
+  }
+  assert.ok(DEFAULT_KEYBOARD_SHORTCUTS.some(item=>item.label==='Win+D'));
+  assert.ok(DEFAULT_KEYBOARD_SHORTCUTS.some(item=>item.label==='Alt+Tab'));
 });
 
 test('Alt+Space is a default shortcut and stays a pure key name', () => {
@@ -177,6 +187,38 @@ test('clampDockOffset clips every edge into the viewport', () => {
   same(clampDockOffset(NaN, 60, 500, 400, 200, 100), { x: 0, y: 60 });
 });
 
+test('Mac keypad Enter is isolated from legacy and non-Mac shortcut replay', async()=>{
+  const local=createStore();
+  const {RemotePreferences}=load(local);
+  const prefs=new RemotePreferences({});
+  const mac=new KeyboardShortcut('mac_enter','Cmd+Num Enter',[91],0xe8,true);
+  const standard=new KeyboardShortcut('enter','Ctrl+Enter',[162],13,true);
+  await prefs.saveCustomShortcuts(serializeCustomShortcuts([standard]));
+  await prefs.saveCustomShortcuts(serializeCustomShortcuts([mac]),true);
+  same(parseCustomShortcuts(prefs.loadCustomShortcuts()),[standard]);
+  same(parseCustomShortcuts(prefs.loadCustomShortcuts(true),true),[mac]);
+  const legacy=serializeCustomShortcuts([standard,mac,new KeyboardShortcut('bad','Bad',[0xe8],13,true)]);
+  same(parseCustomShortcuts(legacy),[standard]);
+  same(parseCustomShortcuts(legacy,true),[standard,mac]);
+  const dock=source('RemoteKeyboardDock.ets');
+  const methods=dock.slice(dock.indexOf('  private shortcutTargetChanged()'),dock.indexOf('  private editorKeyLabel()'));
+  const Dock=vm.runInNewContext(stripTypeScriptTypes(modelCode+'\n(class {\n'+methods+'\n})'));
+  const sent=[];
+  const keyboard=Object.assign(new Dock(),{available:true,customShortcuts:[mac],liveSwipe:{invalidateHistory(){}},
+    onCombo:(modifiers,code)=>sent.push(code)});
+  for(const platform of ['Mac','Windows','HarmonyOS']){
+    keyboard.macTarget=platform==='Mac';
+    keyboard.loadShortcuts=()=>prefs.loadCustomShortcuts(keyboard.macTarget);
+    keyboard.editorKeyCode=0xe8;
+    keyboard.shortcutTargetChanged();
+    assert.equal(keyboard.editorKeyCode,65);
+    assert.equal(keyboard.customShortcuts[0].code,keyboard.macTarget?0xe8:13);
+    assert.equal(keyboard.allShortcuts().some(item=>item.code===0xe8),keyboard.macTarget);
+    keyboard.sendShortcut(mac);
+  }
+  assert.deepEqual(sent,[0xe8]);
+});
+
 test('RemotePreferences persists custom shortcuts and dock offsets', async () => {
   const prefs = new RemotePreferences({});
   const shortcuts = serializeCustomShortcuts([
@@ -234,6 +276,43 @@ test('PC keyboard entry resets expansion on each open without losing the local d
   assert.equal(viewer.keyboardCollapsed, false);
   assert.ok(desktop.includes('initialCollapsed:pcHost.supported&&this.keyboardCollapsed'));
   assert.ok(desktop.includes('this.keyboardCollapsed?480:this.fullPc?840:540'));
+});
+
+test('closing the detached keyboard clears Cmd and stale callbacks cannot reach a new session',()=>{
+  const ui=source('RemoteDesktop.ets');
+  const bridge=ui.slice(ui.indexOf('  private detachedModifier('),ui.indexOf('  private restoreKeyboardDock('));
+  const session={generation:14,macTarget:true,busy:true,isClosing:false,setSubKeyboardActive(){}};
+  const {pcKeyboardWindows,Page}=vm.runInNewContext(stripTypeScriptTypes(
+    arkCode('../pc/PcKeyboardWindows.ets')+'\nclass Page { '+bridge+' }\n({pcKeyboardWindows,Page})'),{session});
+  const page=new Page();
+  let held=false,sent=0;
+  Object.assign(page,{mobile:{toggleModifier(){held=!held;},cancel(){held=false;}},syncModifiers(){},
+    visible:true,controlEnabled:true,detachedInputAvailable:()=>true,detachedSpecial:()=>sent++});
+  const old=page.keyboardBridge();
+  pcKeyboardWindows.updateBridge(old);
+  old.onModifier(91);assert.equal(held,true);
+  pcKeyboardWindows.close();assert.equal(held,false);
+  old.onModifier(91);assert.equal(held,false);
+  pcKeyboardWindows.updateBridge(old);
+  session.generation++;
+  old.onKey(65,'A');assert.equal(sent,0);assert.equal(old.connected(),false);
+  const active=page.keyboardBridge();
+  pcKeyboardWindows.updateBridge(active);
+  active.onModifier(91);assert.equal(held,true);
+  old.onClear();assert.equal(held,true);
+  pcKeyboardWindows.detach();assert.equal(held,false);
+  assert.match(arkCode('../pc/PcKeyboardWindows.ets'),/subWindowClose[\s\S]*?this\.bridge\?\.onClear\(\)[\s\S]*?this\.bridge = undefined/);
+  assert.ok(source('PcKeyboardWindow.ets').includes('onReset:()=>this.bridge.onClear()'));
+});
+
+test('Mac numeric dock uses distinct extended keys while the Windows layout stays unchanged',()=>{
+  const {NUMBER_ROWS,MAC_NUMBER_ROWS}=vm.runInNewContext(stripTypeScriptTypes(
+    arkCode('RemoteKeyboardKeys.ts')+'\n({NUMBER_ROWS,MAC_NUMBER_ROWS})'));
+  const code=(rows,label)=>rows.flat().find(key=>key.label===label)?.code;
+  assert.equal(code(NUMBER_ROWS,'Enter'),13);
+  assert.equal(code(MAC_NUMBER_ROWS,'Enter'),0xe8);
+  assert.equal(code(MAC_NUMBER_ROWS,','),108);
+  assert.equal(code(MAC_NUMBER_ROWS,'='),0x92);
 });
 
 test('the detached keyboard window is titled and defaults compact', () => {

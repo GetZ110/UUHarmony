@@ -3,7 +3,7 @@ import { MobileInput, RemoteInput } from './MobileInput';
 // KeyCode values are from the installed API26 @ohos.multimodalInput.keyCode.d.ts.
 // These are physical Windows VK positions; text/IME entry remains in TextInput.
 // System Home/Back/power/media keys and ambiguous locale symbols stay local.
-export function harmonyKeyToVk(code:number):number|undefined {
+export function harmonyKeyToVk(code:number,mac:boolean=false):number|undefined {
   if(!Number.isInteger(code)){return undefined;}
   if(code>=2000&&code<=2009){return 48+code-2000;}
   if(code>=2017&&code<=2042){return 65+code-2017;}
@@ -22,7 +22,9 @@ export function harmonyKeyToVk(code:number):number|undefined {
     case 2076:return 91;case 2077:return 92;case 2079:return 44;case 2080:return 19;
     case 2081:return 36;case 2082:return 35;case 2083:return 45;
     case 2102:return 144;case 2113:return 111;case 2114:return 106;case 2115:return 109;
-    case 2116:return 107;case 2117:return 110;case 2118:return 108;case 2119:return 13;
+    case 2116:return 107;case 2117:return 110;case 2118:return 108;
+    // 0xe8 is an internal Mac-only marker for extended Return. Windows retains VK_RETURN.
+    case 2119:return mac?0xe8:13;case 2120:return mac?0x92:undefined;
     default:return undefined;
   }
 }
@@ -49,7 +51,8 @@ export class HardwareInput {
   private atomicKeys:Map<number,number>=new Map();
   private lastAtomicRepeatAt:number=0;
   private congested:()=>boolean=()=>false;
-  constructor(sink:(events:RemoteInput[])=>boolean){this.sink=sink;this.pointer=new MobileInput(sink);}
+  private macTarget:()=>boolean;
+  constructor(sink:(events:RemoteInput[])=>boolean,macTarget:()=>boolean=()=>false){this.macTarget=macTarget;this.sink=sink;this.pointer=new MobileInput(sink);}
   private allowed():boolean{return this.capture&&this.focused&&this.ready;}
   setGate(capture:boolean,focused:boolean,ready:boolean):void {
     const next=capture&&focused&&ready;
@@ -60,8 +63,8 @@ export class HardwareInput {
   private hasPressedModifier():boolean {let found:boolean=false;this.keys.forEach((value:number)=>{if(isModifierVk(value)){found=true;}});return found;}
   key(code:number,down:boolean):boolean {
     if(!this.allowed()){return false;}
-    const vk=harmonyKeyToVk(code);if(vk===undefined){return false;}
     const held=this.keys.get(code);
+    const vk=held??harmonyKeyToVk(code,this.macTarget());if(vk===undefined){return false;}
     if(down){
       // Native already suppresses duplicate presses. Consume OS auto-repeat
       // locally rather than generating artificial key-up transitions.

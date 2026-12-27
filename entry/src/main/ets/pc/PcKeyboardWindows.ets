@@ -5,6 +5,8 @@ import { session } from '../pages/SessionClient';
 // on-screen keyboard sub window. Every member is a function so the sub window
 // can poll live session state without holding a reference to the page struct.
 export interface PcKeyboardBridge {
+  macTarget?: boolean;
+  inputEpoch?: () => number;
   available: () => boolean;
   connected: () => boolean;
   desktopName: () => string;
@@ -120,6 +122,7 @@ class PcKeyboardWindows {
         // A system title-bar close is a real close: clean up only, never
         // bounce back into the embedded dock.
         if (this.child === current) {
+          this.bridge?.onClear();
           this.child = undefined;
           this.bridge = undefined;
           session.setSubKeyboardActive(false);
@@ -141,7 +144,7 @@ class PcKeyboardWindows {
       if (revision === this.revision) { await child.showWindow(); session.setSubKeyboardActive(true); }
     } catch (error) {
       session.setSubKeyboardActive(false);
-      if (this.child === child) { this.child = undefined; this.bridge = undefined; }
+      if (this.child === child) { this.bridge?.onClear(); this.child = undefined; this.bridge = undefined; }
       if (child) { await child.destroyWindow().catch(() => {}); }
       throw new Error('pc_keyboard_window_open_failed');
     } finally {
@@ -181,6 +184,7 @@ class PcKeyboardWindows {
   // "放回" restores the embedded dock: destroy the child, then tell the page.
   dockBack(): void {
     const bridge = this.bridge;
+    bridge?.onClear();
     this.revision++;
     const child = this.child;
     this.child = undefined;
@@ -191,6 +195,7 @@ class PcKeyboardWindows {
   }
 
   close(): void {
+    this.bridge?.onClear();
     this.revision++;
     const child = this.child;
     this.child = undefined;

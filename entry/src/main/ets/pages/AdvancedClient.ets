@@ -36,10 +36,16 @@ export class AdvancedClient {
  private remoteClipboardAt:number=0;
  private remoteRevision:number=0;
  private autoAppliedAt:number=0;
+ private autoPreference:boolean|undefined=undefined;
+ private autoDefault:boolean=false;
+ private autoAvailable:boolean=true;
+ private autoRevision:number=0;
  private autoClipboardEnabled:boolean=false;private autoTimer:number=-1;private autoBusy:boolean=false;private autoLastLocal:string|undefined=undefined;private autoLastRead:number=0;private autoReadWarned:boolean=false;
- constructor(send:(c:AdvancedCommand)=>Promise<string>){this.send=send;this.files=new RemoteFiles((c:FilesCommand)=>{const command:AdvancedCommand={op:c.op,event:c.event};return send(command);});}
+ private macTarget:()=>boolean;
+ get clipboardHost():string{return this.macTarget()?'Mac':'Windows';}
+ constructor(send:(c:AdvancedCommand)=>Promise<string>,macTarget:()=>boolean=()=>false){this.macTarget=macTarget;this.send=send;this.files=new RemoteFiles((c:FilesCommand)=>{const command:AdvancedCommand={op:c.op,event:c.event};return send(command);});}
  observe(fn:((v:AdvancedView)=>void)|undefined):void{this.notify=fn;this.show();}
-  private show():void {if(this.notify){const v=new AdvancedView();v.controls=this.view.controls;v.screenText=this.view.screenText;v.screenBusy=this.view.screenBusy;v.displayModeText=this.view.displayModeText;v.superScreenText=this.view.superScreenText;v.clipText=this.view.clipText;v.clipDraftBytes=this.view.clipDraftBytes;v.clipHasDraft=this.view.clipHasDraft;v.autoClipboard=this.autoClipboardEnabled;v.audioText=this.view.audioText;v.audioEnabled=this.view.audioEnabled;v.audioMuted=this.view.audioMuted;v.volume=this.view.volume;this.notify(v);}}
+  private show():void {if(this.notify){const v=new AdvancedView();v.controls=this.view.controls;v.screenText=this.view.screenText;v.screenBusy=this.view.screenBusy;v.displayModeText=this.view.displayModeText;v.superScreenText=this.view.superScreenText;v.clipText=this.view.clipText;v.clipDraftBytes=this.view.clipDraftBytes;v.clipHasDraft=this.view.clipHasDraft;v.autoClipboard=(this.autoPreference??this.autoDefault);v.audioText=this.view.audioText;v.audioEnabled=this.view.audioEnabled;v.audioMuted=this.view.audioMuted;v.volume=this.view.volume;this.notify(v);}}
  async switchScreen(id:number):Promise<DisplayState|undefined>{
   if(this.view.screenBusy||!this.foreground){return undefined;}
   const run=this.run;
@@ -106,69 +112,123 @@ export class AdvancedClient {
     return undefined;
    }
   }
-  private async call(event:ClipboardEvent,op:string='peer_clipboard'):Promise<string>{if(!this.foreground){throw Error('foreground_required');}return this.send({op:op,event:event});}
+  private async call(event:ClipboardEvent,op:string='peer_clipboard'):Promise<string>{if(!this.foreground){throw Error('foreground_required');}
+    if(op==='peer_clipboard'&&event.action==='send'){event.richOffer=this.macTarget();}
+    return this.send({op:op,event:event});}
  // Called only by the system-authorized PasteButton SUCCESS callback.
- async captureLocalClipboard():Promise<void>{const run=this.run;try{const data=await pasteboard.getSystemPasteboard().getData();if(run!==this.run||!this.foreground){return;}if(!data.hasType(pasteboard.MIMETYPE_TEXT_PLAIN)){throw Error('text_required');}const text=data.getPrimaryText();const bytes=new util.TextEncoder().encodeInto(text).length;if(bytes>30*1024||text.includes('\u0000')){throw Error('text_over_limit');}this.draft=text;this.view.clipDraftBytes=bytes;this.view.clipHasDraft=true;this.view.clipText=`已在本地读取${bytes}字节；确认后才发送到Windows。`;}
-  catch(_){this.draft=undefined;this.view.clipHasDraft=false;this.view.clipText='未读取：系统未授权、剪贴板不是纯文本或超过30KiB。';}this.show();}
- async sendLocalClipboard():Promise<void>{if(this.draft===undefined){return;}const run=this.run;const text=this.draft;this.draft=undefined;this.view.clipHasDraft=false;try{const r=JSON.parse(await this.call({action:'send',text:text,force:true})) as ClipReply;if(run!==this.run){return;}if(!r.error){this.markClipboardSynced(text);}this.view.clipText=r.deduplicated?'已忽略重复或来自远端的相同文字':r.sent?`鸿蒙→Windows：已发送${r.sentMessages}/${r.totalMessages}，远端应用尚未确认`:'未完成发送：'+(r.error||'未知');}catch(_){this.view.clipText='剪贴板发送未完成；会话不可用';}this.show();}
+ async captureLocalClipboard():Promise<void>{const run=this.run,rev=this.autoRevision;try{const data=await pasteboard.getSystemPasteboard().getData();if(run!==this.run||rev!==this.autoRevision||!this.foreground){return;}if(!data.hasType(pasteboard.MIMETYPE_TEXT_PLAIN)){throw Error('text_required');}const text=data.getPrimaryText();const bytes=new util.TextEncoder().encodeInto(text).length;if(bytes>30*1024||text.includes('\u0000')){throw Error('text_over_limit');}this.draft=text;this.view.clipDraftBytes=bytes;this.view.clipHasDraft=true;this.view.clipText=`已在本地读取${bytes}字节；确认后才发送到${this.clipboardHost}。`;}
+  catch(_){if(rev!==this.autoRevision){return;}this.draft=undefined;this.view.clipHasDraft=false;this.view.clipText='未读取：系统未授权、剪贴板不是纯文本或超过30KiB。';}this.show();}
+ async sendLocalClipboard():Promise<void>{if(this.draft===undefined){return;}const run=this.run,rev=this.autoRevision;const text=this.draft;this.draft=undefined;this.view.clipHasDraft=false;try{const r=JSON.parse(await this.call({action:'send',text:text,force:true})) as ClipReply;if(run!==this.run||rev!==this.autoRevision){return;}if(!r.error){this.markClipboardSynced(text);}this.view.clipText=r.deduplicated?'已忽略重复或来自远端的相同文字':r.sent?`鸿蒙→${this.clipboardHost}：已发送${r.sentMessages}/${r.totalMessages}，远端应用尚未确认`:'未完成发送：'+(r.error||'未知');}catch(_){this.view.clipText='剪贴板发送未完成；会话不可用';}this.show();}
  // One-step push for the system PasteButton SUCCESS callback; never logs clipboard content.
  async pushLocalClipboardNow(richOffer:boolean=false):Promise<ClipboardPushResult>{
-  const run=this.run;
+  const run=this.run,rev=this.autoRevision;
   try{
    const data=await pasteboard.getSystemPasteboard().getData();
-   if(run!==this.run||!this.foreground){return {ok:false,message:'会话已变化，未发送剪贴板'};}
+   if(run!==this.run||rev!==this.autoRevision||!this.foreground){return {ok:false,message:'会话已变化，未发送剪贴板'};}
    const text=data.hasType(pasteboard.MIMETYPE_TEXT_PLAIN)?data.getPrimaryText():'';
    const bytes=new util.TextEncoder().encodeInto(text).length;
    if(text.length===0||bytes>30*1024||text.includes('\u0000')){this.view.clipText='剪贴板无纯文本或超过 30KiB';this.show();return {ok:false,message:this.view.clipText};}
    const event:ClipboardEvent={action:'send',text:text,force:true,richOffer:richOffer};
    const r=JSON.parse(await this.call(event)) as ClipReply;
-   if(run!==this.run){return {ok:false,message:'会话已变化，未发送剪贴板'};}
+   if(run!==this.run||rev!==this.autoRevision){return {ok:false,message:'会话已变化，未发送剪贴板'};}
    if(!r.error){this.markClipboardSynced(text);}
-   this.view.clipText=r.error?'未完成发送：'+(r.error||'未知'):r.deduplicated?'本机剪贴板与远端一致':'已发送剪贴板文本到 Windows';
+   this.view.clipText=r.error?'未完成发送：'+(r.error||'未知'):r.deduplicated?'本机剪贴板与远端一致':'已发送剪贴板文本到 '+this.clipboardHost;
    this.show();
    return {ok:!r.error,message:this.view.clipText};
   }catch(_){this.view.clipText='剪贴板无纯文本或超过 30KiB';}
   this.show();return {ok:false,message:this.view.clipText};
  }
-  async listenClipboard():Promise<void>{try{const r=JSON.parse(await this.call({action:'listen'})) as ClipReply;this.view.clipText=r.error?'接收未开启：'+r.error:'已开启60秒接收窗口；请在Windows复制文字，再点“获取远端文本”。不会自动写系统剪贴板。';}catch(_){this.view.clipText='接收未开启：会话不可用';}this.show();}
+  async listenClipboard():Promise<void>{
+    if(this.autoClipboardEnabled){return;}
+    const revision=this.autoRevision;
+    try{
+      const r=JSON.parse(await this.call({action:'listen'})) as ClipReply;
+      if(revision!==this.autoRevision){return;}
+      this.view.clipText=r.error?'接收未开启：'+r.error:r.persistent?'已启用持续接收，请查看自动同步开关':
+        '已开启60秒接收窗口，请在'+this.clipboardHost+'复制文字，再点“获取远端文本”。不会自动写系统剪贴板。';
+    }catch(_){if(revision!==this.autoRevision){return;}this.view.clipText='接收未开启：会话不可用';}
+    this.show();
+  }
   get lastAppliedRemoteText():string {return this.lastRemoteText;}
   get lastSyncedClipboardText():string {return this.lastSyncedText;}
   private noteLocalClipboardText(text:string):boolean {const normalized=normalizeClipboardText(text);if(normalized===this.observedLocalText){return false;}this.observedLocalText=normalized;this.localClipboardAt=Date.now();return true;}
   pastePrefersRemote(content:string):boolean {const changed=this.noteLocalClipboardText(content);return !changed&&this.remoteClipboardAt>this.localClipboardAt;}
-  private markClipboardSynced(text:string):void {const normalized=normalizeClipboardText(text);this.lastSyncedText=normalized;this.observedLocalText=normalized;const now=Date.now();this.localClipboardAt=now;this.remoteClipboardAt=now;}
+  private markClipboardSynced(text:string):void {const normalized=normalizeClipboardText(text);this.lastSyncedText=normalized;this.autoLastLocal=normalized;if(normalized!==normalizeClipboardText(this.lastRemoteText)){this.autoAppliedAt=0;}this.observedLocalText=normalized;const now=Date.now();this.localClipboardAt=now;this.remoteClipboardAt=now;}
   private observeRemoteRevision(revision:number|undefined):void {if(revision===undefined||revision===this.remoteRevision){return;}this.remoteRevision=revision;this.remoteClipboardAt=Date.now();}
   // Fed by the system onPaste callback: the text is already authorized, so no
   // pasteboard read and no ACL is needed. Clipboard content is never logged.
   async pushClipboardText(text:string,richOffer:boolean=false):Promise<ClipboardPushResult>{
-   const run=this.run;
+   const run=this.run,rev=this.autoRevision;
    const bytes=new util.TextEncoder().encodeInto(text).length;
    if(text.length===0||bytes>30*1024||text.includes('\u0000')){return {ok:false,message:'剪贴板无纯文本或超过 30KiB'};}
    try{
     const event:ClipboardEvent={action:'send',text:text,force:true,richOffer:richOffer};
     const r=JSON.parse(await this.call(event)) as ClipReply;
-    if(run!==this.run){return {ok:false,message:'会话已变化，未发送剪贴板'};}
+    if(run!==this.run||rev!==this.autoRevision){return {ok:false,message:'会话已变化，未发送剪贴板'};}
     if(!r.error){this.markClipboardSynced(text);}
-    this.view.clipText=r.error?'未完成发送：'+(r.error||'未知'):'已发送剪贴板文本到 Windows';
+    this.view.clipText=r.error?'未完成发送：'+(r.error||'未知'):'已发送剪贴板文本到 '+this.clipboardHost;
     this.show();
     return {ok:!r.error,message:this.view.clipText};
    }catch(_){}
    this.view.clipText='剪贴板发送未完成；会话不可用';this.show();return {ok:false,message:this.view.clipText};
   }
- async applyRemoteClipboard():Promise<void>{const run=this.run;try{const r=JSON.parse(await this.call({action:'peek'})) as ClipReply;if(run!==this.run||!this.foreground){return;}if(r.error||r.text===undefined||r.version===undefined){this.view.clipText='尚无远端文本；先开启接收窗口并在Windows复制。';this.show();return;}if(this.appliedVersion===r.version){this.view.clipText='已忽略重复版本';this.show();return;}if(r.text.length===0){const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(ack.error){throw Error('stale_clipboard');}this.appliedVersion=r.version;this.lastRemoteText='';this.remoteClipboardAt=Date.now();this.view.clipText='远端剪贴板不是文本，已保留本机剪贴板。';this.show();return;}const bytes=new util.TextEncoder().encodeInto(r.text).length;if(bytes>30*1024||r.text.includes('\u0000')){throw Error('text_limit');}await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,r.text));if(run!==this.run||!this.foreground){return;}const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(ack.error){throw Error('stale_clipboard');}this.appliedVersion=r.version;this.lastRemoteText=r.text;this.markClipboardSynced(r.text);this.view.clipText=`Windows→鸿蒙：已收到并写入本机系统剪贴板${bytes}字节；内容不记录。`;}
+ async applyRemoteClipboard():Promise<void>{const run=this.run;try{const r=JSON.parse(await this.call({action:'peek'})) as ClipReply;if(run!==this.run||!this.foreground){return;}if(r.error||r.text===undefined||r.version===undefined){this.view.clipText='尚无远端文本；先开启接收窗口并在'+this.clipboardHost+'复制。';this.show();return;}if(this.appliedVersion===r.version){this.view.clipText='已忽略重复版本';this.show();return;}if(r.text.length===0){const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(ack.error){throw Error('stale_clipboard');}this.appliedVersion=r.version;this.lastRemoteText='';this.remoteClipboardAt=Date.now();this.view.clipText='远端剪贴板不是文本，已保留本机剪贴板。';this.show();return;}const bytes=new util.TextEncoder().encodeInto(r.text).length;if(bytes>30*1024||r.text.includes('\u0000')){throw Error('text_limit');}await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,r.text));if(run!==this.run||!this.foreground){return;}const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(ack.error){throw Error('stale_clipboard');}this.appliedVersion=r.version;this.lastRemoteText=r.text;this.markClipboardSynced(r.text);this.view.clipText=`${this.clipboardHost}→鸿蒙：已收到并写入本机系统剪贴板${bytes}字节；内容不记录。`;}
   catch(_){this.view.clipText='远端文本未应用：无授权、过期版本或会话变化。';}this.show();}
-  async disableClipboard():Promise<void>{this.draft=undefined;this.lastRemoteText='';this.lastSyncedText='';this.view.clipHasDraft=false;try{await this.call({action:'disable'});}catch(_){}this.view.clipText='手动同步已关闭，缓存已清除';this.show();}
- setAutoClipboard(enabled:boolean):void{if(this.autoClipboardEnabled===enabled){if(enabled&&this.autoTimer<0){this.startAutoTimer();}return;}this.autoClipboardEnabled=enabled;if(enabled){this.autoReadWarned=false;this.view.clipText='自动文本剪贴板同步已开启';this.startAutoTimer();this.startAutoListen();}else{this.stopAutoTimer();this.autoLastLocal=undefined;this.view.clipText='自动文本剪贴板同步已关闭';}this.show();}
- toggleAutoClipboard():void{this.setAutoClipboard(!this.autoClipboardEnabled);}
+ private clearClipboardCache():void{
+   this.autoRevision++;this.autoBusy=false;this.autoLastLocal=undefined;this.autoAppliedAt=0;
+   this.draft=undefined;this.view.clipHasDraft=false;this.view.clipDraftBytes=0;this.appliedVersion=0;
+   this.lastRemoteText='';this.lastSyncedText='';this.observedLocalText='';
+   this.localClipboardAt=0;this.remoteClipboardAt=0;this.remoteRevision=0;
+ }
+ private async stopClipboard(paused:boolean):Promise<void>{
+   this.autoClipboardEnabled=false;this.stopAutoTimer();this.clearClipboardCache();
+   const rev=this.autoRevision;
+   this.view.clipText=paused?'同步已暂停，正在清除缓存':'同步已关闭，正在清除缓存';
+   this.show();
+   let cleared=false;
+   try{
+     const event:ClipboardEvent={action:'disable'};
+     const command:AdvancedCommand={op:'peer_clipboard',event:event};
+     const reply=JSON.parse(await this.send(command)) as ClipReply;
+     cleared=!reply.error&&reply.listening===false&&reply.persistent===false;
+   }catch(_){}
+   if(rev!==this.autoRevision){return;}
+   this.view.clipText=cleared?(paused?'同步已暂停，缓存已清除':'同步已关闭，缓存已清除'):'剪贴板缓存清除未确认，请断开会话';
+   this.show();
+ }
+ async disableClipboard():Promise<void>{
+   this.autoPreference=false;
+   await this.stopClipboard(false);
+ }
+ // Polling changes availability only. A user choice wins over either form factor's default.
+ setAutoClipboardContext(available:boolean,defaultOn:boolean):void{
+   const changed=this.autoDefault!==defaultOn||this.autoAvailable!==available;
+   if(this.autoAvailable&&!available&&!this.autoClipboardEnabled){this.clearClipboardCache();}
+   this.autoDefault=defaultOn;this.autoAvailable=available;this.reconcileAutoClipboard();
+   if(changed){this.show();}
+ }
+ setAutoClipboard(enabled:boolean):void{
+   this.autoPreference=enabled;this.reconcileAutoClipboard();this.show();
+ }
+ toggleAutoClipboard():void{this.setAutoClipboard(!(this.autoPreference??this.autoDefault));}
+ private reconcileAutoClipboard():void{
+   const enabled=(this.autoPreference??this.autoDefault)&&this.foreground&&this.autoAvailable;
+   if(enabled===this.autoClipboardEnabled){return;}
+   if(!enabled){this.stopClipboard(this.autoPreference!==false);return;}
+   this.autoRevision++;this.autoClipboardEnabled=true;this.autoBusy=false;this.autoLastLocal=undefined;
+   this.autoReadWarned=false;this.view.clipText='自动文本剪贴板同步已开启';this.startAutoTimer();this.startAutoListen();
+   this.show();
+ }
  private startAutoTimer():void{if(this.autoTimer>=0){return;}this.autoTimer=setInterval(()=>{this.autoTick();},1000);}
  private stopAutoTimer():void{if(this.autoTimer>=0){clearInterval(this.autoTimer);this.autoTimer=-1;}}
  private async startAutoListen():Promise<void>{if(!this.autoClipboardEnabled||!this.foreground){return;}try{const r=JSON.parse(await this.call({action:'listen',persistent:true})) as ClipReply;if(r.error&&this.autoClipboardEnabled){this.view.clipText='自动同步尚未建立：'+(r.error||'未知');this.show();}}catch(_){}}
- private async autoApplyRemote():Promise<void>{const run=this.run;const r=JSON.parse(await this.call({action:'peek'})) as ClipReply;if(run!==this.run||!this.foreground||!this.autoClipboardEnabled){return;}if(r.error||r.text===undefined||r.version===undefined){return;}if(this.appliedVersion===r.version){return;}if(r.text.length===0){const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(run!==this.run||!this.foreground||ack.error){return;}this.appliedVersion=r.version;this.lastRemoteText='';this.remoteClipboardAt=Date.now();return;}const bytes=new util.TextEncoder().encodeInto(r.text).length;if(bytes>30*1024||r.text.includes('\u0000')){return;}try{await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,r.text));}catch(_){return;}if(run!==this.run||!this.foreground){return;}const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(ack.error){return;}this.appliedVersion=r.version;this.lastRemoteText=r.text;this.autoAppliedAt=Date.now();this.autoLastLocal=normalizeClipboardText(r.text);this.markClipboardSynced(r.text);this.view.clipText=`Windows→鸿蒙：已自动同步${bytes}字节；内容不记录。`;this.show();}
- private async autoPushLocal():Promise<void>{const run=this.run;let text='';try{const data=await pasteboard.getSystemPasteboard().getData();if(run!==this.run||!this.foreground||!this.autoClipboardEnabled){return;}if(!data.hasType(pasteboard.MIMETYPE_TEXT_PLAIN)){return;}text=data.getPrimaryText();}catch(error){if(!this.autoReadWarned){this.autoReadWarned=true;const err=error as BusinessError;hilog.warn(0x0303,'UUS5','clipboard_auto_read_failed code=%{public}d',err&&typeof err.code==='number'?err.code:0);}return;}const normalized=normalizeClipboardText(text);const changed=this.noteLocalClipboardText(text);if(!text||normalized===this.autoLastLocal){return;}const bytes=new util.TextEncoder().encodeInto(text).length;if(bytes>30*1024||text.includes('\u0000')){return;}if(normalized===this.lastSyncedText){this.autoLastLocal=normalized;return;}if(this.autoAppliedAt>0&&Date.now()-this.autoAppliedAt<1500&&normalized===normalizeClipboardText(this.lastRemoteText)){this.autoLastLocal=normalized;return;}if(!changed&&this.remoteClipboardAt>this.localClipboardAt){this.autoLastLocal=normalized;return;}this.autoLastLocal=normalized;try{const r=JSON.parse(await this.call({action:'send',text:text})) as ClipReply;if(r.error){this.autoLastLocal=undefined;return;}this.markClipboardSynced(text);this.view.clipText=r.deduplicated?'本机剪贴板与远端一致，已自动去重':`鸿蒙→Windows：已自动发送${bytes}字节；内容不记录。`;this.show();}catch(_){this.autoLastLocal=undefined;}}
- private async autoTick():Promise<void>{if(!this.autoClipboardEnabled||!this.foreground||this.autoBusy){return;}this.autoBusy=true;const run=this.run;try{const status=JSON.parse(await this.call({action:'status'})) as ClipReply;if(run!==this.run||!this.autoClipboardEnabled){return;}this.observeRemoteRevision(status.remoteRevision);if(!status.listening){await this.startAutoListen();}if(status.incomingAvailable){await this.autoApplyRemote();}if(Date.now()-this.autoLastRead>=1500){this.autoLastRead=Date.now();await this.autoPushLocal();}}catch(_){}finally{if(run===this.run){this.autoBusy=false;}}}
+ private async autoApplyRemote():Promise<void>{const rev=this.autoRevision;const run=this.run;const r=JSON.parse(await this.call({action:'peek'})) as ClipReply;if(rev!==this.autoRevision||run!==this.run||!this.foreground||!this.autoClipboardEnabled){return;}if(r.error||r.text===undefined||r.version===undefined){return;}if(this.appliedVersion===r.version){return;}if(r.text.length===0){const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(rev!==this.autoRevision||run!==this.run||!this.foreground||ack.error){return;}this.appliedVersion=r.version;this.lastRemoteText='';this.remoteClipboardAt=Date.now();return;}const bytes=new util.TextEncoder().encodeInto(r.text).length;if(bytes>30*1024||r.text.includes('\u0000')){return;}try{await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,r.text));}catch(_){return;}if(rev!==this.autoRevision||run!==this.run||!this.foreground){return;}const ack=JSON.parse(await this.call({action:'applied',version:r.version})) as ClipReply;if(rev!==this.autoRevision||ack.error){return;}this.appliedVersion=r.version;this.lastRemoteText=r.text;this.autoAppliedAt=Date.now();this.autoLastLocal=normalizeClipboardText(r.text);this.markClipboardSynced(r.text);this.view.clipText=`${this.clipboardHost}→鸿蒙：已自动同步${bytes}字节；内容不记录。`;this.show();}
+ private async autoPushLocal():Promise<void>{if(!this.autoClipboardEnabled){return;}const rev=this.autoRevision;const run=this.run;let text='';try{const data=await pasteboard.getSystemPasteboard().getData();if(rev!==this.autoRevision||run!==this.run||!this.foreground||!this.autoClipboardEnabled){return;}if(!data.hasType(pasteboard.MIMETYPE_TEXT_PLAIN)){return;}text=data.getPrimaryText();}catch(error){if(!this.autoReadWarned){this.autoReadWarned=true;const err=error as BusinessError;hilog.warn(0x0303,'UUS5','clipboard_auto_read_failed code=%{public}d',err&&typeof err.code==='number'?err.code:0);}return;}const normalized=normalizeClipboardText(text);const changed=this.noteLocalClipboardText(text);if(!text||normalized===this.autoLastLocal){return;}const bytes=new util.TextEncoder().encodeInto(text).length;if(bytes>30*1024||text.includes('\u0000')){return;}if(normalized===this.lastSyncedText){this.autoLastLocal=normalized;return;}if(this.autoAppliedAt>0&&Date.now()-this.autoAppliedAt<1500&&normalized===normalizeClipboardText(this.lastRemoteText)){this.autoLastLocal=normalized;return;}if(!changed&&this.remoteClipboardAt>this.localClipboardAt){this.autoLastLocal=normalized;return;}this.autoLastLocal=normalized;try{const r=JSON.parse(await this.call({action:'send',text:text})) as ClipReply;if(rev!==this.autoRevision){return;}if(r.error){this.autoLastLocal=undefined;return;}this.markClipboardSynced(text);this.view.clipText=r.deduplicated?'本机剪贴板与远端一致，已自动去重':`鸿蒙→${this.clipboardHost}：已自动发送${bytes}字节；内容不记录。`;this.show();}catch(_){this.autoLastLocal=undefined;}}
+ private async autoTick():Promise<void>{if(!this.autoClipboardEnabled||!this.foreground||this.autoBusy){return;}this.autoBusy=true;const rev=this.autoRevision;const run=this.run;try{const status=JSON.parse(await this.call({action:'status'})) as ClipReply;if(rev!==this.autoRevision||run!==this.run||!this.autoClipboardEnabled){return;}this.observeRemoteRevision(status.remoteRevision);if(status.incomingAvailable){await this.autoApplyRemote();}if(rev!==this.autoRevision){return;}if(!status.persistent){await this.startAutoListen();}if(rev!==this.autoRevision){return;}if(Date.now()-this.autoLastRead>=1500){this.autoLastRead=Date.now();await this.autoPushLocal();}}catch(_){}finally{if(rev===this.autoRevision&&run===this.run){this.autoBusy=false;}}}
  private audioSummary(raw:string):string {const r=JSON.parse(raw) as AudioReply;if(r.error||r.lastError||r.state==='error'){return '本地音频出错'+(r.error?'：'+r.error:r.lastError?'（'+r.lastError+'）':'');}if(r.state==='focus_paused'){return '本地播放已暂停';}if(r.state==='focus_stopped'){return '本地播放已停止';}if(r.enabled===false){return '本地音频未启用';}if(r.muted){return '本地音频已静音';}if(r.state==='starting'){return '正在启动本地播放';}if(r.state==='running'){return (r.decodedPackets||0)>0?'本地播放器运行中':'等待远端声音';}return '等待本地音频状态';}
  configureAudio(enabled:boolean,muted:boolean,volume:number):void{this.view.audioEnabled=enabled;this.view.audioMuted=muted;this.view.volume=volume;try{const config:AudioConfig={enabled:enabled,muted:muted,volume:volume,paused:false,background:!this.foreground};this.view.audioText=this.audioSummary(audioConfigure(JSON.stringify(config)));}catch(_){this.view.audioText='本地音频接口不可用';}this.show();}
  async refresh():Promise<void>{const run=this.run;if(!this.foreground){return;}try{const r=JSON.parse(await this.call({action:'status'},'peer_advanced')) as DisplayState;if(run!==this.run){return;}if(!r.error){this.view.controls=r;if(!this.view.screenBusy){this.view.screenText=displayStatus(r);}this.view.superScreenText=superScreenStatus(r);}const clip=JSON.parse(await this.call({action:'status'})) as ClipReply;this.observeRemoteRevision(clip.remoteRevision);if(clip.incomingAvailable){this.view.clipText=`已接收远端文本${clip.incomingBytes||0}字节；等待你写入本机剪贴板。`;}}catch(_){}try{this.view.audioText=this.audioSummary(audioStatus());}catch(_){}this.show();}
- setForeground(value:boolean):void{this.foreground=value;this.files.setForeground(value);if(!value){this.run++;this.view.screenBusy=false;this.draft=undefined;this.view.clipHasDraft=false;this.stopAutoTimer();this.files.disconnect();try{audioStop();}catch(_){}this.view.audioEnabled=false;this.view.audioText='后台已释放本地音频';this.show();}else if(this.autoClipboardEnabled){this.startAutoTimer();this.startAutoListen();}}
-  disconnect(stopAudio:boolean=true):void{this.run++;this.draft=undefined;this.appliedVersion=0;this.lastRemoteText='';this.lastSyncedText='';this.observedLocalText='';this.localClipboardAt=0;this.remoteClipboardAt=0;this.remoteRevision=0;this.autoAppliedAt=0;this.autoLastLocal=undefined;this.autoBusy=false;this.autoReadWarned=false;this.files.disconnect();if(stopAudio){try{audioStop();}catch(_){}}this.view=new AdvancedView();this.show();}
+ setForeground(value:boolean):void{this.foreground=value;this.reconcileAutoClipboard();this.files.setForeground(value);if(!value){this.run++;this.view.screenBusy=false;this.clearClipboardCache();this.stopAutoTimer();this.files.disconnect();try{audioStop();}catch(_){}this.view.audioEnabled=false;this.view.audioText='后台已释放本地音频';this.show();}}
+  disconnect(stopAudio:boolean=true):void{this.autoAvailable=false;this.reconcileAutoClipboard();this.run++;this.clearClipboardCache();this.autoReadWarned=false;this.files.disconnect();if(stopAudio){try{audioStop();}catch(_){}}this.view=new AdvancedView();this.show();}
  dispose(stopAudio:boolean=true):void{this.disconnect(stopAudio);this.stopAutoTimer();this.files.dispose();this.notify=undefined;}
 }

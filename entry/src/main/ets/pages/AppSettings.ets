@@ -94,6 +94,18 @@ struct AppSettings {
     const context:common.UIAbilityContext=this.getUIContext().getHostContext() as common.UIAbilityContext;
     openExternal(context,url).then((ok:boolean)=>{if(!ok){this.getUIContext().getPromptAction().showToast({message:'打开链接失败，请稍后重试'});}});
   }
+  private async openQingqiStore():Promise<void>{
+    // 直接尝试唤起，失败再打开同一应用的网页，无需声明 querySchemes。
+    const links:string[]=['qingqi-installer://app/511?preview=0','https://quietstart.store/app/511'];
+    for(const link of links){
+      try{
+        const context:common.UIAbilityContext=this.getUIContext().getHostContext() as common.UIAbilityContext;
+        await context.openLink(link,{appLinkingOnly:false,hideFailureTipDialog:true});
+        return;
+      }catch(_){}
+    }
+    try{this.getUIContext().getPromptAction().showToast({message:'无法打开轻启商店或网页，请稍后重试'});}catch(_){}
+  }
   private async runCheckUpdate():Promise<void>{
     if(this.updateState==='checking'||this.downloading){return;}
     this.updateState='checking';this.updateMessage='正在检查更新…';
@@ -232,6 +244,9 @@ struct AppSettings {
               if(this.downloading||this.updateState==='done'){Progress({value:this.downloadPct,total:100,type:ProgressType.Linear}).width('100%');Text('下载进度 '+this.downloadPct+'%').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')}
               Text('安装说明：本应用没有系统级安装权限，下载完成后请到「文件」打开 下载/UUHarmony 下的 HAP，用已授权的签名方式安装。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
             }
+            Button('在轻启商店查看更新').id('settingsOpenQingqiStore').accessibilityText('在轻启商店查看更新')
+              .width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.primary).backgroundColor(UiColor.primarySoft)
+              .borderRadius(UiSpace.controlRadius).onClick(()=>{this.openQingqiStore();})
           }.padding(UiSpace.card).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius)
         }else{
           Column({space:14}){
@@ -260,6 +275,8 @@ struct AppSettings {
                 this.aboutRow('GitHub 仓库',$r('sys.symbol.arrow_up_right'),'aboutGithub',()=>{this.openExternalUrl(GITHUB_REPO_URL);})
                 Divider().color(UiColor.divider).margin({left:UiSpace.panel,right:UiSpace.panel})
                 this.aboutRow('HAP Store',$r('sys.symbol.arrow_up_right'),'aboutStore',()=>{this.openExternalUrl(STORE_DETAIL_URL);})
+                Divider().color(UiColor.divider).margin({left:UiSpace.panel,right:UiSpace.panel})
+                this.aboutRow('轻启商店',$r('sys.symbol.arrow_up_right'),'aboutQingqiStore',()=>{this.openQingqiStore();})
               }.width('100%').backgroundColor(UiColor.surface)
                 .borderRadius(UiSpace.radius).clip(true)
             }.width('100%').alignItems(HorizontalAlign.Start)

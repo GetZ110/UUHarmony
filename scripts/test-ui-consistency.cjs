@@ -847,6 +847,88 @@ test('menu typography and shape tokens cover standard sizes and only the group c
   assert.match(settings, /Divider\(\)\.color\(UiColor\.divider\)\.margin\(/);
 });
 
+test('About and Check for updates both offer an accessible Qingqi store link', () => {
+  const settings = page('AppSettings');
+  const row = settings.slice(settings.indexOf('  aboutRow('), settings.indexOf('  build()'));
+  assert.match(row, /\.accessibilityText\(title\)\.onClick\(action\)/);
+  const links = settings.slice(settings.indexOf("Text('项目链接')")).split(/\r?\n/).map(line => line.trim());
+  const store = links.findIndex(line => line.includes("'aboutQingqiStore'"));
+  assert.match(links[store - 2], /'aboutStore'.*this\.openExternalUrl\(STORE_DETAIL_URL\)/);
+  assert.equal(links[store - 1], 'Divider().color(UiColor.divider).margin({left:UiSpace.panel,right:UiSpace.panel})');
+  assert.equal(links[store], "this.aboutRow('轻启商店',$r('sys.symbol.arrow_up_right'),'aboutQingqiStore',()=>{this.openQingqiStore();})");
+
+  const update = settings.split("}else if(this.page==='update'){")[1].split('\n        }else{')[0];
+  const controls = componentChains(update);
+  const check = controls.find(c => attribute(c, 'id') === "'settingsCheckUpdate'");
+  const button = controls.find(c => attribute(c, 'id') === "'settingsOpenQingqiStore'");
+  assert.ok(button && update.startsWith("Button('在轻启商店查看更新')", button.start));
+  assert.equal(attribute(button, 'accessibilityText'), "'在轻启商店查看更新'");
+  assert.equal(attribute(button, 'onClick'), '()=>{this.openQingqiStore();}');
+  // The store must also be reachable before checking GitHub and when both channels fail.
+  const between = update.slice(check.end + 1, button.start);
+  assert.equal(between.split('{').length, between.split('}').length);
+  assert.ok(update.includes("this.channelChip('GitHub 直连',0);this.channelChip('GitHub 镜像',1)"));
+  assert.match(update, /'settingsOpenStore'.*this\.openExternalUrl\(STORE_DETAIL_URL\)/);
+});
+
+test('Qingqi opens app 511 first, falls back to its web page and only reports a double failure', async () => {
+  const settings = page('AppSettings');
+  const method = settings.slice(settings.indexOf('  private async openQingqiStore('), settings.indexOf('  private async runCheckUpdate('));
+  const controller = run('new class {\n' + method + '\n}()');
+  const app = 'qingqi-installer://app/511?preview=0', web = 'https://quietstart.store/app/511';
+  const options = { appLinkingOnly: false, hideFailureTipDialog: true };
+  const messages = [];
+  const prompt = { showToast: ({ message }) => messages.push(message) };
+  async function launch(open) {
+    const calls = [];
+    const host = { openLink(uri, opts) {
+      calls.push([uri, { ...opts }]);
+      return open(uri);
+    } };
+    controller.getUIContext = () => ({ getHostContext: () => host, getPromptAction: () => prompt });
+    await controller.openQingqiStore();
+    return calls;
+  }
+  assert.deepEqual(await launch(async () => {}), [[app, options]]);
+  const attempts = [[app, options], [web, options]];
+  assert.deepEqual(await launch(uri => uri === app ? Promise.reject({ code: 16000019 }) : Promise.resolve()), attempts);
+  assert.deepEqual(await launch(uri => {
+    if (uri === app) throw new Error('launch failed');
+    return Promise.resolve();
+  }), attempts);
+  assert.deepEqual(messages, []);
+  const unavailable = () => Promise.reject({ code: 16000001 });
+  assert.deepEqual(await launch(unavailable), attempts);
+  assert.deepEqual(messages, ['无法打开轻启商店或网页，请稍后重试']);
+  prompt.showToast = () => { throw new Error('page closed'); };
+  await assert.doesNotReject(launch(unavailable));
+});
+
+test('update checks still fall back between GitHub direct and mirror in either order', async () => {
+  const requests = [];
+  const manifest = { versionName: '1.2.3', versionCode: 123, notes: '',
+    hap: 'https://github.com/real-LEONEAST/UUHarmony/releases/download/v1.2.3/app.hap' };
+  const http = { RequestMethod: {}, HttpDataType: {}, createHttp: () => ({
+    async request(url) {
+      requests.push(url);
+      return requests.length === 1 ? { responseCode: 503 } : { responseCode: 200, result: JSON.stringify(manifest) };
+    },
+    destroy() {}
+  }) };
+  const bundleManager = { BundleFlag: {}, getBundleInfoForSelf: async () => ({ versionName: '1.2.2', versionCode: 122 }) };
+  const check = run(page('AppUpdateClient').replace(/^import .*$/gm, '') + '\ncheckUpdate', { http, bundleManager });
+  const direct = 'https://raw.githubusercontent.com/real-LEONEAST/UUHarmony/main/version.json';
+  const mirror = 'https://cdn.jsdelivr.net/gh/real-LEONEAST/UUHarmony@main/version.json';
+  for (const channel of ['direct', 'mirror']) {
+    requests.length = 0;
+    const result = await check(channel);
+    assert.deepEqual(requests, channel === 'direct' ? [direct, mirror] : [mirror, direct]);
+    assert.ok(result.ok && result.hasUpdate);
+    assert.equal(result.hap, manifest.hap);
+    assert.equal(result.store, 'https://www.sydxky.cn/detail.php?id=1341');
+  }
+});
+
 test('accessible controls describe their action while decorative glyphs stay silent', () => {
   for (const name of ['AppSettings', 'PcTransferSettings', 'PortMapping', 'Devices', 'TransferHistory',
     'TerminalHub', 'VirtualPlanPage', 'PcShare', 'Assistance', 'UiFoundation']) {

@@ -9,7 +9,7 @@ import { UploadListRequest, uploadListingMatches } from './FilesDestinationModel
 import { UiColor, UiFont, UiSpace, UiPageHeader, UiPalette, uiPalette } from './UiFoundation';
 import { UiThemeDialog, UiDialogOptions, UiDialogButton } from './UiThemeDialog';
 import { macParentDirectory } from './RemoteFilesModel';
-interface FileTransferRoute {deviceKey:string;deviceName?:string;confirmed:boolean;}
+interface FileTransferRoute {deviceKey:string;deviceName?:string;confirmed:boolean;macTarget:boolean;}
 @Component
 export struct SharedFileTransfer {
   @Prop borrowed:boolean=false;
@@ -56,7 +56,7 @@ export struct SharedFileTransfer {
   private timer:number=-1;
   private off:()=>void=()=>{};
   private folders:string[]=[];private requestedDirectory:string='';private lastMetadataAt:number=0;
-  private files:RemoteFiles=new RemoteFiles((command:FilesCommand)=>{const request:AdvancedCommand={op:command.op,event:command.event};if(session.macTarget&&!session.ownedMacToolsAllowed){return Promise.resolve('{"error":"mac_desktop_only"}');}if(this.borrowed&&(session.generation!==this.sessionEpoch||session.selected!==this.deviceKey||!session.busy||!session.appForeground)){return Promise.resolve('{"error":"session_changed"}');}return this.borrowed?session.advancedCommand(request):session.filesCommand(request);},()=>session.macTarget);
+  private files:RemoteFiles=new RemoteFiles((command:FilesCommand)=>{const request:AdvancedCommand={op:command.op,event:command.event};if(session.macTarget&&!session.ownedMacToolsAllowed){return Promise.resolve('{"error":"mac_desktop_only"}');}if(session.generation!==this.sessionEpoch||session.selected!==this.deviceKey||!session.busy||!session.appForeground||session.filesOnly===this.borrowed){return Promise.resolve('{"error":"session_changed"}');}return this.borrowed?session.advancedCommand(request):session.filesCommand(request);},()=>session.macTarget);
   aboutToAppear():void {
     this.live=true;this.pageEpoch++;this.loadSort();
     this.files.setContext(this.getUIContext().getHostContext() as common.UIAbilityContext);this.files.setForeground(true);
@@ -115,9 +115,10 @@ export struct SharedFileTransfer {
     this.targetName=params?.deviceName||'电脑文件传输';this.deviceKey=params?.deviceKey||'';
     if(!params||!params.confirmed||!params.deviceKey){this.message='请从设备详情打开文件传输';return;}
     if(!await session.select(params.deviceKey,params.deviceName||'',()=>this.live&&this.pageEpoch===run)){if(this.live&&run===this.pageEpoch){this.message='设备不可用或其他会话尚未结束';this.connectionFailed=true;}return;}
-    if(session.macTarget){this.message='Mac 文件传输请在桌面会话中打开：返回设备详情点击「进入桌面」，再从操作菜单选择「文件传输」。';this.connectionFailed=true;return;}
+    if(session.macTarget!==(params.macTarget===true)){this.message='设备平台已变化，请重新确认文件传输。';this.connectionFailed=true;return;}
+    if(session.macTarget&&!session.ownedMacToolsAllowed){this.message='Mac 文件传输仅支持自有在线设备，观看或协助模式不可用。';this.connectionFailed=true;return;}
     if(!this.live||run!==this.pageEpoch){return;}session.joinFilesConfirmed(params.deviceKey);this.sessionEpoch=session.generation;
-    this.timer=setInterval(()=>{if(!this.live){return;}if(this.pickerResume&&!this.pickerPending&&!this.resumingPicker&&this.resumeAllowed(this.pickerResume)){this.resumePicker(this.pickerResume);}if(session.filesReady&&session.filesOnly&&!this.connected){this.connected=true;this.connectionFailed=false;this.loadConnected();}else if(this.connected&&!session.busy){this.connected=false;this.connectionFailed=true;if(!this.pickerPending){this.files.connectionLost();}}else if(!this.connected&&!session.busy&&!session.isClosing){this.connectionFailed=true;}else if(this.connected&&!this.transferring&&!this.listing&&Date.now()-this.lastMetadataAt>1500){this.lastMetadataAt=Date.now();this.files.refresh();}},250);
+    this.timer=setInterval(()=>{if(!this.live){return;}if(this.pickerResume&&!this.pickerPending&&!this.resumingPicker&&this.resumeAllowed(this.pickerResume)){this.resumePicker(this.pickerResume);}if(session.generation!==this.sessionEpoch||session.selected!==this.deviceKey){if(this.connected){this.connected=false;this.files.connectionLost();}this.connectionFailed=true;return;}if(session.filesReady&&session.filesOnly&&!this.connected){this.connected=true;this.connectionFailed=false;this.loadConnected();}else if(this.connected&&!session.busy){this.connected=false;this.connectionFailed=true;if(!this.pickerPending){this.files.connectionLost();}}else if(!this.connected&&!session.busy&&!session.isClosing){this.connectionFailed=true;}else if(this.connected&&!this.transferring&&!this.listing&&Date.now()-this.lastMetadataAt>1500){this.lastMetadataAt=Date.now();this.files.refresh();}},250);
   }
   aboutToDisappear():void{this.dialog.close();this.live=false;this.pageEpoch++;this.pickerResume=undefined;this.off();if(this.timer>=0){clearInterval(this.timer);}if(this.borrowed){this.releaseBorrowed();}else{this.files.dispose();if(session.filesOnly&&session.generation===this.sessionEpoch){session.cancel('user_disconnect');}}}
   private async releaseBorrowed():Promise<void>{if(session.generation===this.sessionEpoch&&session.selected===this.deviceKey&&session.busy&&session.appForeground){await this.files.cancel();}await this.files.dispose();}

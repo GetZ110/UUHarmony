@@ -27,7 +27,7 @@ import { session } from './SessionClient';
 import { RemoteRoute } from './RemoteRoute';
 import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 
-interface FileTransferRoute {deviceKey:string;deviceName?:string;confirmed:boolean;}
+interface FileTransferRoute {deviceKey:string;deviceName?:string;confirmed:boolean;macTarget:boolean;}
 
 @Entry
 @Component
@@ -382,7 +382,8 @@ struct Devices {
       this.message=target.controlState==='active'?'Mac 仅支持桌面接管。':'Mac 控制状态未确认被占用，未发起接管。';
       this.navigating=false;return;
     }
-    if(target.macProtocol&&initialTool!==''&&initialTool!=='watch'&&!((initialTool==='terminal'||initialTool==='files')&&ownedMacToolAllowed(target,initialTool))){this.message='Mac 仅支持桌面控制、观看、文件传输、终端、端口映射与能力内的会话安全设置。';this.navigating=false;return;}
+    if(target.macProtocol&&initialTool!==''&&initialTool!=='watch'&&!((initialTool==='terminal'||initialTool==='files')&&ownedMacToolAllowed(target,initialTool))&&
+      !(/^app-[a-f0-9]{64}$/.test(initialTool)&&ownedMacToolAllowed(target,'catalog'))){this.message='该操作需要已确认的自有在线 Mac。';this.navigating=false;return;}
     session.markTiming('target');
     const selected=await session.select(key,label,current,expectedTakeover?{macTarget:expectedTakeover.platform==='mac',harmonyHost:expectedTakeover.platform==='harmony'}:undefined,expectedTakeover?.participant);if(action!==this.actionEpoch||!this.visible){return;}
     if (!selected||!current()) {
@@ -467,7 +468,7 @@ struct Devices {
   private moreIcon(tool:string):Resource{return tool==='files'?$r('app.media.device_files'):tool==='watch'?$r('app.media.device_eye'):$r('app.media.device_grid');}
   private clearNotice():void{if(this.lockNoticeTimer>=0){clearTimeout(this.lockNoticeTimer);this.lockNoticeTimer=-1;}this.message='';}
   private showResult(result:string):void{this.clearNotice();const notice=lockResultNotice(result);if(notice){this.message=notice;const key=this.selectedKey;this.lockNoticeTimer=setTimeout(()=>{if(this.selectedKey===key){this.message='';}this.lockNoticeTimer=-1;},3500);}else{this.message=result;}}
-  private action(card:DeviceCard,tool:string):void{this.clearNotice();if(card.macProtocol&&tool!=='watch'&&!ownedMacToolAllowed(card,tool)){this.message='Mac 仅支持桌面控制、观看，以及自有在线设备可用的终端、端口映射和文件传输。';return;}if(tool==='terminal'&&(card.windowsProtocol||ownedMacToolAllowed(card,'terminal'))){this.openTerminalHub(card);}else if(tool==='port_mapping'){this.openPortMapping(card);}else if(tool==='more'){this.more(card);}else if(tool==='files'){if(card.macProtocol){this.connect(card,'files','');}else{this.openFiles(card);}}else if(tool==='watch'){this.connect(card,'watch');}else if(tool==='lock_now'){this.requestDetailSession(card,true);}else if(tool!=='wake'){this.connect(card,tool);}}
+  private action(card:DeviceCard,tool:string):void{this.clearNotice();if(card.macProtocol&&tool!=='watch'&&!ownedMacToolAllowed(card,tool)){this.message='该工具需要已确认的自有在线 Mac。';return;}if(tool==='terminal'&&(card.windowsProtocol||ownedMacToolAllowed(card,'terminal'))){this.openTerminalHub(card);}else if(tool==='port_mapping'){this.openPortMapping(card);}else if(tool==='more'){this.more(card);}else if(tool==='files'){this.openFiles(card);}else if(tool==='watch'){this.connect(card,'watch');}else if(tool==='lock_now'){this.requestDetailSession(card,true);}else if(tool!=='wake'){this.connect(card,tool);}}
   private async openPortMapping(card:DeviceCard):Promise<void>{
     if(!this.visible||!pcHost.supported||!this.ready(card)||!(card.windowsProtocol||ownedMacToolAllowed(card,'port_mapping'))){return;}
     this.navigating=true;
@@ -482,14 +483,16 @@ struct Devices {
     try{await this.getUIContext().getRouter().pushUrl({url:"pages/TerminalHub",params:{deviceKey:card.key,deviceName:card.name}});}catch(_){this.message="暂时无法打开终端。";}finally{this.navigating=false;}
   }
   private async openFiles(card:DeviceCard):Promise<void>{
-    if(!this.visible||this.navigating||this.confirming){return;}this.clearNotice();this.closeDetailSession();
+    if(!this.visible||this.navigating||this.confirming){return;}if(card.macProtocol&&!ownedMacToolAllowed(card,'files')){this.message='Mac 文件传输仅支持自有在线设备。';return;}this.clearNotice();this.closeDetailSession();
     const waiting=this.actionEpoch;this.navigating=true;
     for(let step=0;step<160&&session.detailSessionActive;step++){await new Promise<void>((resolve:()=>void)=>{setTimeout(resolve,50);});if(!this.visible||waiting!==this.actionEpoch){return;}}
     if(session.detailSessionActive){this.navigating=false;this.message='正在结束预览，请稍后重试。';return;}
     const action=this.actionEpoch;const target=await this.freshTarget(card.key,card.name);if(!target||!this.visible||action!==this.actionEpoch||session.busy||session.isClosing){if(action===this.actionEpoch){this.navigating=false;}return;}
-    const params:FileTransferRoute={deviceKey:card.key,deviceName:card.name,confirmed:true};
+    if(target.macProtocol!==card.macProtocol){this.navigating=false;this.message='设备平台已变化，请重新确认文件传输。';return;}
+    if(target.macProtocol&&!ownedMacToolAllowed(target,'files')){this.navigating=false;this.message='Mac 文件传输仅支持自有在线设备。';return;}
+    const params:FileTransferRoute={deviceKey:card.key,deviceName:card.name,confirmed:true,macTarget:target.macProtocol};
     if(pcHost.supported){
-      try{await pcFileWindows.open({deviceKey:card.key,deviceName:card.name,borrowed:false});}
+      try{await pcFileWindows.open({deviceKey:card.key,deviceName:card.name,borrowed:false,macTarget:target.macProtocol});}
       catch(_){this.message='暂时无法打开文件窗口，请关闭已有文件窗口后重试。';}
       finally{if(action===this.actionEpoch){this.navigating=false;}}
       return;
@@ -739,7 +742,7 @@ struct Devices {
           .accessibilityDescription(deviceWallpapers.label(card.key,client.activeSlot())).width('100%').height('auto').padding(0).backgroundColor(Color.Transparent).enabled(this.ready(card)).onClick(()=>this.connect(card))
         }
         if(card.macProtocol){
-          UiNotice({text:'Mac 支持桌面控制、观看、物理屏和普通虚拟屏切换（最高 4K60 无 HDR）、已公布的分辨率档位，以及能力内的隐私屏保与断开自动锁屏（立即锁屏待实测）；文件传输、终端与端口映射仅对自有在线 Mac 开放。快速启动、重启、关机、自动解锁、超级屏仍暂未开放。'})
+          UiNotice({text:'Mac 支持控制与观看。自有在线 Mac 可试用快速启动、隐私壁纸、静音与电源操作。超级屏和电脑端独立窗口为实验性功能。'})
           if(ownedMacToolAllowed(card,'files')){this.actionRow(card,$r('app.media.device_files'),'文件传输','','files')}
         }else{
           this.actionRow(card,$r('app.media.device_files'),'文件传输','','files')
@@ -750,7 +753,7 @@ struct Devices {
           this.actionRow(card,$r('app.media.device_grid'),'端口映射','','port_mapping')
         }
         if(!card.macProtocol){this.actionRow(card,$r('app.media.device_grid'),'更多','','more')}
-        if(card.category==='computer'&&card.windowsProtocol){PinnedApplications({deviceKey:card.key,deviceName:card.name,compact:this.compact(),ready:this.ready(card),launch:(id:string,name:string)=>this.connect(card,'app-'+id,name)})}
+        if(card.category==='computer'&&(card.windowsProtocol||ownedMacToolAllowed(card,'catalog'))){PinnedApplications({deviceKey:card.key,deviceName:card.name,compact:this.compact(),ready:this.ready(card),launch:(id:string,name:string)=>this.connect(card,'app-'+id,name)})}
         if(!card.connectable){UiSecondaryButton({label:'刷新设备状态',onAction:()=>this.refresh()})}
       }.width('100%').padding({bottom:libraryScrollBottom(this.floatingTabs(),UiSpace.page)})}.layoutWeight(1).width('100%').align(Alignment.TopStart).id('deviceDetailsScroll').scrollBar(BarState.Off)
     }.width('100%').height('100%')

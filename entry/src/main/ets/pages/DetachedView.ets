@@ -55,7 +55,7 @@ struct DetachedView {
   private off: () => void = () => {};
   private offSession: () => void = () => {};
   private canvasFocused: boolean = false;
-  private input:HardwareInput=new HardwareInput((events:RemoteInput[])=>this.dispatchOwned('hardware',events));
+  private input:HardwareInput=new HardwareInput((events:RemoteInput[])=>this.dispatchOwned('hardware',events),()=>session.macTarget);
   private sendNative(events:RemoteInput[]):boolean {const pane=detached.lookup(this.lease);return !!pane&&!!session.multi&&session.multi.send(pane.screenId,this.lease,events);}
   private dispatchOwned(owner:string,events:RemoteInput[]):boolean {const filtered=events.filter((event:RemoteInput)=>!((event.action==='mouse_move_absolute'||event.action==='mouse_move_relative')&&!this.motionOwner.permits(owner)));return !filtered.length||this.ownedInput.send(owner,filtered);}
   private resetLocal():void {this.camera.reset();this.cameraContact=-1;this.cameraTouches.clear();this.virtualRuntime.resetLocal();this.ownedInput.resetLocal();this.motionOwner.reset();this.input.resetLocal();this.dragResidualX=0;this.dragResidualY=0;this.virtualFolder='';this.roundSelected='';}

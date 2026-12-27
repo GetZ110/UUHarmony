@@ -431,6 +431,20 @@ test('unconfirmed native revocation fails closed instead of reporting cleared',a
   assert.equal(session.busy,false);
 });
 
+test('assistance and read-only roles cannot read or write clipboard data on either platform',async()=>{
+  for(const cursorTargetOs of ['mac','windows']){
+    for(const change of [{selected:'assistance'},{assistanceId:'id',assistanceCode:'code'},{watch:true},{filesOnly:true}]){
+      const {session,calls}=setup();
+      Object.assign(session,{cursorTargetOs,peer:true,peerGeneration:5},change);
+      for(const action of ['peek','applied','listen','send','fallback']){
+        const reply=await session.advancedCommand({op:'peer_clipboard',event:{action}});
+        assert.ok(JSON.parse(reply).error,action);
+      }
+      assert.equal(calls.length,0);
+    }
+  }
+});
+
 test('watch entry revokes held input and rejects clipboard reads and sends before the next poll',async()=>{
   const {session,calls}=setup(c=>c.op==='peer_setting'?{localApplied:true,watch:c.event.enabled}:undefined);
   Object.assign(session,{cursorTargetOs:'mac',peer:true});
@@ -472,7 +486,7 @@ test('Mac release and media teardown revoke clipboard before cloud leave',async(
 });
 
 
-test('Mac multi-screen and resolution stay scoped while super screen, DPI, multi-video and independent settings remain blocked', () => {
+test('Mac experimental display and multi-video require an owner while unrelated settings remain blocked', () => {
   const rustSource = name => fs.readFileSync(path.join(__dirname, '../rust/src', name), 'utf8');
   const sessionSource = rustSource('session.rs');
   const peer = rustSource('peer.rs');
@@ -481,12 +495,14 @@ test('Mac multi-screen and resolution stay scoped while super screen, DPI, multi
   const panel = source('RemoteOperationsPanel.ets');
   const sessionClient = source('SessionClient.ets');
   assert.match(sessionSource, /Some\("peer_advanced"\) => matches!\(v\["event"\]\["action"\]\.as_str\(\),Some\("status"\|"switch_screen"\|"set_display_mode"\)\)/);
-  assert.doesNotMatch(sessionSource, /Some\("peer_advanced"\)[^\n]*super_screen/);
-  assert.match(sessionSource, /let mac_tool_ok=dev\["platform"\]==4&&!c\.suspended&&v\["watch"\]!=true&&\(mapping\.is_some\(\) \|\| v\["terminalOnly"\]==true\);/);
-  assert.match(sessionSource, /if mac && \(\(data_only && !mac_tool_ok\) \|\| v\["multiVideo"\]==true\) \{return err\("mac_desktop_only"\)\}/);
+  const controls=rustSource('advanced_controls.rs');
+  assert.match(sessionSource, /if owned_mac_operation\(v\) \{return role==MacRole::Desktop/);
+  assert.ok(sessionSource.includes('let mac_owner=dev["platform"]==4&&!c.suspended&&v["watch"]!=true'));
+  assert.ok(sessionSource.includes('let mac_tool_ok=mac_owner&&(mapping.is_some() || v["terminalOnly"]==true || v["catalogOnly"]==true || v["filesOnly"]==true)'));
+  assert.ok(sessionSource.includes('!mac_owner || data_only || force_join || session_client_type(c)!=Ok(3)'));
   assert.match(sessionSource, /Some\("peer_files_prepare"\|"peer_files_status"\|"peer_files_read"\) => role==MacRole::Desktop/);
   assert.match(sessionSource, /if force_join && \(!force_confirmed \|\| data_only\) \{ return err\("explicit_takeover_confirmation_required"\) \}/);
-  assert.match(sessionSource, /for kind in \["reboot","shutdown","resolution","host_mute","quality","fps","chroma"\]/);
+  assert.match(sessionSource, /for kind in \["resolution","quality","chroma","unlock"\]/);
   assert.match(sessionSource, /Some\("auto_lock"\|"lock_now"\) => role==MacRole::Desktop/);
   assert.match(sessionSource, /assistance_multi_video_unsupported/);
   assert.match(peer, /lock_setting_role_forbidden/);
@@ -494,19 +510,19 @@ test('Mac multi-screen and resolution stay scoped while super screen, DPI, multi
   assert.match(peer, /state\.settings\.cancel\(revision\)/);
   assert.match(peer, /wait_cancellable\(revision,Duration::from_secs\(2\),p\.channels\[0\]\.send/);
   assert.match(sessionClient, /cancelNativeSettings\(this\.peerGeneration,\+\+this\.settingRevision\)/);
-  assert.match(peer, /mac_logical_size_required/);
+  assert.match(controls, /mac_logical_size_required/);
   assert.match(sessionSource, /Some\("privacy"\) => matches!\(v\["event"\]\["value"\]\.as_u64\(\),Some\(1\|2\)\)/);
-  assert.match(peer, /if p\.mac_target\{return error\("mac_super_screen_disabled"\)\}/);
-  assert.match(peer, /mac_dpi_unsupported/);
-  assert.match(peer, /published_resolution_tier/);
+  assert.match(peer, /mac_primary_required/);
+  assert.match(controls, /mac_dpi_unsupported/);
+  assert.match(controls, /published_resolution_tier/);
   assert.match(peer, /fallback_failed_switch/);
-  assert.match(center, /if self\.mac_target&&dpi_scale\.is_some\(\)\{return Err\("mac_dpi_unsupported"\)\}/);
+  assert.ok(center.includes('self.mac_target&&dpi_scale.is_some()&&(resolution_change||logical_width.is_some()||logical_height.is_some())'));
   assert.match(center, /\(16,f16\),\(17,f17\)/);
   assert.match(panel, /macScreenRows/);
-  assert.match(panel, /if\(!this\.macTarget\)\{this\.displayEntry\('缩放'/);
-  assert.match(panel, /if\(!this\.macTarget\)\{\s*this\.superScreenSection\(\)/);
-  assert.match(desktopPage, /if\(session\.macTarget\)\{return 'Mac 暂不支持超级屏。';\}/);
-  assert.match(desktopPage, /private chooseDpi\(screen:ScreenRow,option:DpiOption\):void\{\s*if\(session\.macTarget\|\|!this\.displayModeAvailable\(\)\)\{return;\}/);
+  assert.ok(panel.includes("if(!this.macTarget||(this.ownedFilesAvailable&&!this.multiMode)){this.displayEntry('缩放'"));
+  assert.match(panel, /超级屏（Mac 实验性）/);
+  assert.match(desktopPage, /Mac 未报告唯一物理主屏/);
+  assert.ok(desktopPage.includes('!session.ownedMacToolsAllowed||!screen.dpiScale?.dpis?.includes(option.value)'));
   assert.match(sessionClient, /p\.display\.changeKind!=='fallback'/);
 });
 
@@ -1108,13 +1124,74 @@ test('Mac watch revokes queued file, terminal and mapping commands and clears bo
 });
 
 test('Mac tools require a confirmed platform 4 and never run in assistance or another tool room',async()=>{
-  for(const invalid of [{macTools:false},{selected:'assistance'},{watch:true},{detailOwner:1},{selected:''},{filesOnly:true}]){
+  for(const invalid of [{macTools:false},{selected:'assistance'},{watch:true},{detailOwner:1},{selected:''}]){
     const {session,calls}=setup();
     Object.assign(session,{peer:true,cursorTargetOs:'mac',macTools:true,controlEcho:true,fileChannelOpen:true},invalid);
     for(const op of ['peer_files_prepare','peer_files_read','peer_files_status']){
       assert.equal(JSON.parse(await session.advancedCommand({op})).error,'mac_desktop_only');
     }
     assert.equal(JSON.parse(await session.terminalCommand({action:'list'})).error,'mac_desktop_only');
+    assert.equal(session.filesReady,false);
+    assert.equal(calls.length,0);
+  }
+});
+
+test('Mac owned filesOnly joins independently, filesReady only for file role, and blocks desktop tools',async()=>{
+  {
+    const {session,calls}=setup(c=>c.op==='peer_files_status'?{hostProtocolOnly:true}:undefined);
+    let joins=0;
+    Object.assign(session,{macTools:true,cursorTargetOs:'mac',watch:false,detailOwner:0,
+      busy:false,closing:false,foreground:true,selected:key,peer:true,controlOpen:true,fileChannelOpen:true,controlEcho:true,
+      joinConfirmed:async(deviceKey)=>{joins++;assert.equal(deviceKey,key);assert.equal(session.filesOnly,true);}});
+    assert.equal(session.ownedMacToolsAllowed,true);
+    await session.joinFilesConfirmed(key);
+    assert.equal(joins,1);
+    assert.equal(session.filesOnly,true);
+    assert.equal(session.filesReady,true);
+    session.busy=true;
+    // Independent file session only reaches peer_files_* and never terminal/settings/desktop ops.
+    assert.equal(JSON.parse(await session.filesCommand({op:'peer_files_status'})).hostProtocolOnly,true);
+    assert.equal(JSON.parse(await session.advancedCommand({op:'peer_advanced',event:{action:'switch_screen'}})).error,'active_foreground_session_required');
+    assert.equal(JSON.parse(await session.terminalCommand({action:'open'})).error,'mac_desktop_only');
+    assert.equal(session.separateWindowsAvailable,false);
+    for(const kind of ['watch','privacy','host_mute','fps','reboot','shutdown','auto_lock','lock_now']) {
+      assert.equal(JSON.parse(await session.setting({kind,enabled:true,value:2,confirmed:true})).error,'detail_read_only_session');
+    }
+    for(const action of ['status','super_screen','create_virtual_screen','delete_virtual_screen','set_display_mode']) {
+      assert.ok(JSON.parse(await session.advancedCommand({op:'peer_advanced',event:{action,confirmed:true}})).error);
+    }
+    assert.ok(JSON.parse(await session.catalogCommand({op:'peer_catalog',event:{action:'scan'}})).error);
+    for(const action of ['list','select','upload_ticket','bind_custom','check_upload']) {
+      assert.equal(JSON.parse(await session.privacyWallpaperRequest(action)).error,'owned_desktop_required');
+    }
+    assert.equal(calls.filter(c=>c.op!=='peer_files_status').length,0);
+    // filesReady stays off for Mac terminalOnly/portMapping data sessions.
+    session.filesOnly=false;session.terminalOnly=true;
+    assert.equal(session.filesReady,false);
+    session.terminalOnly=false;session.portMappingOptions={ruleId:1,localPort:16768,remoteHost:'127.0.0.1',remotePort:6768};
+    assert.equal(session.filesReady,false);
+    session.portMappingOptions=undefined;
+  }
+  for(const invalid of [{watch:true},{macTools:false},{detailOwner:1},{selected:'assistance'},{assistanceId:'partner',assistanceCode:'sample'},{selected:''}]){
+    const {session}=setup();
+    let joins=0;
+    Object.assign(session,{macTools:true,cursorTargetOs:'mac',watch:false,detailOwner:0,
+      busy:false,closing:false,foreground:true,selected:key,joinConfirmed:async()=>{joins++;}},invalid);
+    assert.equal(session.ownedMacToolsAllowed,false,JSON.stringify(invalid));
+    await session.joinFilesConfirmed(key);
+    assert.equal(joins,0,JSON.stringify(invalid));
+    assert.equal(session.filesOnly,false,JSON.stringify(invalid));
+  }
+  {
+    // Windows filesOnly keeps its existing watch join flag and ready gate.
+    const {session,calls}=setup();
+    Object.assign(session,{macTools:false,cursorTargetOs:'',watch:false,detailOwner:0,
+      busy:false,closing:false,foreground:true,selected:key});
+    let joinedWatch;
+    session.joinConfirmed=async()=>{joinedWatch=session.filesOnly;};
+    await session.joinFilesConfirmed(key);
+    assert.equal(joinedWatch,true);
+    assert.equal(session.filesOnly,true);
     assert.equal(session.filesReady,false);
     assert.equal(calls.length,0);
   }
@@ -2514,4 +2591,34 @@ test('release cancels queued security requests synchronously and subsequent send
   const setting=calls.find(c=>c.op==='peer_setting');
   assert.equal(setting.settingRevision,1);
   assert.equal(setting.roomGeneration,73);
+});
+
+test('Mac display and file commands carry the room, reject stale queues and release input gates on denial', async () => {
+  const { session, calls } = setup(() => ({ error: 'unavailable' }));
+  Object.assign(session, { peer: true, peerGeneration: 73, cursorTargetOs: 'mac', macTools: true, controlEcho: true,
+    windowActive: true, foreground: true, releaseInputs() {}, latestDisplay: { selectedScreen: 4,
+      screens: [{ id: 0, screenType: 0 }, { id: 4, screenType: 1 }, { id: 7, screenType: 2 }] } });
+  const op = (action, id) => ({ op: 'peer_advanced', event: { action, id, confirmed: true } });
+  for (const command of [op('delete_virtual_screen', 4), op('super_screen')]) {
+    const result = session.advancedCommand(command);
+    assert.equal(session.displayBlocked, true);
+    await result;
+    assert.equal(session.displayBlocked, false);
+  }
+  await session.advancedCommand({ op: 'peer_files_status' });
+  assert.deepEqual(calls.map(c => c.roomGeneration), [73, 73, 73]);
+  assert.ok(calls.every(c => !('toolRoom' in c)));
+  const file = session.advancedCommand({ op: 'peer_files_read' });
+  session.peerGeneration++;
+  assert.equal(JSON.parse(await file).error, 'session_changed');
+  session.latestDisplay.virtualDisplay = { pending: true };
+  assert.equal(session.advancedAllowed(op('super_screen')), false);
+  session.latestDisplay.virtualDisplay = undefined;
+  session.latestDisplay.superScreen = { state: 'pending' };
+  assert.equal(session.advancedAllowed(op('create_virtual_screen')), false);
+  session.latestDisplay.superScreen = undefined;
+  session.selected = 'assistance';
+  assert.equal(session.advancedAllowed(op('switch_screen', 0)), true);
+  for (const id of [4, 7]) assert.equal(session.advancedAllowed(op('switch_screen', id)), false);
+  assert.equal(calls.length, 3);
 });

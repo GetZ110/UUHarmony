@@ -20,6 +20,11 @@ int s5_unlock_validate(const char*,uint64_t);
 int s5_unlock_permitted(const char*,uint64_t);
 int s5_unlock_observed_unlocked(const char*,uint64_t);
 char* s5_unlock_send(const char*,uint64_t,const uint8_t*,size_t);
+int s5_mac_unlock_binding(char*,size_t,uint64_t*,uint32_t,uint64_t);
+int s5_mac_unlock_validate(const char*,uint64_t);
+int s5_mac_unlock_permitted(const char*,uint64_t);
+int s5_mac_unlock_observed_unlocked(const char*,uint64_t);
+char* s5_mac_unlock_send(const char*,uint64_t,const uint8_t*,size_t);
 }
 void S4VideoExports(napi_env,napi_value);
 namespace {
@@ -197,11 +202,17 @@ int WriteUnlock(const std::string &alias, const std::string &bytes) {
   return rc;
 }
 void ExecuteVault(Work *w) {
+  // Mac vault operations are numbered 11..15 so Windows 1..5 code paths and
+  // outputs remain byte-identical. Aliases and native bindings never cross.
+  const bool mac = w->vault >= 10;
+  const int op = mac ? w->vault - 10 : w->vault;
   const char *identity = w->binding.c_str();
   uint64_t generation = w->generation;
-  if (s5_unlock_validate(identity, generation) != 0) {
-    w->output = "{\"available\":false,\"enrolled\":false,\"enabled\":false,"
-                "\"reason\":\"authenticated_owned_peer_required\"}";
+  const int valid = mac ? s5_mac_unlock_validate(identity, generation)
+                        : s5_unlock_validate(identity, generation);
+  if (valid != 0) {
+    w->output = std::string("{\"available\":false,\"enrolled\":false,\"enabled\":false,\"") +
+                "reason\":\"" + (mac ? "authenticated_owned_mac_required" : "authenticated_owned_peer_required") + "\"}";
     return;
   }
   const size_t length = w->binding.size();
@@ -209,11 +220,11 @@ void ExecuteVault(Work *w) {
     w->error = -1;
     return;
   }
-  std::string alias = "uus5.windows.password.v1." + std::string(identity, 64);
+  std::string alias = (mac ? "uus5.mac.password.v1." : "uus5.windows.password.v1.") + std::string(identity, 64);
   UnlockRecord record;
   int rc = 0;
   bool identityMismatch = false;
-  if (w->vault == 2 || w->vault == 3 || w->vault == 5) {
+  if (op == 2 || op == 3 || op == 5) {
     Asset_Attr q[] = {Blob(ASSET_TAG_ALIAS, alias),
                       Number(ASSET_TAG_RETURN_TYPE, ASSET_RETURN_ATTRIBUTES)};
     Asset_ResultSet rs{};
@@ -243,7 +254,7 @@ void ExecuteVault(Work *w) {
       OH_Asset_FreeResultSet(&rs);
     }
   }
-  if (w->vault == 2 && identityMismatch) {
+  if (op == 2 && identityMismatch) {
     w->output = std::string("{\"available\":true,\"enrolled\":true,\"enabled\":") +
                 (record.bytes[2] == '1' ? "true" : "false") +
                 ",\"submissionAllowed\":false,\"reenrollmentRequired\":true,\"reason\":\"peer_identity_changed\"}";
@@ -251,22 +262,23 @@ void ExecuteVault(Work *w) {
   }
   // A persisted unresolved attempt survives peer/process replacement. Only a
   // current authenticated unlocked observation or explicit user action rearms.
-  if (w->vault == 2 && rc == 0 && record.bytes[134] == '1' &&
-      s5_unlock_observed_unlocked(identity, generation) == 0) {
+  if (op == 2 && rc == 0 && record.bytes[134] == '1' &&
+      (mac ? s5_mac_unlock_observed_unlocked(identity, generation)
+           : s5_unlock_observed_unlocked(identity, generation)) == 0) {
     record.bytes[134] = '0';
     Asset_Attr query = Blob(ASSET_TAG_ALIAS, alias);
     Asset_Attr label = Blob(ASSET_TAG_DATA_LABEL_NORMAL_LOCAL_1, record.bytes);
     rc = OH_Asset_Update(&query, 1, &label, 1);
   }
-  if (w->vault == 4) {
+  if (op == 4) {
     Asset_Attr q = Blob(ASSET_TAG_ALIAS, alias);
     rc = OH_Asset_Remove(&q, 1);
     if (rc == ASSET_NOT_FOUND)
       rc = 0;
-  } else if (w->vault == 1) {
+  } else if (op == 1) {
     record.bytes = "1P0:" + w->binding + ":" + w->input;
     rc = WriteUnlock(alias, record.bytes);
-  } else if (w->vault == 3) {
+  } else if (op == 3) {
     // Disable the preference without replacing the saved recipient identity.
     if (identityMismatch && !w->enabled) rc = 0;
     if (rc == 0 && w->enabled && !SameUnlockDevice(record.bytes.substr(4, 129), w->binding))
@@ -278,28 +290,39 @@ void ExecuteVault(Work *w) {
       Asset_Attr label = Blob(ASSET_TAG_DATA_LABEL_NORMAL_LOCAL_1, record.bytes);
       rc = OH_Asset_Update(&query, 1, &label, 1);
     }
-  } else if (w->vault == 5) {
+  } else if (op == 5) {
     if (rc == 0 && record.bytes[134] == '1') {
       w->output = "{\"ok\":false,\"reason\":\"awaiting_unlocked_observation\"}";
       return;
     }
-    if (rc == 0 && record.bytes[2] == '1' &&
-        s5_unlock_permitted(identity, generation) == 0) {
+    const int permitted = mac ? s5_mac_unlock_permitted(identity, generation)
+                              : s5_unlock_permitted(identity, generation);
+    if (rc == 0 && record.bytes[2] == '1' && permitted == 0) {
       // Commit before retrieval/send. Uncertain failure remains disarmed.
-      record.bytes[134] = '1';
+      // For Mac, awaiting_unlocked_observation is cleared by real unlocked
+      // readback or a non-blocked retry only when the Mac gate permits it.
+      if (!mac) record.bytes[134] = '1';
       Asset_Attr query = Blob(ASSET_TAG_ALIAS, alias);
       Asset_Attr label = Blob(ASSET_TAG_DATA_LABEL_NORMAL_LOCAL_1, record.bytes);
-      rc = OH_Asset_Update(&query, 1, &label, 1);
+      if (!mac) rc = OH_Asset_Update(&query, 1, &label, 1);
       if (rc != 0) { w->error = rc; return; }
       Wipe(record.bytes);
       rc = ReadUnlock(alias, record);
     } else {
-      w->output = "{\"ok\":false,\"reason\":\"credential_disabled_or_absent\"}";
+      if (mac)
+        w->output = rc == 0 ? "{\"ok\":false,\"sent\":false,\"reason\":\"mac_gate_blocked\"}"
+                            : "{\"ok\":false,\"sent\":false,\"reason\":\"credential_disabled_or_absent\"}";
+      else
+        w->output = "{\"ok\":false,\"reason\":\"credential_disabled_or_absent\"}";
       return;
     }
     if (rc == 0 &&
         SameUnlockDevice(record.bytes.substr(4, 129), w->binding)) {
-      char *result = s5_unlock_send(
+      char *result = mac ? s5_mac_unlock_send(
+          identity, generation,
+          reinterpret_cast<const uint8_t *>(record.bytes.data() + 134),
+          record.bytes.size() - 134)
+        : s5_unlock_send(
           identity, generation,
           reinterpret_cast<const uint8_t *>(record.bytes.data() + 134),
           record.bytes.size() - 134);
@@ -313,7 +336,7 @@ void ExecuteVault(Work *w) {
     w->output = "{\"ok\":false,\"reason\":\"credential_disabled_or_absent\"}";
     return;
   }
-  if (w->vault == 2 && rc == ASSET_NOT_FOUND) {
+  if (op == 2 && rc == ASSET_NOT_FOUND) {
     w->output = "{\"available\":true,\"enrolled\":false,\"enabled\":false}";
     return;
   }
@@ -321,20 +344,20 @@ void ExecuteVault(Work *w) {
     w->error = rc;
     return;
   }
-  if (identityMismatch && w->vault == 3) {
+  if (identityMismatch && op == 3) {
     w->output = "{\"ok\":true,\"available\":true,\"enrolled\":true,\"enabled\":false,\"submissionAllowed\":false,\"reenrollmentRequired\":true,\"reason\":\"peer_identity_changed\"}";
     return;
   }
-  if (w->vault == 2)
+  if (op == 2)
     w->output =
         std::string("{\"available\":true,\"enrolled\":true,\"enabled\":") +
         (record.bytes[2] == '1' ? "true,\"submissionAllowed\":true}" : "false,\"submissionAllowed\":false}");
   else
     w->output =
         std::string("{\"ok\":true,\"available\":true,\"enrolled\":") +
-        (w->vault == 4 ? "false,\"enabled\":false}"
-                       : (record.bytes[2] == '1' ? "true,\"enabled\":true}"
-                                                 : "true,\"enabled\":false}"));
+        (op == 4 ? "false,\"enabled\":false}"
+                 : (record.bytes[2] == '1' ? "true,\"enabled\":true}"
+                                           : "true,\"enabled\":false}"));
 }
 void Execute(napi_env, void *data) {
   auto *w = static_cast<Work *>(data);
@@ -407,9 +430,21 @@ napi_value Invoke(napi_env env, napi_callback_info info) {
   size_t size = 0;
   if (argc == 0 ||
       napi_get_value_string_utf8(env, args[0], nullptr, 0, &size) != napi_ok ||
-      size > 1100000) {
+      size > 6 * 1024 * 1024 + 512) {
     napi_throw_type_error(env, nullptr, "bounded JSON input required");
     return nullptr;
+  }
+  // JSON escaping may expand a 1 MiB clipboard string sixfold. Preserve
+  // the existing bridge cap for every other operation.
+  if (size > 1100000) {
+    constexpr char expected[] = "{\"op\":\"peer_clipboard\",\"event\":{\"action\":\"send\",";
+    char prefix[sizeof(expected)]{};
+    size_t count=0;
+    if (napi_get_value_string_utf8(env,args[0],prefix,sizeof(prefix),&count)!=napi_ok ||
+        count!=sizeof(expected)-1 || std::memcmp(prefix,expected,count)!=0) {
+      napi_throw_type_error(env,nullptr,"bounded JSON input required");
+      return nullptr;
+    }
   }
   auto w = std::make_unique<Work>();
   if (argc >= 2 &&
@@ -487,10 +522,23 @@ napi_value WsInvoke(napi_env env, napi_callback_info info) {
   w.release();
   return promise;
 }
-napi_value VaultInvoke(napi_env env,napi_callback_info info){size_t argc=1;napi_value args[1];void* operation=nullptr;napi_get_cb_info(env,info,&argc,args,nullptr,&operation);auto w=std::make_unique<Work>();w->vault=static_cast<int>(reinterpret_cast<intptr_t>(operation));char binding[513]{};{std::lock_guard<std::mutex> lock(gate);if(s5_unlock_binding(binding,sizeof(binding),&w->generation)!=0){if(w->vault==2){napi_value promise,result;napi_create_promise(env,&w->deferred,&promise);napi_create_string_utf8(env,"{\"available\":false,\"enrolled\":false,\"enabled\":false,\"reason\":\"authenticated_owned_peer_required\"}",NAPI_AUTO_LENGTH,&result);napi_resolve_deferred(env,w->deferred,result);return promise;}napi_throw_error(env,nullptr,"authenticated_owned_peer_required");return nullptr;}}size_t length=strnlen(binding,sizeof(binding));if(!length||length==sizeof(binding)){napi_throw_error(env,nullptr,"invalid_native_binding");return nullptr;}w->binding.assign(binding,length);
-if(w->vault==1){size_t size=0;if(argc!=1||napi_get_value_string_utf8(env,args[0],nullptr,0,&size)!=napi_ok||size==0||size>4096){napi_throw_type_error(env,nullptr,"bounded Windows password required");return nullptr;}w->input.resize(size+1);if(napi_get_value_string_utf8(env,args[0],w->input.data(),size+1,&size)!=napi_ok){napi_throw_type_error(env,nullptr,"password_input_failed");return nullptr;}w->input.resize(size);if(w->input.find('\0')!=std::string::npos){napi_throw_type_error(env,nullptr,"invalid_password");return nullptr;}}
-else if(w->vault==3){if(argc!=1||napi_get_value_bool(env,args[0],&w->enabled)!=napi_ok){napi_throw_type_error(env,nullptr,"explicit boolean required");return nullptr;}}
-napi_value promise,name;if(napi_create_promise(env,&w->deferred,&promise)!=napi_ok)return nullptr;napi_create_string_utf8(env,"WindowsPasswordVault",NAPI_AUTO_LENGTH,&name);if(napi_create_async_work(env,nullptr,name,Execute,Complete,w.get(),&w->work)!=napi_ok){napi_throw_error(env,nullptr,"worker_create_failed");return nullptr;}if(napi_queue_async_work(env,w->work)!=napi_ok){napi_delete_async_work(env,w->work);napi_throw_error(env,nullptr,"worker_queue_failed");return nullptr;}w.release();return promise;}
+napi_value VaultInvoke(napi_env env,napi_callback_info info){size_t argc=3;napi_value args[3];void* operation=nullptr;napi_get_cb_info(env,info,&argc,args,nullptr,&operation);auto w=std::make_unique<Work>();w->vault=static_cast<int>(reinterpret_cast<intptr_t>(operation));const bool mac=w->vault>=10;const int op=mac?w->vault-10:w->vault;const char* unboundReason=mac?"authenticated_owned_mac_required":"authenticated_owned_peer_required";char binding[513]{};
+  double slot=0,room=0;
+  if(mac){
+    const size_t offset=(op==1||op==3)?1:0;
+    if(argc!=offset+2 || napi_get_value_double(env,args[offset],&slot)!=napi_ok ||
+        napi_get_value_double(env,args[offset+1],&room)!=napi_ok ||
+        !std::isfinite(slot)||slot<0||slot>UINT32_MAX||std::trunc(slot)!=slot||
+        !std::isfinite(room)||room<1||room>9007199254740991.0||std::trunc(room)!=room){
+      napi_throw_type_error(env,nullptr,"invalid_mac_unlock_context");return nullptr;
+    }
+    w->account=static_cast<unsigned>(slot);
+    argc=offset;
+  }
+  {std::lock_guard<std::mutex> lock(gate);const int rc=mac?s5_mac_unlock_binding(binding,sizeof(binding),&w->generation,static_cast<uint32_t>(slot),static_cast<uint64_t>(room)):s5_unlock_binding(binding,sizeof(binding),&w->generation);if(rc!=0){if(op==2){napi_value promise,result;napi_create_promise(env,&w->deferred,&promise);std::string body=std::string("{\"available\":false,\"enrolled\":false,\"enabled\":false,\"reason\":\"")+unboundReason+"\"}";napi_create_string_utf8(env,body.c_str(),NAPI_AUTO_LENGTH,&result);napi_resolve_deferred(env,w->deferred,result);return promise;}napi_throw_error(env,nullptr,unboundReason);return nullptr;}}size_t length=strnlen(binding,sizeof(binding));if(!length||length==sizeof(binding)){napi_throw_error(env,nullptr,"invalid_native_binding");return nullptr;}w->binding.assign(binding,length);
+if(op==1){size_t size=0;if(argc!=1||napi_get_value_string_utf8(env,args[0],nullptr,0,&size)!=napi_ok||size==0||size>(mac?1024u:4096u)){napi_throw_type_error(env,nullptr,"bounded account password required");return nullptr;}w->input.resize(size+1);if(napi_get_value_string_utf8(env,args[0],w->input.data(),size+1,&size)!=napi_ok){napi_throw_type_error(env,nullptr,"password_input_failed");return nullptr;}w->input.resize(size);if(w->input.find('\0')!=std::string::npos){napi_throw_type_error(env,nullptr,"invalid_password");return nullptr;}}
+else if(op==3){if(argc!=1||napi_get_value_bool(env,args[0],&w->enabled)!=napi_ok){napi_throw_type_error(env,nullptr,"explicit boolean required");return nullptr;}}
+napi_value promise,name;if(napi_create_promise(env,&w->deferred,&promise)!=napi_ok)return nullptr;napi_create_string_utf8(env,mac?"MacPasswordVault":"WindowsPasswordVault",NAPI_AUTO_LENGTH,&name);if(napi_create_async_work(env,nullptr,name,Execute,Complete,w.get(),&w->work)!=napi_ok){napi_throw_error(env,nullptr,"worker_create_failed");return nullptr;}if(napi_queue_async_work(env,w->work)!=napi_ok){napi_delete_async_work(env,w->work);napi_throw_error(env,nullptr,"worker_queue_failed");return nullptr;}w.release();return promise;}
 void Cleanup(void*) {
   s5_audio_stop();
   std::lock_guard<std::mutex> lock(gate);
@@ -544,7 +592,7 @@ napi_value CursorState(napi_env env, napi_callback_info info) {
   s3a_free(out);
   return result;
 }
-napi_value Init(napi_env env,napi_value exports){napi_property_descriptor p[]={ {"invoke",nullptr,Invoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"wsCall",nullptr,WsInvoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"revokeClipboard",nullptr,RevokeClipboard,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cancelSettings",nullptr,CancelSettings,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cursorState",nullptr,CursorState,nullptr,nullptr,nullptr,napi_default,nullptr} };napi_define_properties(env,exports,sizeof(p)/sizeof(p[0]),p);napi_property_descriptor vault[]={ {"windowsUnlockEnroll",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(1)}, {"windowsUnlockStatus",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(2)}, {"windowsUnlockSetEnabled",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(3)}, {"windowsUnlockDelete",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(4)}, {"windowsUnlockUse",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(5)} };napi_define_properties(env,exports,5,vault);S4VideoExports(env,exports);InitAdvancedAudio(env,exports);napi_add_env_cleanup_hook(env,Cleanup,nullptr);return exports;}
+napi_value Init(napi_env env,napi_value exports){napi_property_descriptor p[]={ {"invoke",nullptr,Invoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"wsCall",nullptr,WsInvoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"revokeClipboard",nullptr,RevokeClipboard,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cancelSettings",nullptr,CancelSettings,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cursorState",nullptr,CursorState,nullptr,nullptr,nullptr,napi_default,nullptr} };napi_define_properties(env,exports,sizeof(p)/sizeof(p[0]),p);napi_property_descriptor vault[]={ {"windowsUnlockEnroll",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(1)}, {"windowsUnlockStatus",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(2)}, {"windowsUnlockSetEnabled",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(3)}, {"windowsUnlockDelete",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(4)}, {"windowsUnlockUse",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(5)}, {"macUnlockEnroll",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(11)}, {"macUnlockStatus",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(12)}, {"macUnlockSetEnabled",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(13)}, {"macUnlockDelete",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(14)}, {"macUnlockUse",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(15)} };napi_define_properties(env,exports,sizeof(vault)/sizeof(vault[0]),vault);S4VideoExports(env,exports);InitAdvancedAudio(env,exports);napi_add_env_cleanup_hook(env,Cleanup,nullptr);return exports;}
 napi_module module={1,0,nullptr,Init,"s3c",nullptr,{0}};
 }
 extern "C" __attribute__((constructor)) void Register(){napi_module_register(&module);}

@@ -119,6 +119,13 @@ export class HardwareInput {
   }
   flush():boolean{return this.pointer.flush();}
   pressedCount():number{return this.keys.size+this.buttons.length;}
+  // External drag has no remote pointer coordinates. Release only a held
+  // left button, without injecting a move or touching the pinch recognizer.
+  releaseDragLeft():boolean{
+    this.pointer.cancel();
+    if(!this.buttons.includes(1)){return true;}
+    return this.mouse('up',1,Number.NaN,Number.NaN,false);
+  }
   hasPressedVk(vk:number):boolean {let found:boolean=false;this.keys.forEach((value:number)=>{if(value===vk){found=true;}});return found;}
   cancel():boolean {
     this.pointer.cancel();

@@ -51,9 +51,15 @@ pub(crate) fn take<'a>(input: &'a [u8], offset: &mut usize, length: usize) -> Re
 /// Inspect a complete protobuf message, preserving opaque nested payloads.
 /// Deprecated groups are rejected. No payload contents should be logged.
 pub fn decode_wire(input: &[u8]) -> Result<Vec<WireField<'_>>, WireError> {
+    decode_wire_limited(input,usize::MAX)
+}
+
+/// Bound allocations before collecting fields in untrusted, size-limited messages.
+pub(crate) fn decode_wire_limited(input:&[u8], limit:usize)->Result<Vec<WireField<'_>>,WireError>{
     let mut offset = 0;
     let mut fields = Vec::new();
     while offset < input.len() {
+        if fields.len() >= limit { return Err(WireError::InvalidField); }
         let key = varint(input, &mut offset)?;
         let number = key >> 3;
         if number == 0 || number > 0x1fff_ffff {

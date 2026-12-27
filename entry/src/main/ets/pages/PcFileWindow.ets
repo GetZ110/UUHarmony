@@ -84,7 +84,8 @@ struct PcFileWindow {
         return;
       }
       if (!this.live) { return; }
-      if (session.macTarget) { this.statusText = '请从自有 Mac 桌面会话中打开文件传输。'; return; }
+      if (session.macTarget !== (route.macTarget === true)) { this.statusText = '设备平台已变化，请重新确认文件传输。'; return; }
+      if (session.macTarget && !session.ownedMacToolsAllowed) { this.statusText = 'Mac 文件传输仅支持自有在线设备，观看或协助模式不可用。'; return; }
       session.joinFilesConfirmed(route.deviceKey);
       this.generation = session.generation;
       this.remoteFolder = '';

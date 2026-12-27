@@ -32,21 +32,33 @@ async function request(event:CatalogEvent):Promise<CatalogReply>{
   return JSON.parse(await session.catalogCommand(command)) as CatalogReply;
 }
 export function delay(ms:number):Promise<void>{return new Promise<void>((resolve)=>{setTimeout(resolve,ms);});}
+export function catalogFailure(error:Error):string{
+  const message=error?.message;
+  if(message==='catalog_timeout'){return '电脑未及时返回应用列表，请稍后重试。';}
+  if(message==='catalog_rejected'){return '电脑拒绝了应用列表请求或未提供该功能。';}
+  if(message==='catalog_empty'){return '电脑返回的应用列表为空，请检查被控端的应用设置。';}
+  return '未取得应用列表，请检查电脑连接后重试。';
+}
 export async function scanApps(valid:()=>boolean):Promise<PinnedApp[]>{
   const end=Date.now()+15000;
   let sent=false;
   const generation=session.generation;const device=session.selected;
   const current=():boolean=>valid()&&session.generation===generation&&session.selected===device;
   while(current()&&Date.now()<end){
-    if(!sent){const start=await request({action:'scan'});if(!current()){break;}sent=start.sent===true;if(!sent&&start.error!=='catalog_channel_opening'){throw new Error('应用列表请求失败');}}
+    if(!sent){const start=await request({action:'scan'});if(!current()){break;}sent=start.sent===true;if(!sent&&start.error!=='catalog_channel_opening'){throw new Error(session.macTarget?'catalog_rejected':'应用列表请求失败');}}
     else{
       const status=await request({action:'status'});if(!current()){break;}
-      if(status.phase==='ready'){const list=await request({action:'status',list:true});if(current()){return list.apps||[];}break;}
-      if(status.phase==='failed'||status.error){throw new Error('电脑未提供应用列表');}
+      if(status.phase==='ready'){const list=await request({action:'status',list:true});if(current()){
+        if(session.macTarget&&list.error){throw new Error('catalog_rejected');}
+        if(session.macTarget&&!list.apps?.length){throw new Error('catalog_empty');}
+        return list.apps||[];
+      }break;}
+      if(status.phase==='failed'||status.error){throw new Error(session.macTarget?'catalog_rejected':'电脑未提供应用列表');}
     }
     await delay(160);
   }
-  throw new Error('电脑尚未返回应用列表');
+  if(sent&&current()&&session.macTarget){await request({action:'cancel_scan'});}
+  throw new Error(session.macTarget?'catalog_timeout':'电脑尚未返回应用列表');
 }
 export async function readAppIcon(id:string,valid:()=>boolean):Promise<string>{
   const generation=session.generation;const device=session.selected;
@@ -64,6 +76,8 @@ export async function launchSelectedApp(id:string,valid:()=>boolean):Promise<str
     const apps=await scanApps(current);
     if(!current()){return '会话已结束';}
     if(!apps.some((app:PinnedApp)=>app.id===id)){return '电脑已移除该应用';}
-    return (await request({action:'launch',id:id,confirmed:true})).sent?'已发送启动请求':'启动请求发送失败';
-  }catch(_){return '无法取得这台电脑的应用列表';}
+    const reply=await request({action:'launch',id:id,confirmed:true});
+    if(session.macTarget){return reply.sent&&!reply.error?'启动请求已发送，请在 Mac 上确认。':'Mac 未接受启动请求，请稍后重试。';}
+    return reply.sent?'已发送启动请求':'启动请求发送失败';
+  }catch(error){return session.macTarget?catalogFailure(error as Error):'无法取得这台电脑的应用列表';}
 }

@@ -4,6 +4,7 @@ export interface PcFileRoute {
   deviceKey: string;
   deviceName: string;
   borrowed: boolean;
+  macTarget?: boolean;
 }
 
 class PcFileWindows {
@@ -25,7 +26,7 @@ class PcFileWindows {
     const stage = this.stage;
     if (!stage || this.opening) { throw new Error('pc_file_window_unavailable'); }
     if (this.child) {
-      if (this.route?.deviceKey !== route.deviceKey || this.route?.borrowed !== route.borrowed) {
+      if (this.route?.deviceKey !== route.deviceKey || this.route?.borrowed !== route.borrowed || this.route?.macTarget !== route.macTarget) {
         throw new Error('pc_file_window_in_use');
       }
       await this.child.raiseToAppTop();

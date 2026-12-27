@@ -16,8 +16,8 @@ pub(crate) const FPS_TIERS: [u64; 4] = [30, 60, 90, 144];
 pub(crate) fn fps_option(fps:u64)->u64 { FPS_TIERS.iter().position(|&rate|rate==fps).map_or(1, |index|index as u64+1) }
 pub(crate) fn tier_at_most(limit:u64)->u64 { FPS_TIERS.iter().rev().copied().find(|&f|f<=limit).unwrap_or(30) }
 #[derive(Clone)]pub struct Setting {pub seq:u64,pub request:Value,pub sent:usize,pub total:usize,pub ack:Option<bool>,pub rpc:bool}
-pub struct Center {codec:u64,chroma:u64,cursor_capture:bool,mac_target:bool,decoder_width:u32,decoder_height:u32,observed_size:Option<(u32,u32)>,decoder_fps:u64,initial_fps:u64,unlock:crate::unlock::UnlockLifecycle,pub next:u64,pub history:VecDeque<Setting>,pub reported:Value,pub sync_count:u64,pub remote_fps:Option<u64>,pub remote_width:Option<u64>,pub remote_height:Option<u64>,pub remote_codec:Option<u64>,pub codec_negotiation_count:u64,pub privacy_support:Option<u64>,pub privacy_current:Option<u64>,privacy_live:bool,pub privacy_owned:bool,pub remote_auto_lock:Option<bool>,pub auto_lock_supported:bool,pub remote_locked:Option<bool>,pub auto_unlock_supported:Option<bool>,metrics_version:u64,media_ended:bool,privacy_reply:Option<u64>,privacy_saver:Option<(u64,Option<bool>)>,privacy_error:Option<&'static str>,privacy_reply_error:Option<i64>,privacy_saver_error:Option<i64>,display_mode:Option<Value>,super_screen:Value,super_screen_began:Option<Instant>,pub last_capture_sent:Value}
-impl Default for Center {fn default()->Self{Self{codec:1,chroma:1,cursor_capture:true,mac_target:false,decoder_width:1280,decoder_height:720,observed_size:None,decoder_fps:30,initial_fps:30,unlock:crate::unlock::UnlockLifecycle::default(),next:3_000_000,history:VecDeque::new(),reported:json!({}),sync_count:0,remote_fps:None,remote_width:None,remote_height:None,remote_codec:None,codec_negotiation_count:0,privacy_support:None,privacy_current:None,privacy_live:false,privacy_owned:false,remote_auto_lock:None,auto_lock_supported:false,remote_locked:None,auto_unlock_supported:None,metrics_version:0,media_ended:false,privacy_reply:None,privacy_saver:None,privacy_error:None,privacy_reply_error:None,privacy_saver_error:None,display_mode:None,super_screen:json!({"state":"idle","enter":Value::Null,"seq":Value::Null,"errorCode":Value::Null,"error":Value::Null}),super_screen_began:None,last_capture_sent:Value::Null}}}
+pub struct Center {codec:u64,chroma:u64,cursor_capture:bool,mac_target:bool,decoder_width:u32,decoder_height:u32,observed_size:Option<(u32,u32)>,decoder_fps:u64,initial_fps:u64,unlock:crate::unlock::UnlockLifecycle,mac_unlock:crate::unlock::MacUnlockGate,pub next:u64,pub history:VecDeque<Setting>,pub reported:Value,pub sync_count:u64,pub remote_fps:Option<u64>,pub remote_width:Option<u64>,pub remote_height:Option<u64>,pub remote_codec:Option<u64>,pub codec_negotiation_count:u64,pub privacy_support:Option<u64>,pub privacy_current:Option<u64>,privacy_live:bool,pub privacy_owned:bool,pub remote_auto_lock:Option<bool>,pub auto_lock_supported:bool,pub remote_locked:Option<bool>,pub auto_unlock_supported:Option<bool>,metrics_version:u64,media_ended:bool,privacy_reply:Option<u64>,privacy_saver:Option<(u64,Option<bool>)>,privacy_error:Option<&'static str>,privacy_reply_error:Option<i64>,privacy_saver_error:Option<i64>,display_mode:Option<Value>,super_screen:Value,super_screen_began:Option<Instant>,pub last_capture_sent:Value}
+impl Default for Center {fn default()->Self{Self{codec:1,chroma:1,cursor_capture:true,mac_target:false,decoder_width:1280,decoder_height:720,observed_size:None,decoder_fps:30,initial_fps:30,unlock:crate::unlock::UnlockLifecycle::default(),mac_unlock:crate::unlock::MacUnlockGate::default(),next:3_000_000,history:VecDeque::new(),reported:json!({}),sync_count:0,remote_fps:None,remote_width:None,remote_height:None,remote_codec:None,codec_negotiation_count:0,privacy_support:None,privacy_current:None,privacy_live:false,privacy_owned:false,remote_auto_lock:None,auto_lock_supported:false,remote_locked:None,auto_unlock_supported:None,metrics_version:0,media_ended:false,privacy_reply:None,privacy_saver:None,privacy_error:None,privacy_reply_error:None,privacy_saver_error:None,display_mode:None,super_screen:json!({"state":"idle","enter":Value::Null,"seq":Value::Null,"errorCode":Value::Null,"error":Value::Null}),super_screen_began:None,last_capture_sent:Value::Null}}}
 fn rpc_request(seq:u64,case:u32,payload:&[u8])->Vec<u8>{let mut header=vec![];int(1,seq,&mut header);let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(case,payload,&mut rpc);crate::wire::envelope(seq,21,&rpc)}
 fn setting_section(data:&[u8])->bool{let Ok(fields)=decode_wire(data)else{return false};fields.iter().any(|f|match(f.number,&f.value){(1,WireValue::Varint(2))=>true,(1,WireValue::Bytes(b))=>{if b.len()>64{return false;}let mut values=vec![];let mut value=0u64;let mut shift=0;for &byte in *b{if shift>=64{return false;}value|=((byte&127)as u64)<<shift;if byte&128==0{values.push(value);value=0;shift=0;}else{shift+=7;}}shift==0&&values.contains(&2)},_=>false})}
 /// Only reuse this exact target's reported current FOLLOW_REMOTE rectangle.
@@ -38,6 +38,7 @@ impl Center {
  // Keep the session's cursor setting when capture is reconfigured. Preserve the display mode.
   fn capture_snapshot(&mut self,seq:u64,fps:u64,quality:(u64,Option<u64>),w:u64,h:u64)->Vec<u8>{
    let mut fields=vec![(1,fps_option(fps)),(2,quality.0),(crate::wire::CURSOR_CAPTURE_FIELD,self.cursor_capture.into()),(4,(-2i64)as u64),(5,u64::MAX),(6,u64::MAX),(7,self.chroma),(9,0),(10,1),(11,0),(12,4),(13,self.codec),(14,w),(15,h),(16,0),(17,0),(18,fps)];
+   if self.mac_target {fields.retain(|(field,_)|*field!=crate::wire::CURSOR_CAPTURE_FIELD);}
    if let Some(bps)=quality.1 {fields.push((8,bps));}
    // Authoritative fields from GameViewerServer.exe descriptor: 7=chorma_format,
    // 8=max_custom_bitrate(bps), 12=auto_frame_quality, 13=codec_type, 14/15=scale size.
@@ -118,8 +119,8 @@ impl Center {
   let logical_height=match req.get("logicalHeight"){None|Some(Value::Null)=>None,Some(v)=>Some(v.as_u64().filter(|v|(1..=32768).contains(v)).ok_or("invalid_logical_height")?)};
   if resolution_type.is_none()&&width.is_none()&&height.is_none()&&dpi_scale.is_none(){return Err("empty_display_mode_request")}
   let resolution_change=resolution_type.is_some()||width.is_some()||height.is_some();
-  if self.mac_target&&dpi_scale.is_some(){return Err("mac_dpi_unsupported")}
-  let (f5,f6,f16,f17,f10)=if self.mac_target {
+  if self.mac_target&&dpi_scale.is_some()&&(resolution_change||logical_width.is_some()||logical_height.is_some()){return Err("mac_dpi_unsupported")}
+  let (f5,f6,f16,f17,f10)=if self.mac_target && resolution_change {
    if !resolution_change||resolution_type!=Some(4){return Err("mac_resolution_tier_required")}
    let w=width.filter(|v|(1..=32768).contains(v)).ok_or("invalid_resolution_width")?;
    let h=height.filter(|v|(1..=32768).contains(v)).ok_or("invalid_resolution_height")?;
@@ -198,10 +199,25 @@ impl Center {
   }
   false
  }
+ pub fn mac_super_timeout(&mut self){self.super_screen["state"]=json!("error");self.super_screen["error"]=json!("super_screen_ack_timeout");self.super_screen_began=None;}
  pub fn super_screen_snapshot(&mut self)->Value{self.super_screen_pending();self.super_screen.clone()}
  pub fn request_ack(&self, seq: u64) -> Option<bool> {
   self.history.iter().find(|s| s.seq == seq).and_then(|s| s.ack)
  }
+ // Mac gate is only reachable from the Mac-scoped native binding (peer.rs
+ // verifies mac_target / !assist / !watch and platform=4). Windows uses `unlock`.
+ pub fn expire_mac_unlock(&mut self){self.mac_unlock.expire_stale(Instant::now());}
+ #[cfg(test)]
+ pub fn mac_unlock_snapshot(&mut self)->Value{self.expire_mac_unlock();self.mac_unlock.snapshot(self.unlock.active(),self.remote_locked,self.auto_unlock_supported)}
+ pub fn mac_unlock_permitted(&mut self)->bool{self.mac_unlock.expire_stale(Instant::now());self.mac_target&&self.mac_unlock.permitted(self.unlock.active(),self.remote_locked,self.auto_unlock_supported)}
+ pub fn prepare_mac_unlock(&mut self,password:&[u8])->Result<(u64,zeroize::Zeroizing<Vec<u8>>),&'static str>{
+  if !self.mac_target{return Err("mac_unlock_desktop_required")}
+  if !self.mac_unlock_permitted(){
+   return Err(self.mac_unlock.reason(self.unlock.active(),self.remote_locked,self.auto_unlock_supported))
+  }
+  let seq=self.next;let packet=self.mac_unlock.prepare(seq,password)?;self.next+=1;Ok((seq,packet))}
+ pub fn mac_unlock_transport_result(&mut self,seq:u64,sent:bool){self.mac_unlock.transport_result(seq,sent);}
+ pub fn mac_unlock_observed_unlocked(&self)->bool{self.unlock.active()&&!self.remote_locked.unwrap_or(true)}
  pub fn unlock_observed_unlocked(&self)->bool{self.unlock.observed_unlocked()}
  pub fn unlock_permitted(&self)->bool{self.unlock.permitted()}
  pub fn unlock_active(&self)->bool{self.unlock.active()}
@@ -211,13 +227,15 @@ impl Center {
  pub fn security_query(&mut self)->Vec<u8>{let seq=self.next;self.next+=1;crate::wire::envelope(seq,13,&[10,3,0,1,2])}
  pub fn tool_lock_allowed(&self,e:&Value)->Result<(),&'static str>{if e["kind"]!="lock_now"||e["confirmed"]!=true{return Err("lock_only_operation_blocked")}if self.history.iter().any(|s|s.request["kind"]=="lock_now"){return Err("lock_already_attempted")}Ok(())}
  pub fn revoke_unlock(&mut self){self.unlock.revoke();}
- pub fn close_security(&mut self){self.unlock.close();self.remote_locked=None;self.auto_unlock_supported=None;}
+ pub fn close_security(&mut self){self.unlock.close();self.mac_unlock=crate::unlock::MacUnlockGate::default();self.remote_locked=None;self.auto_unlock_supported=None;}
  pub fn begin_end_media(&mut self)->bool{self.revoke_unlock();if self.media_ended{return false;}self.media_ended=true;true}
  pub fn screensaver_response(&self,seq:u64)->Option<bool>{self.privacy_saver.filter(|(request,_)|*request==seq+1).and_then(|(_,ack)|ack)}
  fn observe_security(&mut self,data:&[u8]){
   if let Some(action)=body(data,3){if number(action,1).unwrap_or(0)<=1{if let Some(flags)=body(action,4){if let Some(v)=number(flags,3){self.metrics_version=v;self.auto_lock_supported|=v>=2;}}}}
   if let Some(metrics)=body(data,13){if let Some(setting)=body(metrics,4){if decode_wire(setting).is_ok(){let value=number(setting,3);if matches!(value,Some(0|1))||(value.is_none()&&self.metrics_version>=2&&setting_section(metrics)){self.remote_auto_lock=Some(value.unwrap_or(0)==1);self.auto_lock_supported=true;for setting in self.history.iter_mut().filter(|s|s.request["kind"]=="auto_lock"&&s.sent==s.total){setting.ack=Some(setting.request["enabled"].as_bool()==self.remote_auto_lock);}}}}}
-  if let Some(report)=self.unlock.observe(data){self.remote_locked=report.map(|r|r.locked);self.auto_unlock_supported=report.map(|r|r.supported);}
+  if let Some(report)=self.unlock.observe(data){self.remote_locked=report.map(|r|r.locked);self.auto_unlock_supported=report.map(|r|r.supported);if report.is_some_and(|r|!r.locked){self.mac_unlock.on_unlocked_readback();}}
+  self.mac_unlock.expire_stale(Instant::now());
+  self.mac_unlock.on_report_packet(data);
  }
 
  #[cfg(test)]
@@ -253,7 +271,7 @@ impl Center {
     vec![self.capture_snapshot(seq,fps,if native&&quality.0!=6{(4,None)}else{quality},w,h)]
    },
    // Fixed upstream system_actions.rs: dedicated actions, never shell/keyboard commands.
-   "lock_now"|"reboot"|"shutdown"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}if self.mac_target&&kind!="lock_now"{return Err("mac_power_unsupported")}vec![action(seq,match kind{"lock_now"=>10,"reboot"=>9,_=>12},None)]},
+   "lock_now"|"reboot"|"shutdown"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}vec![action(seq,match kind{"lock_now"=>10,"reboot"=>9,_=>12},None)]},
    "privacy"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}
     let mode=e["value"].as_u64().filter(|n|[1,2,3].contains(n)).ok_or("invalid_privacy_mode")?;
     if self.mac_target&&mode==3{return Err("mac_privacy_screenoff_unsupported")}
@@ -263,7 +281,7 @@ impl Center {
     self.privacy_error=None;self.privacy_reply_error=None;self.privacy_saver_error=None;let mut header=vec![];int(1,seq,&mut header);let mut request=vec![];int(1,u64::from(mode!=1),&mut request);int(2,mode,&mut request);
     let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(7,&request,&mut rpc);let privacy=crate::wire::envelope(seq,21,&rpc);if mode==2{self.privacy_saver=Some((seq+1,None));vec![rpc_request(seq+1,25,&[]),privacy]}else{vec![privacy]}
    },
-   "auto_lock"|"host_mute"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}if self.mac_target&&kind=="host_mute"{return Err("mac_desktop_only")}let on=e["enabled"].as_bool().ok_or("invalid_toggle")?;if kind=="auto_lock"{if !self.auto_lock_supported{return Err("remote_auto_lock_capability_required")}vec![action(seq,19,Some(if on{2}else{1}))]}else if on{vec![action(seq,14,None),action(seq+1,18,None)]}else{vec![action(seq,16,None)]}},
+   "auto_lock"|"host_mute"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}let on=e["enabled"].as_bool().ok_or("invalid_toggle")?;if kind=="auto_lock"{if !self.auto_lock_supported{return Err("remote_auto_lock_capability_required")}vec![action(seq,19,Some(if on{2}else{1}))]}else if on{vec![action(seq,14,None),action(seq+1,18,None)]}else{vec![action(seq,16,None)]}},
    _=>return Err("unsupported_setting")
   };
   self.next+=packets.len() as u64;let setting=Setting{seq,request:e.clone(),sent:0,total:packets.len(),ack:None,rpc:matches!(kind,"quality"|"chroma"|"fps"|"resolution"|"privacy")};
@@ -335,7 +353,7 @@ impl Center {
   }}
  }
  pub fn display_mode_status(&self)->Value{self.display_mode.clone().unwrap_or(Value::Null)}
- pub fn snapshot(&self)->Value{json!({"autoUnlockAvailable":false,"autoUnlockAttempted":self.unlock.attempted(),"autoUnlockSubmittedCount":self.unlock.submitted_count(),"autoUnlockBlockReason":self.unlock.reason(),"autoUnlockStateReason":self.unlock.state_reason(),"autoUnlockSessionStopReason":self.unlock.stop_reason(),"remoteAutoLock":self.remote_auto_lock,"autoLockSupported":self.auto_lock_supported,"remoteLocked":self.remote_locked,"autoUnlockSupported":self.auto_unlock_supported,"privacyReply":self.privacy_reply,"privacyReplyError":self.privacy_reply_error,"privacySaverError":self.privacy_saver_error,"privacyError":self.privacy_error,"privacySupport":self.privacy_support,"privacyCurrent":self.privacy_current,"privacyOwned":self.privacy_owned,"settings":self.history.iter().map(|s|json!({"seq":s.seq,"request":s.request,"sentMessages":s.sent,"totalMessages":s.total,"sent":s.sent==s.total,"remoteAck":s.ack,"ackSupported":s.rpc})).collect::<Vec<_>>(),"reported":self.reported,"syncCount":self.sync_count,"remoteMaxFps":self.remote_fps,"remoteCapWidth":self.remote_width,"remoteCapHeight":self.remote_height,"remoteCodec":self.remote_codec,"codecNegotiations":self.codec_negotiation_count,"initialFps":self.initial_fps,"localSessionFpsLimit":self.decoder_fps,"displayModeStatus":self.display_mode,"superScreen":self.super_screen,"lastCaptureSent":self.last_capture_sent})}
+ pub fn snapshot(&self)->Value{json!({"autoUnlockAvailable":false,"autoUnlockAttempted":self.unlock.attempted(),"autoUnlockSubmittedCount":self.unlock.submitted_count(),"autoUnlockBlockReason":self.unlock.reason(),"autoUnlockStateReason":self.unlock.state_reason(),"autoUnlockSessionStopReason":self.unlock.stop_reason(),"macUnlock":self.mac_unlock.snapshot(self.unlock.active(),self.remote_locked,self.auto_unlock_supported),"remoteAutoLock":self.remote_auto_lock,"autoLockSupported":self.auto_lock_supported,"remoteLocked":self.remote_locked,"autoUnlockSupported":self.auto_unlock_supported,"privacyReply":self.privacy_reply,"privacyReplyError":self.privacy_reply_error,"privacySaverError":self.privacy_saver_error,"privacyError":self.privacy_error,"privacySupport":self.privacy_support,"privacyCurrent":self.privacy_current,"privacyOwned":self.privacy_owned,"settings":self.history.iter().map(|s|json!({"seq":s.seq,"request":s.request,"sentMessages":s.sent,"totalMessages":s.total,"sent":s.sent==s.total,"remoteAck":s.ack,"ackSupported":s.rpc})).collect::<Vec<_>>(),"reported":self.reported,"syncCount":self.sync_count,"remoteMaxFps":self.remote_fps,"remoteCapWidth":self.remote_width,"remoteCapHeight":self.remote_height,"remoteCodec":self.remote_codec,"codecNegotiations":self.codec_negotiation_count,"initialFps":self.initial_fps,"localSessionFpsLimit":self.decoder_fps,"displayModeStatus":self.display_mode,"superScreen":self.super_screen,"lastCaptureSent":self.last_capture_sent})}
 }
 #[cfg(test)]
 mod portrait_stream_tests {
@@ -867,6 +885,48 @@ pub fn input_allowed(watch:bool,event:&crate::input::InputEvent)->bool{!watch||m
  fn echo(c:&mut Center,metrics:u64,privacy:u64){let mut flags=vec![];int(3,metrics,&mut flags);int(4,privacy,&mut flags);let mut a=vec![];int(1,1,&mut a);bytes(4,&flags,&mut a);c.observe(&crate::wire::envelope(1,3,&a));}
  fn metrics(c:&mut Center,value:Option<u64>,sections:bool){let mut setting=vec![];if let Some(v)=value{int(3,v,&mut setting);}let mut m=vec![];if sections{bytes(1,&[1,2],&mut m);}bytes(4,&setting,&mut m);c.observe(&crate::wire::envelope(2,13,&m));}
  #[test]fn auto_lock_unknown_is_not_local_false_and_reports_do_not_write_preferences(){let mut c=Center::default();metrics(&mut c,None,true);assert_eq!(c.remote_auto_lock,None);echo(&mut c,2,0);metrics(&mut c,None,true);assert_eq!(c.remote_auto_lock,Some(false));metrics(&mut c,Some(1),true);assert_eq!(c.remote_auto_lock,Some(true));let(seq,_)=c.prepare(&json!({"kind":"auto_lock","enabled":false,"confirmed":true})).unwrap();c.sent(seq,1);assert_eq!(c.remote_auto_lock,Some(true));metrics(&mut c,Some(2),true);assert_eq!(c.remote_auto_lock,Some(true));metrics(&mut c,Some(0),true);assert_eq!(c.remote_auto_lock,Some(false));}
+ #[test]
+ fn mac_unlock_gate_on_center_confirms_or_fails_without_touching_privacy_or_windows_lifecycle(){
+  let sec=|body:&[u8]|{let mut ch=vec![];bytes(1,body,&mut ch);crate::wire::envelope(1,15,&ch)};
+  let locked=sec(&[8,1,40,1]);let unlocked=sec(&[]);let unsupported=sec(&[8,1]);
+  let mut c=Center::default();c.set_mac_target(true);
+  assert!(!c.mac_unlock_permitted()); // unknown lock state
+  assert!(c.prepare_mac_unlock(b"test").is_err());
+  c.observe(&locked);
+  c.observe(&unlocked);
+  assert!(c.prepare_mac_unlock(b"test").is_err());
+  c.observe(&unsupported);
+  assert!(c.prepare_mac_unlock(b"test").is_err());
+  let mut windows=Center::default();windows.observe(&locked);
+  assert!(windows.prepare_mac_unlock(b"test").is_err());
+  let mut c=Center::default();c.set_mac_target(true);
+  c.observe(&locked);assert!(c.mac_unlock_permitted());assert!(c.unlock_permitted()); // Windows gate independent
+  // Secret never appears in any snapshot JSON or report error body output.
+  let secret=b"TopSecret-Mac-Pw";
+  let (seq,p1)=c.prepare_mac_unlock(secret).unwrap();
+  assert_eq!(c.next,seq+1);
+  assert!(c.mac_unlock_snapshot()["pending"]==json!(true));
+  assert!(!c.mac_unlock_permitted());
+  // Privacy error (-7) while pending is NOT an unlock failure.
+  let mut rep=vec![];int(2,(-7i64)as u64,&mut rep);let mut env=crate::wire::envelope(99,12,&rep);let _=&mut env;
+  c.observe(&env);
+  assert_eq!(c.mac_unlock_snapshot()["failureCount"],json!(0));
+  assert_eq!(c.snapshot()["privacyError"],json!("privacy_remote_failure")); // existing privacy behavior intact
+  // Host rejects auto unlock with -5: one retry left.
+  rep=vec![];int(2,(-5i64)as u64,&mut rep);int(1,15,&mut rep);env=crate::wire::envelope(100,12,&rep);c.observe(&env);
+  assert_eq!(c.mac_unlock_snapshot()["failureCount"],json!(1));
+  assert!(c.mac_unlock_permitted());
+  let (_seq2,p2)=c.prepare_mac_unlock(secret).unwrap();let _=p2;
+  c.observe(&unlocked); // unlocked readback confirms
+  assert_eq!(c.mac_unlock_snapshot()["pending"],json!(false));
+  assert_eq!(c.mac_unlock_snapshot()["failureCount"],json!(1)); // failure budget is per connection, never reset by unlock
+  assert_eq!(c.remote_locked,Some(false));
+  assert!(!c.mac_unlock_permitted()); // not locked anymore
+  assert!(!c.mac_unlock_snapshot().to_string().contains("TopSecret-Mac-Pw"));
+  assert!(c.history.is_empty()); // never goes through generic settings queue
+  let mut fresh=Center::default();fresh.set_mac_target(true);fresh.observe(&unsupported);assert!(!fresh.mac_unlock_permitted());
+  let _=p1;
+ }
  #[test]fn secure_desktop_reports_are_capabilities_not_unlock_actions(){let mut c=Center::default();assert_eq!(c.remote_locked,None);assert_eq!(c.auto_unlock_supported,None);let mut state=vec![];int(1,1,&mut state);int(5,1,&mut state);let mut change=vec![];bytes(1,&state,&mut change);c.observe(&crate::wire::envelope(1,15,&change));assert_eq!(c.remote_locked,Some(true));assert_eq!(c.auto_unlock_supported,Some(true));assert!(c.history.is_empty());assert!(c.prepare(&json!({"kind":"unlock","confirmed":true})).is_err());c.observe(&crate::wire::envelope(2,15,&[10,2,8,2]));assert_eq!(c.remote_locked,None);assert_eq!(c.auto_unlock_supported,None);c.observe(&crate::wire::envelope(3,15,&[10,0]));assert_eq!(c.remote_locked,Some(false));assert_eq!(c.auto_unlock_supported,Some(false));}
  #[test]fn picture_mode_requires_host_capability_and_correlated_screensaver_response(){let mut c=Center::default();let req=json!({"kind":"privacy","value":2,"confirmed":true});assert!(c.prepare(&req).is_err());echo(&mut c,3,1);assert!(c.prepare(&json!({"kind":"privacy","value":3,"confirmed":true})).is_err());let(seq,p)=c.prepare(&req).unwrap();assert_eq!(p.len(),2);assert!(body(body(&p[0],21).unwrap(),25).is_some());assert_eq!(number(body(body(&p[1],21).unwrap(),7).unwrap(),2),Some(2));assert_eq!(c.screensaver_response(seq),None);let mut header=vec![];int(1,seq+2,&mut header);let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(21,&[],&mut rpc);c.observe(&crate::wire::envelope(2,22,&rpc));assert_eq!(c.screensaver_response(seq),None);header.clear();int(1,seq+1,&mut header);rpc.clear();bytes(1,&header,&mut rpc);bytes(21,&[],&mut rpc);c.observe(&crate::wire::envelope(3,22,&rpc));assert_eq!(c.screensaver_response(seq),Some(true));c.sent(seq,1);assert!(!c.privacy_owned);c.sent(seq,2);assert!(c.privacy_owned);assert_eq!(c.privacy_current,None);}
  #[test]fn media_end_is_single_use_per_peer_and_emits_no_lock_or_preference_setting(){let mut c=Center::default();assert!(c.begin_end_media());assert!(!c.begin_end_media());assert!(c.history.is_empty());assert_eq!(c.remote_auto_lock,None);assert!(Center::default().begin_end_media());}
@@ -876,12 +936,9 @@ pub fn input_allowed(watch:bool,event:&crate::input::InputEvent)->bool{!watch||m
 
  #[test]fn official_security_query_transitions_unknown_to_capable_without_writing(){let mut c=Center::default();let p=c.security_query();assert_eq!(body(&p,13),Some([10,3,0,1,2].as_slice()));assert!(c.history.is_empty());assert_eq!(c.remote_auto_lock,None);assert_eq!(c.privacy_support,None);echo(&mut c,3,2);metrics(&mut c,Some(0),true);assert!(c.auto_lock_supported);assert_eq!(c.remote_auto_lock,Some(false));assert_eq!(c.privacy_support,Some(2));let(seq,p)=c.prepare(&json!({"kind":"auto_lock","enabled":true,"confirmed":true})).unwrap();assert_eq!(number(body(&p[0],3).unwrap(),1),Some(19));c.sent(seq,1);assert_eq!(c.history.back().unwrap().ack,None);let query=c.security_query();assert!(body(&query,13).is_some());assert_eq!(c.remote_auto_lock,Some(false));metrics(&mut c,Some(1),true);assert_eq!(c.history.back().unwrap().ack,Some(true));}
 
- #[test]fn mac_only_allows_picture_privacy_auto_lock_and_lock_now_with_reported_capability(){let mut c=Center::default();c.set_mac_target(true);
+ #[test]fn mac_picture_privacy_and_auto_lock_still_require_reported_capability(){let mut c=Center::default();c.set_mac_target(true);
   let req=json!({"kind":"privacy","value":2,"confirmed":true});assert_eq!(c.prepare(&req).unwrap_err(),"remote_privacy_capability_required");
   assert_eq!(c.prepare(&json!({"kind":"auto_lock","enabled":true,"confirmed":true})).unwrap_err(),"remote_auto_lock_capability_required");
-  assert_eq!(c.prepare(&json!({"kind":"reboot","confirmed":true})).unwrap_err(),"mac_power_unsupported");
-  assert_eq!(c.prepare(&json!({"kind":"shutdown","confirmed":true})).unwrap_err(),"mac_power_unsupported");
-  assert_eq!(c.prepare(&json!({"kind":"host_mute","enabled":true,"confirmed":true})).unwrap_err(),"mac_desktop_only");
   echo(&mut c,3,1);metrics(&mut c,Some(0),true);assert!(c.auto_lock_supported);assert_eq!(c.privacy_support,Some(1));
   assert_eq!(c.prepare(&json!({"kind":"privacy","value":3,"confirmed":true})).unwrap_err(),"mac_privacy_screenoff_unsupported");
   let(_,p)=c.prepare(&req).unwrap();assert_eq!(p.len(),2);assert_eq!(number(body(body(&p[1],21).unwrap(),7).unwrap(),2),Some(2));
@@ -908,10 +965,34 @@ pub fn input_allowed(watch:bool,event:&crate::input::InputEvent)->bool{!watch||m
   let status=c.display_mode_status();
   assert_eq!(status["logicalWidth"],800);assert_eq!(status["logicalHeight"],1280);assert_eq!(status["width"],1600);assert_eq!(status["height"],2560);assert_eq!(status["ack"],Value::Null);
  }
- #[test] fn mac_rejects_dpi_follow_modes_and_missing_logical_dimensions(){
+ #[test] fn mac_confirmed_power_and_mute_use_the_same_wire_actions_as_windows(){
+  for mac in [false,true]{
+   let mut c=Center::default();c.set_mac_target(mac);
+   for (mut req,expected) in [
+    (json!({"kind":"reboot"}),vec![9]), (json!({"kind":"shutdown"}),vec![12]),
+    (json!({"kind":"host_mute","enabled":true}),vec![14,18]), (json!({"kind":"host_mute","enabled":false}),vec![16])
+   ]{
+    assert_eq!(c.prepare(&req).unwrap_err(),"explicit_remote_state_confirmation_required");
+    req["confirmed"]=json!(true);
+    let (_,packets)=c.prepare(&req).unwrap();
+    assert_eq!(packets.iter().map(|p|number(body(p,3).unwrap(),1).unwrap()).collect::<Vec<_>>(),expected);
+   }
+  }
+ }
+ #[test] fn mac_dpi_and_stream_fps_do_not_blend_a_windows_cursor_or_change_physical_size(){
+  let mut c=mac_center();
+  let (_,dpi)=c.set_screen_display_mode(&json!({"screenId":7,"dpiScale":150})).unwrap();
+  let (_,fps)=c.prepare(&json!({"kind":"fps","value":30,"localFpsLimit":60})).unwrap();
+  for packet in [&dpi,&fps[0]]{
+   let fields=setting(packet);
+   assert_eq!(number(&fields,crate::wire::CURSOR_CAPTURE_FIELD),None);
+   assert_eq!(number(&fields,5),Some(u64::MAX));assert_eq!(number(&fields,6),Some(u64::MAX));
+  }
+  assert_eq!(number(&setting(&dpi),9),Some(150));assert_eq!(number(&setting(&fps[0]),18),Some(30));
+ }
+ #[test] fn mac_rejects_combined_dpi_follow_modes_and_missing_logical_dimensions(){
   let mut c=mac_center();
   for (req,err) in [
-   (json!({"screenId":7,"dpiScale":150}),"mac_dpi_unsupported"),
    (json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280,"dpiScale":150}),"mac_dpi_unsupported"),
    (json!({"screenId":7,"resolutionType":2,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280}),"mac_resolution_tier_required"),
    (json!({"screenId":7,"resolutionType":3,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280}),"mac_resolution_tier_required"),

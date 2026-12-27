@@ -148,7 +148,7 @@ export function deviceCards(rows: DeviceRow[], stale: boolean, checkingEndedDevi
 }
 export function visibleDeviceCards(cards:DeviceCard[],allDevices:boolean):DeviceCard[]{return allDevices?cards:cards.filter((card:DeviceCard)=>card.category==='computer'&&!card.current);}
 export function ownedMacToolAllowed(card:DeviceCard,tool:string):boolean {
-  return card.macProtocol&&card.macTools===true&&card.connectable&&!card.current&&(tool==='terminal'||tool==='port_mapping'||tool==='files');
+  return card.macProtocol&&card.macTools===true&&card.connectable&&!card.current&&(tool==='terminal'||tool==='port_mapping'||tool==='files'||tool==='catalog');
 }
 export function selectionMatches(cards: DeviceCard[], key: string, name: string): boolean {
   return cards.some((card: DeviceCard) => card.key === key && card.name === name && card.connectable);

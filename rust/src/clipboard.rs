@@ -1,36 +1,108 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Manual, session-scoped Windows text clipboard. No OS access or payload logging.
+//! Manual, session-scoped text/rich clipboard. No OS access or payload logging.
 use serde_json::{json,Value};
 use sha2::{Digest,Sha256};
 use std::time::{Duration,Instant};
-use crate::{clipboard_protocol as text,clipboard_rich as rich,protocol::{decode_wire,WireValue}};
+use base64::{engine::general_purpose::STANDARD,Engine};
+use crate::{clipboard_protocol as text,clipboard_rich as rich,protocol::WireValue};
+pub(crate) fn decode_wire(input:&[u8])->Result<Vec<crate::protocol::WireField<'_>>,crate::protocol::WireError>{
+ crate::protocol::decode_wire_limited(input,128)
+}
+/// Legacy single-message budget kept for Windows case-10 and the old 65535-byte
+/// WebRTC reader (UTF-16 expansion plus protobuf framing).
 pub const MAX_TEXT:usize=30*1024;
+/// Hard per-transfer cap for chunked/rich negotiation. Bounds memory and reassembly.
+pub const MAX_CLIPBOARD_BYTES:usize=1024*1024;
 fn hash(s:&str)->[u8;32]{Sha256::digest(s.as_bytes()).into()}
+fn hash_tagged(tag:u8,bytes:&[u8])->[u8;32]{let mut h=Sha256::new();h.update([tag]);h.update(bytes);h.finalize().into()}
+fn content_hash(content:&rich::RichContent)->[u8;32]{
+ match content{
+  rich::RichContent::Text(value)=>hash(value),
+  rich::RichContent::Files(paths)=>hash_tagged(6,paths.join("\n").as_bytes()),
+  rich::RichContent::Html(value)=>hash_tagged(1,value.as_bytes()),
+  rich::RichContent::Rtf(value)=>hash_tagged(2,value),
+  rich::RichContent::Png(value)=>hash_tagged(3,value),
+  rich::RichContent::Jpeg(value)=>hash_tagged(4,value),
+  rich::RichContent::Tiff(value)=>hash_tagged(5,value),
+ }
+}
 fn field(data:&[u8],n:u32)->Option<&[u8]>{decode_wire(data).ok()?.into_iter().find_map(|f|match f.value{WireValue::Bytes(b)if f.number==n=>Some(b),_=>None})}
 fn number(data:&[u8],n:u32)->Option<u64>{decode_wire(data).ok()?.into_iter().find_map(|f|match f.value{WireValue::Varint(v)if f.number==n=>Some(v),_=>None})}
-fn valid(s:&str)->bool{s.len()<=MAX_TEXT&&!s.contains('\0')}
-struct Incoming {text:String,version:u64,header:Option<Vec<u8>>}
+fn valid_local(s:&str,mac:bool)->bool{!s.contains('\0')&&s.len()<=if mac{MAX_CLIPBOARD_BYTES}else{MAX_TEXT}}
+fn valid_content(content:&rich::RichContent)->bool{
+ match content{
+  rich::RichContent::Files(paths)=>!paths.is_empty()&&paths.len()<=crate::mac_desktop_files::MAX_FILES,
+  rich::RichContent::Text(value)|rich::RichContent::Html(value)=>value.len()<=MAX_CLIPBOARD_BYTES&&!value.contains('\0'),
+  rich::RichContent::Rtf(value)|rich::RichContent::Png(value)|rich::RichContent::Jpeg(value)|rich::RichContent::Tiff(value)=>
+   !value.is_empty()&&value.len()<=MAX_CLIPBOARD_BYTES,
+ }
+}
+struct Incoming {content:rich::RichContent,version:u64,header:Option<Vec<u8>>}
 pub struct Clipboard {
+ file_offers:bool,
+ #[cfg(any(test,target_env="ohos"))]
+ desktop_revocation:tokio::sync::watch::Sender<()>,
+ #[cfg(any(test,target_env="ohos"))]
+ copy_revocation:tokio::sync::watch::Sender<()>,
  #[cfg(any(test,target_env="ohos"))]
  replies:tokio::sync::watch::Sender<()>,
- revision:u64,seq:u64,window:Option<Instant>,persistent:bool,assembly:text::Assembly,rich:rich::State,incoming:Option<Incoming>,version:u64,last_sent:Option<[u8;32]>,last_applied:Option<[u8;32]>,pending:Option<(u64,[u8;32])>,sent:bool,ack:Option<bool>,received:u64,rejected:u64,remote_revision:u64}
+ mac_target:bool,revision:u64,seq:u64,window:Option<Instant>,persistent:bool,assembly:text::Assembly,rpc_assembly:text::Assembly,rich:rich::State,incoming:Option<Incoming>,version:u64,last_sent:Option<[u8;32]>,last_applied:Option<[u8;32]>,pending:Option<(u64,[u8;32])>,sent:bool,ack:Option<bool>,received:u64,rejected:u64,remote_revision:u64}
 impl Default for Clipboard {fn default()->Self{Self{
+ file_offers:false,
+ #[cfg(any(test,target_env="ohos"))]
+ desktop_revocation:tokio::sync::watch::channel(()).0,
+ #[cfg(any(test,target_env="ohos"))]
+ copy_revocation:tokio::sync::watch::channel(()).0,
  #[cfg(any(test,target_env="ohos"))]
  replies:tokio::sync::watch::channel(()).0,
- revision:0,seq:4_000_000,window:None,persistent:false,assembly:Default::default(),rich:Default::default(),incoming:None,version:0,last_sent:None,last_applied:None,pending:None,sent:false,ack:None,received:0,rejected:0,remote_revision:0}}}
+ mac_target:false,revision:0,seq:4_000_000,window:None,persistent:false,assembly:Default::default(),rpc_assembly:Default::default(),rich:Default::default(),incoming:None,version:0,last_sent:None,last_applied:None,pending:None,sent:false,ack:None,received:0,rejected:0,remote_revision:0}}}
 impl Clipboard {
  // The UI revokes synchronously, independently of the transport queue. An older
  // listen/send waiting behind a blocked transport must never repopulate the cache.
  pub fn revoke(&mut self,revision:u64)->bool {
-    if revision<=self.revision{return false;}
-    self.revision=revision;
-    self.disable();
-    true
+  if revision<=self.revision{return false;}
+  self.revision=revision;
+  self.disable();
+  true
  }
  pub fn current(&self,revision:Option<u64>)->bool {revision==Some(self.revision)}
+ pub fn bind_target(&mut self,mac:bool){
+  if self.mac_target!=mac {self.disable();self.mac_target=mac;}
+ }
+ pub fn allow_file_offers(&mut self,allowed:bool){
+  if self.file_offers&&!allowed{
+   self.invalidate_replies();
+   self.rich.clear_file_request();
+   self.invalidate_copy();
+  }
+  self.file_offers=allowed;
+  if !allowed&&self.file_version().is_some(){self.incoming=None;}
+ }
+ fn file_version(&self)->Option<u64>{
+  self.incoming.as_ref().filter(|i|matches!(i.content,rich::RichContent::Files(_))).map(|i|i.version)
+ }
+ fn invalidate_copy(&self){
+  #[cfg(any(test,target_env="ohos"))]
+  self.copy_revocation.send_replace(());
+ }
+ #[cfg(any(test,target_env="ohos"))]
+ pub fn desktop_guard(&self)->tokio::sync::watch::Receiver<()>{self.desktop_revocation.subscribe()}
+ #[cfg(any(test,target_env="ohos"))]
+ pub fn copy_guard(&self)->tokio::sync::watch::Receiver<()>{self.copy_revocation.subscribe()}
+ pub fn desktop_current(&mut self,event:&Value)->bool{
+  self.expire();
+  self.current(event["clipboardRevision"].as_u64()) &&
+   (event["desktopSource"]!="copy"||event["op"]=="cancel"||self.file_paths(event["clipboardVersion"].as_u64()).is_some())
+ }
+ pub fn file_paths(&mut self,version:Option<u64>)->Option<&[String]>{
+  self.expire();
+  let incoming=self.incoming.as_ref()?;
+  if !self.file_offers||!self.mac_target||!self.listening()||version!=Some(incoming.version){return None}
+  match &incoming.content{rich::RichContent::Files(paths)=>Some(paths),_=>None}
+ }
  fn next(&mut self)->u64{self.seq+=1;self.seq}
  fn listening(&self)->bool{self.persistent||self.window.is_some()}
- fn expire(&mut self){if !self.persistent&&self.window.is_some_and(|until|Instant::now()>=until){self.disable();}}
+ pub fn expire(&mut self){if !self.persistent&&self.window.is_some_and(|until|Instant::now()>=until){self.disable();}}
  // Each peer owns a separate sender. A watch transition, shutdown or a new
  // offer invalidates both queued blocks and a send already waiting for capacity.
  #[cfg(any(test,target_env="ohos"))]
@@ -39,37 +111,90 @@ impl Clipboard {
   #[cfg(any(test,target_env="ohos"))]
   self.replies.send_replace(());
  }
- pub fn disable(&mut self){self.invalidate_replies();self.last_sent=None;self.last_applied=None;self.window=None;self.persistent=false;self.incoming=None;self.assembly=Default::default();self.rich=Default::default();self.pending=None;self.ack=None;self.sent=false;}
- pub fn snapshot(&mut self)->Value{self.expire();json!({"manualOnly":true,"listening":self.listening(),"persistent":self.persistent,"incomingAvailable":self.incoming.is_some(),"incomingBytes":self.incoming.as_ref().map(|v|v.text.len()),"incomingVersion":self.incoming.as_ref().map(|v|v.version),"localMessageSent":self.sent,"remoteAck":self.ack,"pendingSeq":self.pending.as_ref().map(|p|p.0),"receivedTexts":self.received,"rejectedMessages":self.rejected,"remoteRevision":self.remote_revision,"windowsCompatibility":"offline_protocol_only","maxTextBytes":MAX_TEXT})}
+ pub fn disable(&mut self){
+  self.invalidate_copy();
+  #[cfg(any(test,target_env="ohos"))]
+  self.desktop_revocation.send_replace(());
+  self.invalidate_replies();self.last_sent=None;self.last_applied=None;self.window=None;self.persistent=false;self.incoming=None;self.assembly=Default::default();self.rpc_assembly=Default::default();self.rich=Default::default();self.pending=None;self.ack=None;self.sent=false;}
+ pub fn snapshot(&mut self)->Value{self.expire();json!({"manualOnly":true,"listening":self.listening(),"persistent":self.persistent,"receiving":self.assembly.receiving()||self.rpc_assembly.receiving()||self.rich.receiving(),"incomingAvailable":self.incoming.is_some(),"incomingBytes":self.incoming.as_ref().map(|v|v.content.bytes_len()),"incomingFormat":self.incoming.as_ref().map(|v|v.content.format()),"incomingVersion":self.incoming.as_ref().map(|v|v.version),"localMessageSent":self.sent,"remoteAck":self.ack,"pendingSeq":self.pending.as_ref().map(|p|p.0),"receivedTexts":self.received,"rejectedMessages":self.rejected,"remoteRevision":self.remote_revision,"windowsCompatibility":"offline_protocol_only","maxTextBytes":MAX_TEXT,"maxClipboardBytes":MAX_CLIPBOARD_BYTES})}
  #[cfg(test)]
  pub fn command(&mut self,v:&Value)->Result<(Value,Vec<(usize,Vec<u8>)>),&'static str>{
-    self.command_for_target(v,false)
+    self.command_for_target(v,self.mac_target)
  }
  // All senders (manual, automatic and paste proxy) use the bound peer.
  pub fn command_for_target(&mut self,v:&Value,mac:bool)->Result<(Value,Vec<(usize,Vec<u8>)>),&'static str>{self.expire();let mut out=vec![];
+  self.bind_target(mac);
+  let previous=self.file_version();
+  if v["action"]=="status" {
+   if let Some(ask)=self.expire_incoming(){out.push((1,ask));}
+  }
   let response=match v["action"].as_str(){
    // Extending a live window must preserve pending text, rich blocks and versions.
    Some("listen")=>{if v["persistent"].as_bool()==Some(true){self.persistent=true;self.window=None;}else if !self.persistent{self.window=Some(Instant::now()+Duration::from_secs(60));}out.push((0,crate::wire::echo_request_with_clipboard(1,true)));self.snapshot()},
    Some("disable")=>{self.disable();out.push((0,crate::wire::echo_request_with_clipboard(1,false)));self.snapshot()},
-   Some("send")=>{let s=v["text"].as_str().filter(|s|valid(s)).ok_or("clipboard_text_invalid_or_over_30kib")?;let h=hash(s);if v["force"]!=true&&(self.last_sent==Some(h)||self.last_applied==Some(h)){json!({"deduplicated":true,"sent":false})}else{self.invalidate_replies();let id=self.next();let rich_offer=mac;self.pending=Some((id,h));self.sent=false;self.ack=None;self.window=Some(Instant::now()+Duration::from_secs(60));out.push((0,crate::wire::echo_request_with_clipboard(1,true)));if rich_offer{let offer=self.rich.offer_any_host(id,s.to_owned())?;out.push((1,crate::wire::envelope(id,21,&offer)));}else{out.push((1,crate::wire::envelope(id,21,&text::text_request(id,s))));}json!({"seq":id,"sent":false,"remoteAck":null,"queuedMessages":out.len(),"textBytes":s.len(),"richOffer":rich_offer})}},
-   Some("peek")=>{if let Some(i)=&self.incoming{json!({"version":i.version,"text":i.text,"textBytes":i.text.len()})}else{json!({"error":"no_remote_clipboard_text"})}},
-   Some("applied")=>{let version=v["version"].as_u64().ok_or("clipboard_version_required")?;if !self.incoming.as_ref().is_some_and(|i|i.version==version){return Err("stale_clipboard_version")};let i=self.incoming.take().unwrap();self.last_sent=None;self.pending=None;self.last_applied=Some(hash(&i.text));if let Some(header)=i.header{let seq=self.next();out.push((1,crate::wire::envelope(seq,22,&text::text_response(&header))));}json!({"localPasteboardApplied":true,"version":version,"remoteAckSent":false})},
-   Some("status")=>self.snapshot(),_=>return Err("invalid_clipboard_action")
-  };Ok((response,out))
- }
- pub fn mark_sent(&mut self,seq:u64,sent:bool){if let Some((id,h))=self.pending{if id==seq{self.sent=sent;if sent{self.last_applied=None;self.incoming=None;self.last_sent=Some(h)}}}}
- fn receive_inner(&mut self,data:&[u8])->Result<Vec<Vec<u8>>,&'static str>{
-  if data.len()>MAX_TEXT*2+1024{return Err("clipboard_message_too_large")};let fields=decode_wire(data).map_err(|_|"clipboard_invalid_envelope")?;let mut replies=vec![];let mut remote_change=false;
-  for f in fields{let WireValue::Bytes(payload)=f.value else{continue};let mut incoming=None;let mut header=None;
-   match f.number {
-    17=>{remote_change=true;incoming=self.assembly.accept(payload)?;},
-    21=>{remote_change=true;let mut next=self.seq;let result=self.rich.request(payload,&mut||{next+=1;next})?;self.seq=next;incoming=result.text;for(kind,body)in result.messages{let id=self.next();replies.push(crate::wire::envelope(id,kind,&body));}if let Some((h,s))=text::read_text_request(payload)?{incoming=Some(s);header=Some(h);}},
-    22=>{remote_change=true;if let Some((seq,_))=self.pending{if field(payload,1).and_then(|h|number(h,1))==Some(seq){if let Some(status)=field(payload,6){if let Some(err)=number(status,1){self.ack=Some(err==1);}}}}if let Some(s)=self.rich.response(payload)?{incoming=Some(s)}},_=>{}
+   Some("send")=>{let s=v["text"].as_str().filter(|s|valid_local(s,mac)).ok_or("clipboard_text_invalid_or_over_limit")?;let h=hash(s);if v["force"]!=true&&(self.last_sent==Some(h)||self.last_applied==Some(h)){json!({"deduplicated":true,"sent":false})}else{self.invalidate_replies();let id=self.next();let rich_offer=mac;self.pending=Some((id,h));self.sent=false;self.ack=None;self.window=Some(Instant::now()+Duration::from_secs(60));out.push((0,crate::wire::echo_request_with_clipboard(1,true)));if rich_offer{let offer=self.rich.offer_any_host(id,s.to_owned())?;out.push((1,crate::wire::envelope(id,21,&offer)));}else{out.push((1,crate::wire::envelope(id,21,&text::text_request(id,s))));}json!({"seq":id,"sent":false,"remoteAck":null,"queuedMessages":out.len(),"textBytes":s.len(),"richOffer":rich_offer})}},
+   Some("peek")=>{if let Some(i)=&self.incoming{let mut out=json!({"version":i.version,"hasFallback":self.rich.has_fallback(),"textBytes":i.content.bytes_len(),"format":i.content.format()});match &i.content{
+     rich::RichContent::Text(value)=>{out["text"]=json!(value);}
+     rich::RichContent::Files(paths)=>{out["paths"]=json!(paths);}
+     rich::RichContent::Html(value)=>{out["text"]=json!("");out["html"]=json!(value);}
+     rich::RichContent::Rtf(value)|rich::RichContent::Png(value)|rich::RichContent::Jpeg(value)|rich::RichContent::Tiff(value)=>{
+      out["text"]=json!("");out["dataBase64"]=json!(STANDARD.encode(value));}
+    }out}else{json!({"error":"no_remote_clipboard_text"})}},
+   Some("fallback")=>{
+    let version=v["version"].as_u64().ok_or("clipboard_version_required")?;
+    if !self.incoming.as_ref().is_some_and(|i|i.version==version&&!matches!(i.content,rich::RichContent::Text(_))){
+     return Err("stale_clipboard_version")
+    }
+    self.incoming=None;
+    let seq=&mut self.seq;
+    if let Some(ask)=self.rich.fallback(&mut ||{*seq+=1;*seq}){
+     out.push((1,crate::wire::envelope(self.next(),21,&ask)));
+    }
+    json!({"fallbackRequested":!out.is_empty()})
    }
-   if let Some(s)=incoming{if !valid(&s){return Err("clipboard_invalid_text")};if s.is_empty()&&header.is_none(){/* Host clipboard no longer carries text (e.g. files); keep the local pasteboard. */}else if self.last_applied!=Some(hash(&s))||self.incoming.is_some(){self.last_sent=None;self.pending=None;self.version+=1;self.incoming=Some(Incoming{text:s,version:self.version,header});self.received+=1;}}
+   Some("applied")=>{let version=v["version"].as_u64().ok_or("clipboard_version_required")?;if !self.incoming.as_ref().is_some_and(|i|i.version==version){return Err("stale_clipboard_version")};let i=self.incoming.take().unwrap();self.last_sent=None;self.pending=None;self.last_applied=Some(content_hash(&i.content));if let Some(header)=i.header{let seq=self.next();out.push((1,crate::wire::envelope(seq,22,&text::text_response(&header))));}json!({"localPasteboardApplied":true,"version":version,"remoteAckSent":false})},
+   Some("status")=>self.snapshot(),_=>return Err("invalid_clipboard_action")
+  };
+  if previous.is_some()&&previous!=self.file_version(){self.invalidate_copy();}
+  Ok((response,out))
+ }
+ pub fn mark_sent(&mut self,seq:u64,sent:bool){if let Some((id,h))=self.pending{if id==seq{self.sent=sent;if sent{if self.file_version().is_some(){self.invalidate_copy();}self.last_applied=None;self.incoming=None;self.last_sent=Some(h)}}}}
+ fn expire_incoming(&mut self)->Option<Vec<u8>> {
+  self.assembly.expire();self.rpc_assembly.expire();
+  let seq=&mut self.seq;
+  let ask=self.rich.expire(&mut ||{*seq+=1;*seq})?;
+  Some(crate::wire::envelope(self.next(),21,&ask))
+ }
+ fn receive_inner(&mut self,data:&[u8])->Result<Vec<Vec<u8>>,&'static str>{
+  if data.len()>MAX_CLIPBOARD_BYTES+4096{return Err("clipboard_message_too_large")};let fields=decode_wire(data).map_err(|_|"clipboard_invalid_envelope")?;let mut replies=vec![];let mut remote_change=false;
+  if fields.iter().filter(|f|matches!(f.number,17|21|22)).count()>1{return Err("ambiguous_clipboard_envelope");}
+  if let Some(ask)=self.expire_incoming(){replies.push(ask);}
+  for f in fields{let WireValue::Bytes(payload)=f.value else{continue};let mut incoming_content:Option<rich::RichContent>=None;let mut header=None;
+   match f.number {
+    17=>{remote_change=true;self.rich.clear_incoming();self.rpc_assembly.reject_tail();self.incoming=None;if let Some(text)=self.assembly.accept(payload)?{incoming_content=Some(rich::RichContent::Text(text));}},
+    21=>{
+     let fields=decode_wire(payload).map_err(|_|"invalid clipboard RPC")?;
+     if fields.iter().filter(|f|matches!(f.number,9|10)).count()>1{return Err("ambiguous_clipboard_rpc");}
+     let direct=field(payload,10).is_some();
+     let offer=field(payload,9).and_then(|clip|field(clip,1)).is_some();
+     if direct||offer {
+      remote_change=true;self.incoming=None;self.assembly.reject_tail();
+      if direct {self.rich.clear_incoming();}else{self.rpc_assembly.reject_tail();}
+     }
+     let mut next=self.seq;
+     let result=self.rich.request_for_target(payload,&mut||{next+=1;next},self.mac_target,self.file_offers)?;self.seq=next;if let Some(value)=result.rich{incoming_content=Some(value);}else if let Some(value)=result.text{incoming_content=Some(rich::RichContent::Text(value));}for(kind,body)in result.messages{let id=self.next();replies.push(crate::wire::envelope(id,kind,&body));}if let Some((h,s))=text::read_text_request(&mut self.rpc_assembly,payload)?{incoming_content=Some(rich::RichContent::Text(s));header=Some(h);}},
+    22=>{if let Some((seq,_))=self.pending{if field(payload,1).and_then(|h|number(h,1))==Some(seq){if let Some(status)=field(payload,6){if let Some(err)=number(status,1){self.ack=Some(err==1);}}}}let mut next=self.seq;let result=self.rich.response(payload,&mut||{next+=1;next})?;self.seq=next;for(kind,body)in result.messages{let id=self.next();replies.push(crate::wire::envelope(id,kind,&body));}if let Some(value)=result.rich{incoming_content=Some(value);}else if let Some(value)=result.text{incoming_content=Some(rich::RichContent::Text(value));}},_=>{}
+   }
+   if let Some(content)=incoming_content{remote_change=true;if (!self.file_offers&&matches!(content,rich::RichContent::Files(_)))||!valid_content(&content)||(!self.mac_target&&content.bytes_len()>MAX_TEXT){return Err("clipboard_invalid_text");}let empty_text=matches!(&content,rich::RichContent::Text(value) if value.is_empty());if empty_text&&header.is_none(){/* Host clipboard no longer carries text (e.g. files); keep the local pasteboard. */}else if matches!(content,rich::RichContent::Files(_))||self.last_applied!=Some(content_hash(&content))||self.incoming.is_some(){self.last_sent=None;self.pending=None;self.version+=1;self.incoming=Some(Incoming{content,version:self.version,header});self.received+=1;}}
   }if remote_change{self.remote_revision+=1;}Ok(replies)
  }
- pub fn receive(&mut self,data:&[u8])->Vec<Vec<u8>>{self.expire();if !self.listening(){return vec![];}match self.receive_inner(data){Ok(v)=>v,Err(_)=>{self.rejected+=1;self.incoming=None;self.assembly=Default::default();self.rich=Default::default();vec![]}}}
+ pub fn receive(&mut self,data:&[u8])->Vec<Vec<u8>>{
+  self.expire();if !self.listening(){return vec![];}
+  let previous=self.file_version();
+  let out=match self.receive_inner(data){Ok(v)=>v,Err(_)=>{self.rejected+=1;self.incoming=None;self.assembly.reject_tail();self.rpc_assembly.reject_tail();self.rich.clear_incoming();vec![]}};
+  if previous.is_some()&&previous!=self.file_version(){self.invalidate_copy();}
+  out
+ }
 }
 // Subscribe immediately after command_for_target under the same clipboard lock.
 // Poll cancellation before every packet, including when transport capacity and
@@ -94,6 +219,22 @@ where F:FnMut(usize,Vec<u8>)->Fut, Fut:std::future::Future<Output=bool> {
 }
 #[cfg(test)]mod tests{
  use super::*;
+ fn envelope_field(envelope:&[u8],n:u32)->Vec<u8>{field(envelope,n).unwrap().to_vec()}
+ fn envelope_rpc(envelope:&[u8])->Vec<u8>{envelope_field(envelope,21)}
+ #[test]
+ fn desktop_poll_expires_a_manual_file_window_without_clipboard_ui(){
+   let mut c=Clipboard::default();
+   c.command_for_target(&json!({"action":"listen"}),true).unwrap();
+   c.allow_file_offers(true);
+   c.incoming=Some(Incoming{content:rich::RichContent::Files(vec!["/Users/m/a".into()]),version:1,header:None});
+   let command=json!({"desktopSource":"copy","clipboardRevision":0,"clipboardVersion":1,"op":"status"});
+   assert!(c.desktop_current(&command));
+   let guard=c.copy_guard();
+   c.window=Some(Instant::now()-Duration::from_secs(1));
+   assert!(!c.desktop_current(&command));
+   assert!(guard.has_changed().unwrap());
+   assert!(c.incoming.is_none());
+ }
  #[test]
  fn revoke_before_first_poll_never_starts_transport(){
    let mut c=Clipboard::default();
@@ -141,7 +282,8 @@ where F:FnMut(usize,Vec<u8>)->Fut, Fut:std::future::Future<Output=bool> {
    let mut c=Clipboard::default();
    let (_,packets)=c.command_for_target(&json!({"action":"send","text":"first"}),true).unwrap();
    let mut host=rich::State::default();
-   let asked=host.request(field(&packets[1].1,21).unwrap(),&mut||42).unwrap();
+   let mut host_next=||42;
+   let asked=host.request(field(&packets[1].1,21).unwrap(),&mut host_next).unwrap();
    let ask=crate::wire::envelope(43,21,&asked.messages[1].1);
    assert_eq!(c.receive(&ask).len(),2);
    let generation=c.reply_generation();
@@ -198,23 +340,193 @@ where F:FnMut(usize,Vec<u8>)->Fut, Fut:std::future::Future<Output=bool> {
    }
  }
  #[test]fn disabled_never_collects_or_replies(){let mut c=Clipboard::default();let msg=crate::wire::envelope(1,21,&text::text_request(1,"private"));assert!(c.receive(&msg).is_empty());assert_eq!(c.snapshot()["incomingAvailable"],false);}
- #[test]fn windows_outbound_uses_only_case10_not_rich_offer(){let mut c=Clipboard::default();let(r,p)=c.command(&json!({"action":"send","text":"中文\nEnglish"})).unwrap();assert!(r["remoteAck"].is_null());assert_eq!(r["richOffer"],false);assert_eq!(p.len(),2);assert_eq!(p[1].0,1);let rpc=field(&p[1].1,21).unwrap();assert_eq!(text::read_text_request(rpc).unwrap().unwrap().1,"中文\nEnglish");assert!(field(rpc,9).is_none());c.mark_sent(r["seq"].as_u64().unwrap(),true);assert_eq!(c.snapshot()["localMessageSent"],true);assert!(c.snapshot()["remoteAck"].is_null());}
+ #[test]fn windows_outbound_uses_only_case10_not_rich_offer(){let mut c=Clipboard::default();let(r,p)=c.command(&json!({"action":"send","text":"中文\nEnglish"})).unwrap();assert!(r["remoteAck"].is_null());assert_eq!(r["richOffer"],false);assert_eq!(p.len(),2);assert_eq!(p[1].0,1);let rpc=field(&p[1].1,21).unwrap();let mut assembly=text::Assembly::default();assert_eq!(text::read_text_request(&mut assembly,rpc).unwrap().unwrap().1,"中文\nEnglish");assert!(field(rpc,9).is_none());c.mark_sent(r["seq"].as_u64().unwrap(),true);assert_eq!(c.snapshot()["localMessageSent"],true);assert!(c.snapshot()["remoteAck"].is_null());}
  #[test]
- fn bound_mac_auto_and_manual_sends_use_only_rich_text() {
-    for event in [json!({"action":"send","text":"Mac"}),json!({"action":"send","text":"Mac","force":true,"richOffer":false}),json!({"action":"send","text":"Mac","richOffer":true})] {
-        for mac in [false,true] {
-            let mut c=Clipboard::default();
-            let (reply,packets)=c.command_for_target(&event,mac).unwrap();
-            assert_eq!(reply["richOffer"],mac);
-            assert_eq!(packets.len(),2);
-            let rpc=field(&packets[1].1,21).unwrap();
-            assert_eq!(field(rpc,9).is_some(),mac);
-            assert_eq!(field(rpc,10).is_some(),!mac);
-            if mac { assert_eq!(rich::format_ids(rpc),vec![13,0]); }
-        }
-    }
+  fn bound_mac_auto_and_manual_sends_use_only_rich_text() {
+     for event in [json!({"action":"send","text":"Mac"}),json!({"action":"send","text":"Mac","force":true,"richOffer":false}),json!({"action":"send","text":"Mac","richOffer":true})] {
+         for mac in [false,true] {
+             let mut c=Clipboard::default();
+             let (reply,packets)=c.command_for_target(&event,mac).unwrap();
+             assert_eq!(reply["richOffer"],mac);
+             assert_eq!(packets.len(),2);
+             let rpc=field(&packets[1].1,21).unwrap();
+             assert_eq!(field(rpc,9).is_some(),mac);
+             assert_eq!(field(rpc,10).is_some(),!mac);
+             if mac { assert_eq!(rich::format_ids(rpc),vec![13,0]); }
+         }
+     }
+  }
+ #[test]fn mac_outbound_offers_rich_and_completes_ask(){let mut c=Clipboard::default();let(r,p)=c.command_for_target(&json!({"action":"send","text":"中文\nEnglish","richOffer":true}),true).unwrap();assert_eq!(r["richOffer"],true);assert_eq!(p.len(),2);assert_eq!(p[1].0,1);let offer_rpc=field(&p[1].1,21).unwrap();assert_eq!(rich::format_ids(offer_rpc),vec![13,0]);let mut assembly=text::Assembly::default();assert!(text::read_text_request(&mut assembly,offer_rpc).unwrap().is_none());let mut mac_host=rich::State::default();let mut hid=100;let asked=mac_host.request(offer_rpc,&mut||{hid+=1;hid}).unwrap();assert_eq!(asked.messages.len(),2);let ask_env=crate::wire::envelope(501,asked.messages[1].0,&asked.messages[1].1);let replies=c.receive(&ask_env);assert_eq!(replies.len(),2);let confirm_rpc=field(&replies[0],22).unwrap();let block_rpc=field(&replies[1],21).unwrap();let mut re_next=||900;assert!(mac_host.response(confirm_rpc,&mut re_next).unwrap().text.is_none());let mut ask_next=||901;assert_eq!(mac_host.request(block_rpc,&mut ask_next).unwrap().text.as_deref(),Some("中文\nEnglish"));}
+ #[test]fn mac_over_30kib_send_chunks_and_revoke_cancels_in_flight_blocks(){
+   let mut c=Clipboard::default();
+   let text="大文本🙂\n".repeat(12000);
+   assert!(text.len()>MAX_TEXT);
+   let (r,p)=c.command_for_target(&json!({"action":"send","text":text,"force":true}),true).unwrap();
+   assert_eq!(r["richOffer"],true);assert_eq!(r["textBytes"],text.len());assert_eq!(p.len(),2);
+   let offer_rpc=envelope_rpc(&p[1].1);assert!(field(&p[1].1,10).is_none());assert_eq!(rich::format_ids(&offer_rpc),vec![0]);
+   let mut host=rich::State::default();let mut hid=500;let asked=host.request(&offer_rpc,&mut||{hid+=1;hid}).unwrap();
+   let ask_env=crate::wire::envelope(501,21,&asked.messages[1].1);
+   let replies=c.receive(&ask_env);assert!(replies.len()>2,"expected confirm plus multiple 128KiB blocks");
+   assert!(replies.iter().all(|packet|field(packet,21).is_some()||field(packet,22).is_some()));
+   // Revocation interrupts queued/in-flight reply blocks before the first poll.
+   let generation=c.reply_generation();
+   assert!(c.revoke(1));
+   let queued:Vec<(usize,Vec<u8>)>=replies.into_iter().map(|packet|(1,packet)).collect();
+   let rt=tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+   assert_eq!(rt.block_on(send_packets(queued,generation,|_,_|async{panic!("revoked block was polled")})),0);
+   // A new listen window must not resurrect the old provider content.
+   c.command(&json!({"action":"listen"})).unwrap();
+   let stale=c.receive(&ask_env);assert_eq!(stale.len(),1);
+   // A fresh send completes the full >30KiB block round trip.
+   let (_,fresh_packets)=c.command_for_target(&json!({"action":"send","text":text,"force":true}),true).unwrap();
+   let fresh_offer=envelope_rpc(&fresh_packets[1].1);
+   let mut host=rich::State::default();
+   let mut hid=700;let asked=host.request(&fresh_offer,&mut||{hid+=1;hid}).unwrap();
+   let replies=c.receive(&crate::wire::envelope(701,21,&asked.messages[1].1));
+   let mut n=800;let mut next=||{n+=1;n};
+   let confirm=envelope_field(&replies[0],22);let confirmation=host.response(&confirm,&mut next).unwrap();assert!(confirmation.text.is_none());
+   let mut done=None;
+   for reply in replies.iter().skip(1){
+     let block=envelope_rpc(reply);let out=host.request(&block,&mut next).unwrap();if out.text.is_some(){done=out.text;}
+   }
+   assert!(done.is_some());
+   assert_eq!(done.unwrap(),text);
+   // Oversized Mac text is rejected at the hard cap.
+   assert!(c.command_for_target(&json!({"action":"send","text":"a".repeat(MAX_CLIPBOARD_BYTES+1),"force":true}),true).is_err());
  }
- #[test]fn mac_outbound_offers_rich_and_completes_ask(){let mut c=Clipboard::default();let(r,p)=c.command_for_target(&json!({"action":"send","text":"中文\nEnglish","richOffer":true}),true).unwrap();assert_eq!(r["richOffer"],true);assert_eq!(p.len(),2);assert_eq!(p[1].0,1);let offer_rpc=field(&p[1].1,21).unwrap();assert_eq!(rich::format_ids(offer_rpc),vec![13,0]);assert!(text::read_text_request(offer_rpc).unwrap().is_none());let mut mac_host=rich::State::default();let mut hid=100;let asked=mac_host.request(offer_rpc,&mut||{hid+=1;hid}).unwrap();assert_eq!(asked.messages.len(),2);let ask_env=crate::wire::envelope(501,asked.messages[1].0,&asked.messages[1].1);let replies=c.receive(&ask_env);assert_eq!(replies.len(),2);let confirm_rpc=field(&replies[0],22).unwrap();let block_rpc=field(&replies[1],21).unwrap();assert_eq!(mac_host.response(confirm_rpc).unwrap(),None);assert_eq!(mac_host.request(block_rpc,&mut||{hid+=1;hid}).unwrap().text.as_deref(),Some("中文\nEnglish"));}
+ #[test]fn incoming_mac_large_text_and_rich_content_negotiate_and_apply(){
+   for (payload,expect_format,expect_text,expect_html,expect_base64) in [
+     (rich::Payload::text("中".repeat(40000)),"text",Some("中".repeat(40000)),None,None),
+     (rich::Payload::text("fallback".into()).with_html("<b>html</b>".into()),"html",None,Some("<b>html</b>".to_string()),None),
+     (rich::Payload::text("fallback".into()).with_png(rich::PNG_HEADER.to_vec()),"png",None,None,Some(STANDARD.encode(rich::PNG_HEADER))),
+   ]{
+     let mut c=Clipboard::default();
+     c.command_for_target(&json!({"action":"listen"}),true).unwrap();
+     let mut host=rich::State::default();
+     let mut hid=1000;let offer=host.offer_any_host(900,if expect_format=="text"{"中".repeat(40000)}else{"fallback".into()}).unwrap();
+     host.set_local(payload);
+     // For rich cases craft an offer that includes the rich named format alongside plain text.
+     let offer=if expect_format=="html"||expect_format=="png"{
+       let mut list=Vec::new();
+       for (id,name) in [(7u64,if expect_format=="html"{"public.html"}else{"public.png"}),(4,"public.utf8-plain-text")]{
+         let mut format=Vec::new();
+         rich_tests_int(1,id,&mut format);rich_tests_string(2,name,&mut format);rich_tests_nested(1,&format,&mut list);
+       }
+       let mut h=Vec::new();rich_tests_int(1,901,&mut h);let mut clip=Vec::new();rich_tests_nested(1,&list,&mut clip);let mut rpc=Vec::new();rich_tests_nested(1,&h,&mut rpc);rich_tests_nested(9,&clip,&mut rpc);rpc
+     }else{offer};
+     let offer_env=crate::wire::envelope(902,21,&offer);
+     let replies=c.receive(&offer_env);assert_eq!(replies.len(),2,"format ack plus data ask");
+     let ask=envelope_rpc(&replies[1]);
+     let asked=host.request(&ask,&mut||{hid+=1;hid}).unwrap();
+     assert!(asked.messages.len()>=2);
+     let _=c.receive(&crate::wire::envelope(1099,asked.messages[0].0,&asked.messages[0].1));
+     for (index,(kind,block)) in asked.messages.iter().skip(1).enumerate(){
+       let block_env=crate::wire::envelope(1100+index as u64,*kind,block);
+       let _=c.receive(&block_env);
+     }
+     let (peek,_)=c.command(&json!({"action":"peek"})).unwrap();
+     assert_eq!(peek["format"],expect_format);
+     assert!(peek["textBytes"].as_u64().unwrap()>0);
+     if let Some(text)=expect_text{assert_eq!(peek["text"],text);}else{assert_eq!(peek["text"],"");}
+     if let Some(html)=expect_html{assert_eq!(peek["html"],html);}
+     if let Some(base64)=expect_base64{assert_eq!(peek["dataBase64"],base64);}
+     let (applied,replies)=c.command(&json!({"action":"applied","version":peek["version"]})).unwrap();
+     assert_eq!(applied["localPasteboardApplied"],true);assert!(replies.is_empty());
+     assert_eq!(c.snapshot()["incomingAvailable"],false);
+   }
+ }
+ // Small protobuf helpers for the rich test offer above (no production API exposure).
+ fn rich_tests_int(field:u32,value:u64,out:&mut Vec<u8>){text::varint(u64::from(field)<<3,out);text::varint(value,out);}
+ fn rich_tests_string(field:u32,value:&str,out:&mut Vec<u8>){text::nested(field,value.as_bytes(),out);}
+ fn rich_tests_nested(field:u32,payload:&[u8],out:&mut Vec<u8>){text::nested(field,payload,out);}
+ #[test]
+ fn local_rich_decode_failure_requests_plain_once_and_only_for_the_live_version(){
+   let mut c=Clipboard::default();
+   c.command_for_target(&json!({"action":"listen"}),true).unwrap();
+   let mut list=vec![];
+   for (id,name) in [(7,"public.png"),(0,"public.utf8-plain-text")] {
+    let mut f=vec![];rich_tests_int(1,id,&mut f);rich_tests_string(2,name,&mut f);text::nested(1,&f,&mut list);
+   }
+   let mut clip=vec![];text::nested(1,&list,&mut clip);
+   let mut rpc=vec![];text::nested(1,&[8,1],&mut rpc);text::nested(9,&clip,&mut rpc);
+   let mut provider=rich::State::default();
+   provider.set_local(rich::Payload::text("plain".to_string()).with_png(rich::PNG_HEADER.to_vec()));
+   let mut ask=c.receive(&crate::wire::envelope(1,21,&rpc)).pop().unwrap();
+   let mut id=20;
+   for format in ["png","text"] {
+    assert_eq!(c.snapshot()["receiving"],true);
+    let sent=provider.request(&envelope_rpc(&ask),&mut||{id+=1;id}).unwrap();
+    for (kind,msg) in sent.messages{c.receive(&crate::wire::envelope(2,kind,&msg));}
+    let peek=c.command(&json!({"action":"peek"})).unwrap().0;
+    assert_eq!(peek["format"],format);
+    let fallback=json!({"action":"fallback","version":peek["version"]});
+    if format=="png"{
+     assert_eq!(peek["hasFallback"],true);
+     assert!(c.command(&json!({"action":"fallback","version":0})).is_err());
+     let (_,packets)=c.command(&fallback).unwrap();
+     assert_eq!(packets.len(),1);ask=packets[0].1.clone();
+    }else{assert_eq!(peek["text"],"plain");}
+    assert!(c.command(&fallback).is_err());
+   }
+ }
+ #[test]fn incoming_chunked_case10_over_30kib_reassembles_and_caps_are_enforced(){
+   let mut c=Clipboard::default();c.command_for_target(&json!({"action":"listen"}),true).unwrap();
+   let text="分块🙂\n".repeat(6000);assert!(text.len()>MAX_TEXT);
+   let parts=text::chunks(&text).unwrap();assert!(parts.len()>1);
+   for (index,part) in parts.iter().enumerate(){
+     let rpc=text::text_chunk_request(300+index as u64,part,index+1<parts.len());
+     let env=crate::wire::envelope(400+index as u64,21,&rpc);
+     c.receive(&env);
+   }
+   let (peek,_)=c.command(&json!({"action":"peek"})).unwrap();
+   assert_eq!(peek["text"],text);assert_eq!(peek["format"],"text");
+   // A fresh chunked transfer that would exceed the hard cap is rejected and clears incoming.
+   let part="a".repeat(8192);
+   let count=MAX_CLIPBOARD_BYTES/8192+1;
+   for index in 0..count{
+     let rpc=text::text_chunk_request(500+index as u64,&part,index+1<count);
+     let env=crate::wire::envelope(600+index as u64,21,&rpc);
+     c.receive(&env);
+   }
+   assert_eq!(c.snapshot()["incomingAvailable"],false);
+   assert!(c.snapshot()["rejectedMessages"].as_u64().unwrap()>=1);
+ }
+ #[test]
+ fn windows_receive_stays_legacy_and_one_envelope_cannot_amplify_replies(){
+   let mut c=Clipboard::default();
+   c.command(&json!({"action":"listen"})).unwrap();
+   for n in [MAX_TEXT,MAX_TEXT+1]{
+    let rpc=text::text_request(1,&"a".repeat(n));
+    c.receive(&crate::wire::envelope(1,21,&rpc));
+    assert_eq!(c.snapshot()["incomingAvailable"],n==MAX_TEXT);
+   }
+   let mut msg=crate::wire::envelope(1,21,&text::text_request(1,"one"));
+   msg.extend(crate::wire::envelope(2,21,&text::text_request(2,"two")));
+   assert!(c.receive(&msg).is_empty());
+   assert_eq!(c.snapshot()["incomingAvailable"],false);
+   assert!(decode_wire(&[8,0].repeat(129)).is_err());
+ }
+ #[tokio::test]
+ async fn revoke_during_a_large_reply_stops_mid_block_and_all_later_blocks(){
+   let mut c=Clipboard::default();
+   let (_,packets)=c.command_for_target(&json!({"action":"send","text":"a".repeat(MAX_CLIPBOARD_BYTES)}),true).unwrap();
+   let mut host=rich::State::default();
+   let ask=host.request(&envelope_rpc(&packets[1].1),&mut||8).unwrap();
+   let replies=c.receive(&crate::wire::envelope(1,21,&ask.messages[1].1));
+   assert_eq!(replies.len(),9);
+   let generation=c.reply_generation();
+   let blocked=tokio::sync::Notify::new();
+   let resume=tokio::sync::Notify::new();
+   let attempts=std::cell::Cell::new(0);
+   let sending=send_packets(replies.into_iter().map(|v|(1,v)).collect(),generation,|_,_|async{
+    attempts.set(attempts.get()+1);
+    if attempts.get()==4 {blocked.notify_one();resume.notified().await;}
+    true
+   });
+   let revoke=async{blocked.notified().await;assert!(c.revoke(1));resume.notify_one();};
+   let (sent,())=tokio::join!(sending,revoke);
+   assert_eq!(sent,3);assert_eq!(attempts.get(),4);
+ }
  #[test]fn incoming_ack_waits_for_native_pasteboard_commit(){let mut c=Clipboard::default();c.command(&json!({"action":"listen"})).unwrap();let msg=crate::wire::envelope(1,21,&text::text_request(88,"多行\ntext"));assert!(c.receive(&msg).is_empty());let (peek,_)=c.command(&json!({"action":"peek"})).unwrap();assert_eq!(peek["text"],"多行\ntext");assert!(c.command(&json!({"action":"applied","version":0})).is_err());let (_,replies)=c.command(&json!({"action":"applied","version":peek["version"]})).unwrap();assert_eq!(replies.len(),1);assert_eq!(c.snapshot()["incomingAvailable"],false);assert!(c.receive(&msg).is_empty());}
  #[test]fn no_payload_in_status_and_no_echo_loop(){let mut c=Clipboard::default();c.command(&json!({"action":"listen"})).unwrap();let msg=crate::wire::envelope(1,21,&text::text_request(1,"sensitive-value"));c.receive(&msg);assert!(!c.snapshot().to_string().contains("sensitive-value"));let(peek,_)=c.command(&json!({"action":"peek"})).unwrap();c.command(&json!({"action":"applied","version":peek["version"]})).unwrap();let(r,p)=c.command(&json!({"action":"send","text":"sensitive-value"})).unwrap();assert_eq!(r["deduplicated"],true);assert!(p.is_empty());}
   #[test]fn utf8_byte_limit_nul_and_window_expiry(){let mut c=Clipboard::default();assert!(c.command(&json!({"action":"send","text":"中".repeat(MAX_TEXT/3+1)})).is_err());assert!(c.command(&json!({"action":"send","text":"a\0b"})).is_err());c.command(&json!({"action":"listen"})).unwrap();c.window=Some(Instant::now()-Duration::from_secs(1));assert_eq!(c.snapshot()["listening"],false);}

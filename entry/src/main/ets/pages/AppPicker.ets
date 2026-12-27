@@ -1,7 +1,7 @@
 import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { preferences } from '@kit.ArkData';
 import { session } from './SessionClient';
-import { APP_STORE, PinnedApp, readPinnedApps, saveApps, scanApps, readAppIcon, delay } from './AppCatalog';
+import { APP_STORE, PinnedApp, readPinnedApps, saveApps, scanApps, catalogFailure, readAppIcon, delay } from './AppCatalog';
 import { UiColor, UiFont, UiPageHeader } from './UiFoundation';
 import { activeDataOwner } from './AccountDataScope';
 interface PickerRoute {deviceKey:string;deviceName:string;}
@@ -49,12 +49,13 @@ struct AppPicker {
       if(!this.valid()){return;}
       this.apps=rows.sort((a:PinnedApp,b:PinnedApp)=>a.name.localeCompare(b.name));
       this.loaded=true;this.message=this.apps.length?'':'电脑没有返回可添加的应用';
-    }catch(_){if(this.alive){this.message='未取得应用列表，请检查电脑连接后重试';}}
+    }catch(error){if(this.alive){this.message=session.macTarget?catalogFailure(error as Error):'未取得应用列表，请检查电脑连接后重试';}}
   }
   private async icon(id:string):Promise<void>{
     if(this.attempted.has(id)){return;}this.attempted.add(id);this.pendingIcons.push(id);
     if(this.loadingIcons){return;}this.loadingIcons=true;
-    try{while(this.pendingIcons.length&&this.valid()){const next=this.pendingIcons.shift()!;const src=await readAppIcon(next,()=>this.valid());if(src&&this.valid()){const map=new Map(this.images);map.set(next,src);this.images=map;}}}
+    try{while(this.pendingIcons.length&&this.valid()){const next=this.pendingIcons.shift()!;const src=await readAppIcon(next,()=>this.valid());if(src&&this.valid()){const map=new Map(this.images);map.set(next,src);this.images=map;}else if(session.macTarget&&this.valid()){this.message='部分图标未返回，可以按名称选择应用。';}}}
+    catch(_){if(this.valid()){this.message='图标读取失败，可以按名称选择应用。';}}
     finally{this.loadingIcons=false;}
   }
   private toggle(id:string):void{this.checked=this.checked.includes(id)?this.checked.filter((s:string)=>s!==id):[...this.checked,id];}

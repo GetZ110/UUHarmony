@@ -6,7 +6,8 @@ interface DecoderCaps {available?:boolean;hardware?:boolean;supports720p?:boolea
 export interface DecoderSample {nowMs:number;lastFrameMs:number;decoded:number;rendered:number;received?:number;running:boolean;width?:number;height?:number;renderedEpoch?:number;videoEpoch?:number;renderSlot?:number;generation?:number;codec?:number;queueMs?:number;rtpQueueMs?:number;decoderMs?:number;arrivalToRenderMs?:number;discarded?:number;}
 interface SettingRecord {seq:number;request:SettingRequest;sentMessages:number;totalMessages:number;sent:boolean;remoteAck:boolean|null;ackSupported:boolean;}
 interface RemoteReport {fps?:number;fpsLiteral?:number;quality?:number;width?:number;height?:number;customBps?:number;}
-interface CenterReport {remoteAutoLock?:boolean|null;autoLockSupported?:boolean;remoteLocked?:boolean|null;autoUnlockSupported?:boolean|null;privacyError?:string|null;privacyReplyError?:number|null;privacySaverError?:number|null;privacySupport?:number;privacyCurrent?:number;privacyOwned?:boolean;settings:SettingRecord[];reported:RemoteReport;syncCount:number;remoteMaxFps:number|null;remoteCapWidth:number|null;remoteCapHeight:number|null;initialFps?:number;localSessionFpsLimit:number;lastCaptureSent?:Object|null;}
+interface MacUnlockReport {failureReason?:string;attemptCount?:number;blockReason?:string;failureCount?:number;pending?:boolean;lastFailure?:boolean;}
+interface CenterReport {macUnlock?:MacUnlockReport;remoteAutoLock?:boolean|null;autoLockSupported?:boolean;remoteLocked?:boolean|null;autoUnlockSupported?:boolean|null;privacyError?:string|null;privacyReplyError?:number|null;privacySaverError?:number|null;privacySupport?:number;privacyCurrent?:number;privacyOwned?:boolean;settings:SettingRecord[];reported:RemoteReport;syncCount:number;remoteMaxFps:number|null;remoteCapWidth:number|null;remoteCapHeight:number|null;initialFps?:number;localSessionFpsLimit:number;lastCaptureSent?:Object|null;}
 interface LossSample {expected:number;receivedUnique:number;lostEstimate:number;lossPercent:number|null;method:string;}
 export interface ConnectionInfo {method?:string|null;protocol?:string|null;}
 interface LinkSample {bytesIn?:number|null;bytesOut?:number|null;nack?:number|null;pli?:number|null;}
@@ -22,7 +23,9 @@ export class ControlRow {
   constructor(kind:string,label:string){this.kind=kind;this.label=label;}
 }
 export class ControlView {
-  autoLockRejected:boolean=false;autoLockKnown:boolean=false;remoteAutoLock:boolean=false;autoLockSupported:boolean=false;remoteLockKnown:boolean=false;remoteLocked:boolean=false;unlockCapabilityKnown:boolean=false;autoUnlockSupported:boolean=false;
+  reportRevision:number=0;
+  reportAction:number=0;
+  autoLockRejected:boolean=false;autoLockKnown:boolean=false;remoteAutoLock:boolean=false;autoLockSupported:boolean=false;remoteLockKnown:boolean=false;remoteLocked:boolean=false;unlockCapabilityKnown:boolean=false;autoUnlockSupported:boolean=false;macUnlockFailureReason:string='';macUnlockAttempts:number=0;macUnlockBlockReason:string='';macUnlockFailureCount:number=0;macUnlockLastFailure:boolean=false;
   privacyError:string='';privacyErrorCode:number=0;
   privacySupport:number=0;privacyCurrent:number=0;privacyOwned:boolean=false;
   actualVideo:string='等待远端画面';
@@ -103,6 +106,11 @@ export class ControlCenter {
       if(v.received!==undefined&&prior.received!==undefined&&v.received>=prior.received){receivedFps=(v.received-prior.received)*1000/dt;}
     }
     this.last=p;this.lastVideo=v;this.view.lastInputSent=p.inputSent;this.view.settingsCount=p.center.settings.length;
+    const report=p.display?.reportError;
+    if(report?.revision&&report.errorCode){
+      this.view.reportRevision=report.revision;
+      this.view.reportAction=report.action||0;
+    }
     if(!keepDisplay){this.view.display=p.display;this.view.displayText=displayStatus(p.display);}
     const frame=v.rendered>0;
     const size=frame&&(v.width||0)>0&&(v.height||0)>0?`${v.width} × ${v.height}`:'未知';
@@ -126,7 +134,7 @@ export class ControlCenter {
       `解码 ${metric(frame?v.decoderMs:undefined,' ms')} · 帧到达后送显 ${metric(frame?v.arrivalToRenderMs:undefined,' ms')} · 解码队列丢弃 ${metric(frame?v.discarded:undefined)}`,
       `输入已发 ${p.inputSent} · 本机排队 ${metric(p.inputQueueMs,' ms')} · 合并移动 ${metric(p.coalescedPointer)}`
     ].join('\n');
-    this.view.privacyError=c.privacyError||'';this.view.privacyErrorCode=c.privacyReplyError||c.privacySaverError||0;this.view.autoLockKnown=typeof c.remoteAutoLock==='boolean';this.view.remoteAutoLock=c.remoteAutoLock===true;this.view.autoLockSupported=!!c.autoLockSupported;this.view.remoteLockKnown=typeof c.remoteLocked==='boolean';this.view.remoteLocked=c.remoteLocked===true;this.view.unlockCapabilityKnown=typeof c.autoUnlockSupported==='boolean';this.view.autoUnlockSupported=c.autoUnlockSupported===true;this.view.privacySupport=c.privacySupport||0;this.view.privacyCurrent=c.privacyCurrent||0;this.view.privacyOwned=!!c.privacyOwned;this.view.maxFps=selectableFps(c.localSessionFpsLimit,c.remoteMaxFps??null);
+    this.view.privacyError=c.privacyError||'';this.view.privacyErrorCode=c.privacyReplyError||c.privacySaverError||0;this.view.autoLockKnown=typeof c.remoteAutoLock==='boolean';this.view.remoteAutoLock=c.remoteAutoLock===true;this.view.autoLockSupported=!!c.autoLockSupported;this.view.remoteLockKnown=typeof c.remoteLocked==='boolean';this.view.remoteLocked=c.remoteLocked===true;this.view.unlockCapabilityKnown=typeof c.autoUnlockSupported==='boolean';this.view.autoUnlockSupported=c.autoUnlockSupported===true;this.view.macUnlockFailureReason=c.macUnlock?.failureReason||'';this.view.macUnlockAttempts=c.macUnlock?.attemptCount||0;this.view.macUnlockBlockReason=c.macUnlock?.blockReason||'';this.view.macUnlockFailureCount=c.macUnlock?.failureCount||0;this.view.macUnlockLastFailure=c.macUnlock?.lastFailure===true;this.view.privacySupport=c.privacySupport||0;this.view.privacyCurrent=c.privacyCurrent||0;this.view.privacyOwned=!!c.privacyOwned;this.view.maxFps=selectableFps(c.localSessionFpsLimit,c.remoteMaxFps??null);
     this.updateCapability();
     for(const row of this.view.rows){const record=c.settings.find((s:SettingRecord)=>s.seq===row.seq);if(record){row.send=record.sent?'已发送 '+record.sentMessages+'/'+record.totalMessages:'部分或未发送 '+record.sentMessages+'/'+record.totalMessages;row.ack=record.remoteAck===true?(row.kind==='privacy'?'电脑已确认防窥状态':row.kind==='auto_lock'?'电脑已回报相同设置':'远端ACK通过'):record.remoteAck===false?(row.kind==='auto_lock'?'电脑仍回报不同设置':'远端拒绝'):record.ackSupported?'未收到远端确认':'协议无对应ACK';}
       if(row.kind==='auto_lock'){if(record){this.view.autoLockRejected=record.sent&&record.remoteAck===false;}row.reported=this.view.autoLockKnown?'电脑报告：'+(this.view.remoteAutoLock?'开启':'关闭'):'尚未收到电脑的自动锁屏状态';}
@@ -138,7 +146,7 @@ export class ControlCenter {
 export const center:ControlCenter=new ControlCenter();
 // Create a fresh ArkUI-observable snapshot; shared model objects are never bound directly.
 export function snapshotView(value:ControlView):ControlView {
-  const out=new ControlView();out.privacyError=value.privacyError;out.privacyErrorCode=value.privacyErrorCode;out.autoLockRejected=value.autoLockRejected;out.autoLockKnown=value.autoLockKnown;out.remoteAutoLock=value.remoteAutoLock;out.autoLockSupported=value.autoLockSupported;out.remoteLockKnown=value.remoteLockKnown;out.remoteLocked=value.remoteLocked;out.unlockCapabilityKnown=value.unlockCapabilityKnown;out.autoUnlockSupported=value.autoUnlockSupported;out.actualVideo=value.actualVideo;out.fpsStatus=value.fpsStatus;out.privacySupport=value.privacySupport;out.privacyCurrent=value.privacyCurrent;out.privacyOwned=value.privacyOwned;out.sessionReset=value.sessionReset;out.watch=value.watch;out.watchStatus=value.watchStatus;out.network=value.network;out.capability=value.capability;out.maxFps=value.maxFps;out.supports720p=value.supports720p;out.supports1080p=value.supports1080p;out.lastInputSent=value.lastInputSent;out.settingsCount=value.settingsCount;
+  const out=new ControlView();out.reportRevision=value.reportRevision;out.reportAction=value.reportAction;out.privacyError=value.privacyError;out.privacyErrorCode=value.privacyErrorCode;out.autoLockRejected=value.autoLockRejected;out.autoLockKnown=value.autoLockKnown;out.remoteAutoLock=value.remoteAutoLock;out.autoLockSupported=value.autoLockSupported;out.remoteLockKnown=value.remoteLockKnown;out.remoteLocked=value.remoteLocked;out.unlockCapabilityKnown=value.unlockCapabilityKnown;out.autoUnlockSupported=value.autoUnlockSupported;out.macUnlockFailureReason=value.macUnlockFailureReason;out.macUnlockAttempts=value.macUnlockAttempts;out.macUnlockBlockReason=value.macUnlockBlockReason;out.macUnlockFailureCount=value.macUnlockFailureCount;out.macUnlockLastFailure=value.macUnlockLastFailure;out.actualVideo=value.actualVideo;out.fpsStatus=value.fpsStatus;out.privacySupport=value.privacySupport;out.privacyCurrent=value.privacyCurrent;out.privacyOwned=value.privacyOwned;out.sessionReset=value.sessionReset;out.watch=value.watch;out.watchStatus=value.watchStatus;out.network=value.network;out.capability=value.capability;out.maxFps=value.maxFps;out.supports720p=value.supports720p;out.supports1080p=value.supports1080p;out.lastInputSent=value.lastInputSent;out.settingsCount=value.settingsCount;
   out.display=value.display;out.displayText=value.displayText;
   out.connectionMethod=value.connectionMethod;out.transportProtocol=value.transportProtocol;
   out.rows=[];for(const row of value.rows){const r=new ControlRow(row.kind,row.label);r.local=row.local;r.send=row.send;r.ack=row.ack;r.reported=row.reported;r.seq=row.seq;out.rows.push(r);}return out;

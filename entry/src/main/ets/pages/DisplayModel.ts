@@ -7,8 +7,9 @@ export interface FollowLocalEvaluation {supported:boolean;reason?:string;width?:
 export interface DisplayModeRequestPayload {screenId:number;resolutionType?:number|null;width?:number|null;height?:number|null;logicalWidth?:number|null;logicalHeight?:number|null;dpiScale?:number|null;}
 export interface DisplayModeStatus {seq?:number|null;screenId?:number|null;resolutionType?:number|null;width?:number|null;height?:number|null;logicalWidth?:number|null;logicalHeight?:number|null;dpiScale?:number|null;ack?:boolean|null;errorCodes?:number[];syncConfirmed?:Object|null;}
 export interface ScreenFallback {screenId:number;requestedScreen?:number|null;reason?:string|null;}
+export interface VirtualDisplayState {state:string;create?:boolean;seq?:number|null;screenId?:number|null;width?:number|null;height?:number|null;pending:boolean;error?:string|null;errorCode?:number|null;addedIds?:number[];removedIds?:number[];}
 export interface PrivacyState {supported:boolean;reportedMode?:string;actualState?:string;error?:string;blocker:string;}
-export interface DisplayReportError {action:number|null;errorCode:number|null;typeValue:number|null;}
+export interface DisplayReportError {revision?:number;action:number|null;errorCode:number|null;typeValue:number|null;}
 export interface CaptureConfigResponse {requestSeq:number|null;configFlag:number|null;errorCode:number|null;}
 export interface SuperScreenState {state:string;enter?:boolean|null;seq?:number|null;errorCode?:number|null;error?:string|null;}
 export interface DisplayState {
@@ -18,7 +19,7 @@ export interface DisplayState {
   changeKind?:string|null;displayEpoch:number;displayPending:boolean;inputBlocked:boolean;
   reportError?:DisplayReportError|null;captureConfigResponse?:CaptureConfigResponse|null;
   videoFrameObserved:boolean;resolutionMatched:boolean;streamFrameCompatible?:boolean;streamWithinBudget?:boolean|null;streamFrameReceived?:boolean;displayError?:string|null;screenBlocker:string;privacy:PrivacyState;error?:string;
-  superScreenActive?:boolean;superScreen?:SuperScreenState|null;displayMode?:DisplayModeStatus|null;screenFallback?:ScreenFallback|null;
+  superScreenActive?:boolean;superScreen?:SuperScreenState|null;displayMode?:DisplayModeStatus|null;screenFallback?:ScreenFallback|null;virtualDisplay?:VirtualDisplayState|null;
 }
 export function currentFrameReady(rendered:number,renderedEpoch:number|undefined,videoEpoch:number|undefined,displayEpoch:number,width:number,height:number,blocked:boolean):boolean {
   return rendered>0&&renderedEpoch!==undefined&&renderedEpoch===displayEpoch&&videoEpoch===displayEpoch&&width>0&&height>0&&!blocked;
@@ -27,9 +28,45 @@ export function isPhysicalScreen(screen:ScreenRow|undefined|null):boolean {
   return !!screen&&screen.screenType===0;
 }
 export function isMacSupportedScreen(screen:ScreenRow|undefined|null):boolean {
-  return !!screen&&(screen.screenType===0||screen.screenType===1);
+  return !!screen&&(screen.screenType===0||screen.screenType===1||screen.screenType===2);
 }
-export const MAC_VIRTUAL_SCREEN_HINT:string='Mac 仅支持普通虚拟屏，最高 4K60 无 HDR';
+export const MAC_VIRTUAL_SCREEN_HINT:string='Mac 普通虚拟屏（上限 4K60 无 HDR）';
+export const MAC_VIRTUAL_MAX_COUNT:number=4;
+export function macVirtualScreens(state:DisplayState|undefined):ScreenRow[] {
+  return (state?.screens||[]).filter((s:ScreenRow)=>s.screenType===1);
+}
+export function macOrdinaryVirtualScreen(screen:ScreenRow|undefined|null):boolean {
+  return !!screen&&screen.screenType===1;
+}
+export function virtualDisplayErrorText(code:string,errorCode?:number|null):string {
+  if(code==='mac_desktop_only'||code==='active_foreground_session_required'){return '仅自有同账号的普通桌面模式可创建或删除 Mac 普通虚拟屏，协助或观看模式不可用。';}
+  if(code==='explicit_virtual_display_confirmation_required'){return '请确认后再创建或删除普通虚拟屏。';}
+  if(code==='invalid_virtual_display_action'||code==='invalid_virtual_display_size'){return '普通虚拟屏参数无效，请使用默认 1920×1080 重试。';}
+  if(code==='virtual_display_pending'){return '普通虚拟屏操作仍在处理中，请稍候。';}
+  if(code==='virtual_display_super_active'||code==='super_screen_pending'){return '请等待实验性超级屏操作完成并退出超级屏后再操作普通虚拟屏。';}
+  if(code==='display_change_in_progress'){return '正在切换显示器或分辨率，请稍候再操作普通虚拟屏。';}
+  if(code==='virtual_display_target_not_ordinary'||code==='mac_screen_unsupported'){return '只能删除普通虚拟屏（screenType=1），不能删除物理屏或超级屏。';}
+  if(code==='virtual_display_inventory_changed'){return '显示器列表已更新，请重新选择要删除的普通虚拟屏。';}
+  if(code==='virtual_display_not_found'||code==='screen_not_in_inventory'){return '未找到该普通虚拟屏，可能已被移除。';}
+  if(code==='virtual_display_limit_reached'){return '普通虚拟屏数量已达上限（4 块）。';}
+  if(code==='virtual_display_physical_required'||code==='screen_inventory_empty'){return '等待 Mac 报告唯一物理主屏后再操作普通虚拟屏。';}
+  if(code==='text_channel_not_open'){return '普通虚拟屏设置通道尚未就绪，当前桌面控制不受影响，请稍后重试。';}
+  if(code==='display_send_incomplete'||code==='input_release_incomplete'){return '普通虚拟屏请求未完成发送，当前桌面控制不受影响，请重试。';}
+  if(code==='virtual_display_timeout'){return '等待 Mac 确认普通虚拟屏操作超时；当前桌面控制不受影响，请刷新显示器列表确认结果。';}
+  if(code==='virtual_display_reply_invalid'){return 'Mac 返回了无法识别的普通虚拟屏响应；当前桌面控制不受影响。';}
+  if(code==='virtual_display_rejected'){return 'Mac 拒绝了普通虚拟屏操作'+(typeof errorCode==='number'?'（错误码 '+errorCode+'）':'')+'，当前桌面控制不受影响。';}
+  if(code==='mac_virtual_action_not_for_target'){return '普通虚拟屏创建与删除仅支持 Mac 被控端。';}
+  return '普通虚拟屏操作未完成（'+code+'），当前桌面控制不受影响。';
+}
+export function virtualDisplayStatus(state:DisplayState|undefined,localError:string=''):string {
+  if(localError){return localError;}
+  const vd=state?.virtualDisplay;
+  if(!vd){return '';}
+  if(vd.state==='pending'){return vd.create===false?'正在删除普通虚拟屏，等待 Mac 确认…':'正在创建普通虚拟屏，等待 Mac 确认…';}
+  if(vd.state==='error'){return virtualDisplayErrorText(vd.error||'',vd.errorCode);}
+  if(vd.state==='ok'){return vd.create===false?'普通虚拟屏已删除。':'普通虚拟屏已创建，可在上方列表切换查看。';}
+  return '';
+}
 export function macScreenRows(screens:ScreenRow[]|undefined|null):ScreenRow[] {
   return (screens||[]).filter((screen:ScreenRow)=>isMacSupportedScreen(screen));
 }
@@ -58,11 +95,11 @@ export function displayErrorText(code:string):string {
   if(code==='display_send_incomplete'){return '请求未完成发送，请重试。';}
   if(code==='invalid_width'||code==='invalid_height'){return '屏幕尺寸不符合当前视频格式的偶数像素要求。';}
   if(code==='invalid_logical_width'||code==='invalid_logical_height'){return '分辨率逻辑尺寸无效，已保持原分辨率。';}
-  if(code==='mac_dpi_unsupported'){return 'Mac 暂不支持独立缩放调节。';}
+  if(code==='mac_dpi_unsupported'){return '请选择 Mac 已上报的缩放档位。';}
   if(code==='mac_resolution_tier_required'){return '请选择电脑已公布的分辨率档位。';}
   if(code==='mac_logical_size_required'){return '电脑未公布该档位的逻辑尺寸，已保持原分辨率。';}
-  if(code==='mac_screen_unsupported'){return 'Mac 仅支持切换物理屏和普通虚拟屏。';}
-  if(code==='mac_super_screen_disabled'){return 'Mac 暂不支持超级屏。';}
+  if(code==='mac_screen_unsupported'){return 'Mac 未报告可用的屏幕类型。';}
+  if(code==='mac_primary_required'){return 'Mac 未报告唯一物理主屏，无法安全切换超级屏。';}
   if(code==='resolution_not_published'){return '电脑未公布该分辨率档位，已保持原分辨率。';}
   if(code==='screen_inventory_empty'){return '电脑未报告可用的显示器。';}
   if(code==='remote_privacy_capability_required'){return '电脑未报告可用的隐私屏保能力；未发送，基础桌面控制不受影响。';}
@@ -71,8 +108,8 @@ export function displayErrorText(code:string):string {
   if(code==='privacy_remote_rejected'){return '电脑拒绝了防窥请求，已保持当前状态。';}
   if(code==='privacy_remote_failure'){return '电脑报告防窥执行失败，已保持当前状态。';}
   if(code==='remote_auto_lock_capability_required'){return '电脑未报告断开自动锁屏能力；未发送，不影响当前连接与断开。';}
-  if(code==='mac_power_unsupported'){return 'Mac 被控端暂不支持重新启动或关机。';}
-  if(code==='mac_desktop_only'){return '该功能暂未对 Mac 被控端开放。';}
+  if(code==='mac_desktop_only'){return '请在自有 Mac 的操作会话中使用此功能。';}
+  if(code.startsWith('virtual_display_')||code==='invalid_virtual_display_action'||code==='invalid_virtual_display_size'){return virtualDisplayErrorText(code);}
   if(code==='lock_setting_role_forbidden'){return '协助或观看模式不能发送锁屏与自动锁屏设置。';}
   if(code==='assistance_multi_video_unsupported'){return '协助连接暂不支持多屏模式。';}
   if(code==='explicit_remote_state_confirmation_required'){return '需要明确确认后才能发送此操作。';}
@@ -113,6 +150,10 @@ export function superScreenPending(state:DisplayState|undefined):boolean {
   return !!state&&state.superScreen?.state==='pending';
 }
 export function superScreenErrorText(error?:string|null,errorCode?:number|null):string {
+  if(error==='mac_primary_required'||error==='mac_desktop_only'){return displayErrorText(error);}
+  if(error==='input_release_incomplete'){return '按键或鼠标未完全释放，未切换超级屏。';}
+  if(error==='control_echo_required'){return '等待 Mac 确认控制通道后再试。';}
+  if(error==='virtual_display_pending'){return virtualDisplayErrorText(error);}
   if(error==='super_screen_pending'){return '超级屏正在切换，请稍候。';}
   if(error==='display_change_in_progress'){return '正在切换显示器或显示设置，请稍候再操作超级屏。';}
   if(error==='super_screen_already_active'){return '超级屏已启用，无需重复进入。';}

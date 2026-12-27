@@ -57,6 +57,18 @@ impl Catalog {
         Ok(Some(envelope(seq, 4, &payload)))
     }
 
+    // Keep sequence numbers monotonic across role changes within the same peer.
+    pub fn revoke(&mut self) {
+        self.pending=None;
+        self.apps.clear();
+        self.icon=None;
+        self.phase="";
+    }
+
+    // End a timed-out scan without discarding a completed catalog or an icon request.
+    pub fn cancel_scan(&mut self) {
+        if self.pending.as_ref().is_some_and(|(_, id)| id.is_empty()) { self.send_failed(); }
+    }
     pub fn send_failed(&mut self) { self.pending=None; self.phase="failed"; }
 
     pub fn observe(&mut self, packet: &[u8]) {
@@ -107,6 +119,25 @@ impl Catalog {
 mod tests {
     use super::*;
     #[test]
+    fn timeout_releases_the_scan_and_a_late_reply_cannot_authorize_launch() {
+        let mut c=Catalog::default();
+        let first=c.command("scan","").unwrap().unwrap();
+        c.cancel_scan();
+        let retry=c.command("scan","").unwrap().unwrap();
+        for (request,expected) in [(&first,"scanning"),(&retry,"failed")] {
+            let header=blob(blob(request,21).unwrap(),1).unwrap();
+            let mut reply=nested(1,header);
+            bytes(19,&[8,1],&mut reply);
+            c.observe(&envelope(1,22,&reply));
+            assert_eq!(c.status(false)["phase"],expected);
+        }
+        assert!(c.command("launch","untrusted").is_err());
+        let scan=c.command("scan","").unwrap().unwrap();
+        let mut reply=nested(1,blob(blob(&scan,21).unwrap(),1).unwrap());
+        bytes(19,&[],&mut reply);c.observe(&envelope(1,22,&reply));
+        assert_eq!(c.status(true)["apps"],json!([]));
+    }
+    #[test]
     fn scan_correlates_and_launch_uses_the_selected_rows_identity() {
         let mut catalog=Catalog::default();
         let packet=catalog.command("scan","").unwrap().unwrap();
@@ -124,6 +155,14 @@ mod tests {
         let launch=blob(&packet,4).unwrap();
         assert_eq!(text(launch,1).unwrap(),"app-A");assert_eq!(text(launch,5).unwrap(),"key-A");
         assert!(blob(launch,4).is_none());
+        let icon=catalog.command("icon",&id).unwrap().unwrap();
+        assert!(blob(blob(&icon,21).unwrap(),24).is_some());
+        catalog.revoke();
+        assert!(catalog.command("launch",&id).is_err());
+        let retry=catalog.command("scan","").unwrap().unwrap();
+        assert_ne!(blob(blob(&retry,21).unwrap(),1).unwrap(),header);
+        catalog.observe(&envelope(1,22,&reply));
+        assert_eq!(catalog.status(false)["phase"],"scanning");
     }
     #[test]
     fn concurrent_scan_and_stale_icon_cannot_replace_pending_scan() {

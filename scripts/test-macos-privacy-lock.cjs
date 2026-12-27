@@ -36,12 +36,14 @@ function clientHarness(view = {}) {
   };
   const code = stripTypeScriptTypes(`new class {
     get macTarget(){return this.cursorTargetOs==='mac';}
+    ${sessionSource.split('\n').find(line=>line.includes('get ownedMacToolsAllowed()'))}
     ${clientMethod('async setting(request:')}
   }()`);
   const session = vm.runInNewContext(code, env);
   Object.assign(session, {
     cursorTargetOs: 'mac', busy: true, controlOpen: true, closing: false, foreground: true,
     windowActive: true, windowFocused: true, selected: 'a'.repeat(64), generation: 1, epoch: 1,
+    macTools:true, detailOwner:0, peerGeneration:23, settingRevision:0, controlEcho:true,
     chain: Promise.resolve(), primaryScreen: 0, detailSettingAllowed: () => true,
   });
   return { session, calls, centerView };
@@ -56,9 +58,12 @@ test('Mac client guards screen-off, missing capabilities and power before any se
   assert.equal(JSON.parse(await privacy(1)).error, 'remote_privacy_capability_required');
   assert.equal(JSON.parse(await session.setting({ kind: 'auto_lock', enabled: true, confirmed: true })).error,
     'remote_auto_lock_capability_required');
-  assert.equal(JSON.parse(await session.setting({ kind: 'reboot', confirmed: true })).error, 'mac_power_unsupported');
-  assert.equal(JSON.parse(await session.setting({ kind: 'shutdown', confirmed: true })).error, 'mac_power_unsupported');
-  assert.equal(JSON.parse(await session.setting({ kind: 'host_mute', enabled: true, confirmed: true })).error, 'mac_desktop_only');
+  for (const kind of ['reboot', 'shutdown', 'host_mute']) {
+    assert.equal(JSON.parse(await session.setting({kind})).error,'explicit_remote_state_confirmation_required');
+    session.controlEcho=false;
+    assert.equal(JSON.parse(await session.setting({kind,confirmed:true})).error,'control_echo_required');
+    session.controlEcho=true;
+  }
   await flush();
   assert.equal(calls.length, 0);
   assert.equal(session.busy, true);
@@ -70,7 +75,7 @@ test('Mac client guards screen-off, missing capabilities and power before any se
   assert.equal(JSON.parse(await privacy(2)).error,'remote_privacy_capability_required');
   centerView.privacySupport = 1;
   assert.equal(await send({ kind: 'privacy', value: 2, confirmed: true }), 1);
-  assert.deepEqual(calls.at(-1), { op: 'peer_setting', event: { kind: 'privacy', value: 2, confirmed: true } });
+  assert.deepEqual(calls.at(-1), { op: 'peer_setting', event: { kind: 'privacy', value: 2, confirmed: true }, roomGeneration:23, settingRevision:0 });
   assert.equal(await send({ kind: 'privacy', value: 1, confirmed: true }), 2);
   centerView.autoLockSupported = true;
   assert.equal(await send({ kind: 'auto_lock', enabled: true, confirmed: true }), 3);
@@ -78,6 +83,23 @@ test('Mac client guards screen-off, missing capabilities and power before any se
   assert.equal(await send({ kind: 'lock_now', confirmed: true }), 4);
   assert.equal(calls.at(-1).event.kind, 'lock_now');
   for (const call of calls) assert.equal(call.op, 'peer_setting');
+});
+
+test('Mac settings require the same foreground owned room until dispatch', async () => {
+  for(const kind of ['host_mute','reboot','shutdown','fps']){
+    const {session,calls}=clientHarness();
+    const req={kind,enabled:true,confirmed:true,value:60};
+    await session.setting(req);
+    assert.deepEqual(calls,[{op:'peer_setting',event:req,roomGeneration:23,settingRevision:0}]);
+    for(const change of [{watch:true},{assistancePending:true},{selected:'assistance'},{macTools:false},{detailOwner:2},{dataOnly:true},{foreground:false},{controlEcho:false}]){
+      const next=clientHarness();
+      const pending=next.session.setting(req);
+      Object.assign(next.session,change);
+      assert.ok(JSON.parse(await pending).error);
+      assert.ok(JSON.parse(await next.session.setting(req)).error);
+      assert.equal(next.calls.length,0);
+    }
+  }
 });
 
 test('Windows and HarmonyOS client behavior stays unchanged when target is not Mac', async () => {
@@ -92,9 +114,9 @@ test('Windows and HarmonyOS client behavior stays unchanged when target is not M
 });
 
 function uiHarness(overrides = {}) {
-  const dialogs = [], actions = [], remembered = [], settings = [], timers = [];
+  const dialogs = [], actions = [], remembered = [], settings = [], timers = [], toasts = [];
   const live = Object.assign({
-    selected: 'a'.repeat(64), generation: 7, busy: true, firstFrame: true, macTarget: true,
+    selected: 'a'.repeat(64), generation: 7, busy: true, firstFrame: true, macTarget: true, ownedMacToolsAllowed:true,
     harmonyDesktop: false, isClosing: false, windowFocused: true, setting: async request => {
       settings.push(request);
       return JSON.stringify({ sent: true, sentMessages: 1, totalMessages: 1 });
@@ -123,6 +145,7 @@ function uiHarness(overrides = {}) {
     systemActionLabel: kind => kind === 'lock_now' ? '立即锁屏' : kind === 'reboot' ? '重新启动' : '关机',
   });
   Object.assign(ui, {
+    getUIContext:()=>({getPromptAction:()=>({showToast:o=>toasts.push(o.message)})}),
     visible: true, controlEnabled: true, exitPending: false, exitConfirming: false,
     systemActionPending: false, systemActionText: '', windowFocused: true, requestedLock: false,
     requestedMute: false, privacyRequestId: 0, privacySending: false, privacyRecall: '',
@@ -137,7 +160,7 @@ function uiHarness(overrides = {}) {
       saveDevicePrivacy: async (key, value) => { remembered.push(value); return true; },
     },
   });
-  return { ui, live, dialogs, actions, remembered, settings, timers };
+  return { ui, live, dialogs, actions, remembered, settings, timers, toasts };
 }
 
 test('Mac privacy UI offers only the screensaver mode and fails closed with friendly text', async () => {
@@ -195,8 +218,6 @@ test('Mac auto-lock requires reported capability and dialog uses Mac wording', (
   ui.remoteToggle('auto_lock', true);
   assert.equal(dialogs.length, 0);
   ui.centerView.autoLockSupported = true;
-  ui.remoteToggle('host_mute', true);
-  assert.equal(dialogs.length, 0, 'Mac host mute stays disabled');
   ui.remoteToggle('auto_lock', true);
   assert.equal(dialogs.length, 1);
   assert.equal(dialogs[0].title, '确认影响 Mac 状态');
@@ -208,38 +229,57 @@ test('Mac auto-lock requires reported capability and dialog uses Mac wording', (
   assert.equal(actions[0].event.confirmed, true);
 });
 
-test('Mac lock-now is one non-fatal setting path while reboot and shutdown stay blocked', async () => {
-  const { ui, dialogs, settings } = uiHarness();
-  ui.requestSystemAction('reboot');
-  ui.requestSystemAction('shutdown');
-  assert.equal(dialogs.length, 0);
-  ui.requestSystemAction('lock_now');
-  assert.equal(dialogs.length, 1);
-  assert.equal(dialogs[0].title, '立即锁屏？');
-  assert.match(dialogs[0].message, /待 Mac 实测/);
-  assert.match(dialogs[0].message, /非致命提示/);
-  const confirm = dialogs[0].buttons.find(button => button.value === '立即锁屏');
-  await confirm.action();
-  assert.equal(settings.length, 1);
-  assert.equal(settings[0].kind, 'lock_now');
-  assert.equal(settings[0].confirmed, true);
-  assert.match(ui.systemActionText, /立即锁屏：指令已发送/);
-  assert.equal(ui.systemActionPending, false);
-  assert.equal(ui.exitPending, false);
+test('Mac power and lock require explicit confirmation and a current role', async () => {
+  for(const kind of ['lock_now','reboot','shutdown']){
+    const {ui,live,dialogs,settings}=uiHarness();
+    ui.requestSystemAction(kind);
+    assert.equal(settings.length,0);
+    assert.match(dialogs[0].message,/请在 Mac 上确认/);
+    if(kind!=='lock_now') assert.match(dialogs[0].message,/未保存/);
+    await dialogs[0].buttons[1].action();
+    assert.equal(settings[0].kind,kind);
+    assert.equal(settings[0].confirmed,true);
+    assert.match(ui.systemActionText,/指令已发送/);
+    ui.requestSystemAction(kind);
+    live.watch=true;
+    await dialogs[1].buttons[1].action();
+    assert.equal(settings.length,1);
+    assert.equal(ui.systemActionPending,false);
+    assert.equal(ui.exitPending,false);
+  }
+});
+
+test('Mac mute can restore audio and rolls back only the local choice on refusal',async()=>{
+  for(const sent of [false,true]){
+    const {ui,live,dialogs,actions,toasts}=uiHarness({sent});
+    for(const enabled of [true,false]){
+      ui.remoteToggle('host_mute',enabled);
+      await dialogs.pop().buttons[1].action();
+      assert.equal(actions.at(-1).event.enabled,enabled);
+      assert.equal(actions.at(-1).event.confirmed,true);
+      assert.equal(ui.requestedMute,sent&&enabled);
+      assert.match(toasts.at(-1),sent?/确认效果/:/被拒绝/);
+    }
+    ui.remoteToggle('host_mute',true);
+    live.ownedMacToolsAllowed=false;
+    await dialogs.pop().buttons[1].action();
+    assert.equal(actions.length,2);
+    assert.equal(live.busy,true);
+  }
 });
 
 test('error mappings are friendly Chinese and never throw', () => {
   const model = vm.runInNewContext(stripTypeScriptTypes(arkCode('entry/src/main/ets/pages/DisplayModel.ts') + '\n({displayErrorText})'));
   for (const code of ['remote_privacy_capability_required', 'mac_privacy_screenoff_unsupported',
     'privacy_screensaver_unconfirmed', 'privacy_remote_rejected', 'remote_auto_lock_capability_required',
-    'mac_power_unsupported', 'mac_desktop_only']) {
+    'mac_primary_required', 'mac_desktop_only']) {
     const text = model.displayErrorText(code);
     assert.ok(text.length > 0 && !text.includes(code) && !text.includes('设置未完成：'), code);
   }
   assert.match(model.displayErrorText('mac_privacy_screenoff_unsupported'), /隐私屏保/);
   assert.match(model.displayErrorText('remote_auto_lock_capability_required'), /不影响/);
   const action = vm.runInNewContext(stripTypeScriptTypes(arkCode('entry/src/main/ets/pages/RemoteSystemAction.ts') + '\n({systemActionResult})'));
-  assert.equal(action.systemActionResult('{"error":"mac_power_unsupported"}'), 'Mac 被控端暂不支持重新启动或关机。');
+  assert.match(action.systemActionResult('{"remoteAck":false,"sent":true,"sentMessages":1,"totalMessages":1}'),/拒绝/);
   assert.equal(action.systemActionResult('{"error":"control_echo_required"}'), '等待电脑确认控制通道后再试。');
   assert.match(action.systemActionResult('{"sent":true,"sentMessages":1,"totalMessages":1}'), /指令已发送/);
 });
@@ -252,8 +292,8 @@ test('Rust and UI gates keep Mac screen-off, power and Windows unlock isolated',
   assert.doesNotMatch(peer, /if !p\.mac_target&&!p\.files_only&&!p\.catalog_only&&!p\.lock_only&&p\.state\.echo[\s\S]{0,160}security_queried/);
   assert.match(peer, /p\.mac_target&&e\["value"\]==3\{return error\("mac_privacy_screenoff_unsupported"\)\}/);
   assert.match(center, /self\.mac_target&&mode==3\{return Err\("mac_privacy_screenoff_unsupported"\)\}/);
-  assert.match(center, /self\.mac_target&&kind!="lock_now"\{return Err\("mac_power_unsupported"\)\}/);
-  assert.match(center, /self\.mac_target&&kind=="host_mute"\{return Err\("mac_desktop_only"\)\}/);
+  assert.doesNotMatch(center,/mac_power_unsupported|self\.mac_target&&kind=="host_mute"/);
+  assert.ok(peer.includes('Some("host_mute"|"reboot"|"shutdown"|"fps")'));
   assert.match(center, /"lock_now"=>10/);
   assert.match(session, /Some\("auto_lock"\|"lock_now"\) => role==MacRole::Desktop/);
   assert.match(session, /Some\("privacy"\) => matches!\(v\["event"\]\["value"\]\.as_u64\(\),Some\(1\|2\)\)/);
@@ -272,10 +312,10 @@ test('Rust and UI gates keep Mac screen-off, power and Windows unlock isolated',
   assert.match(between(panel, "if(this.route==='privacy'){", "if(this.route==='external'){"),
     /if \(this\.harmonyDesktop \|\| this\.macTarget\) \{\s*this\.privacyChoice\('开启隐私屏保'/);
   assert.match(between(panel, "if(this.route==='privacy'){", "if(this.route==='external'){"),
-    /if \(this\.harmonyDesktop \|\| \(this\.privacyCurrent === 2 && !this\.macTarget\)\)/);
+    /if \(this\.harmonyDesktop \|\| \(this\.macTarget \? this\.ownedFilesAvailable : this\.privacyCurrent === 2\)\)/);
   assert.match(panel, /mode===2\?this\.privacySupport>0:\(!this\.macTarget&&this\.privacySupport===2\)/);
   assert.match(between(panel, "if(this.route==='power'){", "if(this.route==='shortcuts'){"),
-    /if\(this\.macTarget\)\{[\s\S]*lockNow[\s\S]*\}else\{[\s\S]*rebootNow[\s\S]*shutdownNow/);
+    /if\(this\.macTarget\)\{[\s\S]*lockNow[\s\S]*if\(!this\.macTarget\|\|this\.ownedFilesAvailable\)\{[\s\S]*rebootNow[\s\S]*shutdownNow/);
   assert.match(panel, /设备控制','','openPower',true/);
   assert.doesNotMatch(panel, /if\(!this\.macTarget\)\{\s*this\.action\('设备控制'/);
 });

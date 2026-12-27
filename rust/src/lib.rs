@@ -6,7 +6,9 @@ mod migration_diagnostic;
 mod privacy_wallpaper;
 mod device_wallpaper;
 mod advanced_controls;
+mod virtual_display;
 mod clipboard;
+mod mac_desktop_files;
 mod clipboard_protocol;
 mod clipboard_rich;
 mod files;
@@ -39,11 +41,15 @@ mod signal;
 #[cfg(target_env="ohos")] mod peer;
 #[cfg(not(target_env="ohos"))] mod peer {
     pub fn call(_:serde_json::Value)->serde_json::Value {serde_json::json!({"closed":true,"weakReleased":true,"hostProtocolOnly":true})}
-    pub fn bind_unlock(_:u64, _:&str)->bool { false }
+    pub fn bind_unlock(_:u64, _:&str, _platform:u8)->bool { false }
+    pub fn mac_wallpaper_ready(_:u64)->bool { false }
     pub fn unlock_ready(_:u64)->bool { false }
     pub fn unlock_permitted(_:u64)->bool { false }
     pub fn unlock_observed_unlocked(_:u64)->bool { false }
     pub fn unlock_send(_:u64,_:&[u8])->serde_json::Value { serde_json::json!({"sent":false,"error":"no_active_peer"}) }
+    pub fn mac_unlock_permitted(_:u64)->bool { false }
+    pub fn mac_unlock_observed_unlocked(_:u64)->bool { false }
+    pub fn mac_unlock_send(_:u64,_:&[u8])->serde_json::Value { serde_json::json!({"sent":false,"error":"no_active_peer"}) }
 }
 mod session;
 #[cfg(any(test,target_env="ohos"))] mod setting_wait;

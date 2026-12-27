@@ -2,22 +2,37 @@
 // From pinned uu-remote-linux 6bf05a6; platform backend deliberately excluded.
 //! Official GvPb_Message field 17 / ClipboardChange (UInt32, String, Bool).
 //! Source-bound field/type evidence is retained in control/CLIPBOARD.md.
-use crate::protocol::{decode_wire, WireValue};
-use crate::clipboard::MAX_TEXT;
+use crate::protocol::WireValue;
+use crate::clipboard::{decode_wire, MAX_CLIPBOARD_BYTES};
+#[cfg(test)] use crate::clipboard::MAX_TEXT;
 use std::time::{Duration, Instant};
 
+/// Reassembles ClipboardChange chunks across messages. The session hard cap
+/// applies to the complete payload, not only to one fragment.
 #[derive(Default)]
 pub struct Assembly {
-    pending: Option<(u32, String, Instant)>,
+    pending: Option<(u32, String, Instant, usize)>,
+    discard: Option<u32>,
+    rpc_ids: Vec<u64>,
 }
 impl Assembly {
     pub fn accept(&mut self, message: &[u8]) -> Result<Option<String>, &'static str> {
         let result = self.decode(message);
-        if result.is_err() { self.pending = None; }
+        if result.is_err() { self.reject_tail(); }
         result
     }
+    pub fn receiving(&self)->bool{self.pending.is_some()}
+    pub fn reject_tail(&mut self) {
+        self.rpc_ids.clear();
+        if let Some((id,_,_,_))=self.pending.take(){self.discard=Some(id);}
+    }
+    pub fn expire(&mut self) {
+        if self.pending.as_ref().is_some_and(|(_,_,start,_)|start.elapsed()>=Duration::from_secs(10)){
+            self.reject_tail();
+        }
+    }
     fn decode(&mut self, message: &[u8]) -> Result<Option<String>, &'static str> {
-        if message.len() > MAX_TEXT + 256 { return Err("clipboard message exceeds limit"); }
+        if message.len() > 128*1024 + 256 { return Err("clipboard message exceeds limit"); }
         let fields = decode_wire(message).map_err(|_| "invalid clipboard wire")?;
         let mut id = 0;
         let mut text = "";
@@ -35,15 +50,23 @@ impl Assembly {
                 _ => return Err("invalid clipboard field type"),
             }
         }
-        let now = Instant::now();
-        let mut combined = match self.pending.take() {
-            Some((previous, text, started)) if previous == id && now.duration_since(started) < Duration::from_secs(5) => (text, started),
-            _ => (String::new(), now),
+        self.expire();
+        if self.discard.take()==Some(id) {
+            if more {self.discard=Some(id);}
+            return Err("discarding incomplete clipboard text");
+        }
+        let (mut combined,started,count)=match self.pending.take() {
+            Some((previous,text,started,count)) if previous==id => (text,started,count),
+            _=>(String::new(),Instant::now(),0),
         };
-        if combined.0.len() + text.len() > MAX_TEXT { return Err("clipboard text exceeds limit"); }
-        combined.0.push_str(text);
-        if more { self.pending = Some((id, combined.0, combined.1)); Ok(None) }
-        else { Ok(Some(combined.0)) }
+        if text.len()>128*1024 || combined.len()+text.len()>MAX_CLIPBOARD_BYTES ||
+            count>=64 || (more && count==63) || text.contains('\0') {
+            if more {self.discard=Some(id);}
+            return Err("clipboard text exceeds limit");
+        }
+        combined.push_str(text);
+        if more {self.pending=Some((id,combined,started,count+1)); Ok(None)}
+        else {Ok(Some(combined))}
     }
 }
 
@@ -56,13 +79,21 @@ pub(crate) fn nested(field: u32, payload: &[u8], out: &mut Vec<u8>) {
     varint(payload.len() as u64, out); out.extend_from_slice(payload);
 }
 pub fn text_request(request_id: u64, text: &str) -> Vec<u8> {
+    text_chunk_request(request_id, text, false)
+}
+/// One ClipboardChange RPC (field 10). Live-tested with the Android viewer: it acts on this
+/// form only and ignores the rich format list, so the host also pushes it for mobile controllers.
+pub fn text_chunk_request(request_id: u64, part: &str, more: bool) -> Vec<u8> {
     let mut header=vec![8];varint(request_id,&mut header);
     // Official ClipboardMobileManager uses format_id=1 for text.
-    let data=encode(1,text,false);
+    let data=encode(1,part,more);
     let mut request=Vec::new();nested(1,&header,&mut request);nested(10,&data,&mut request);request
 }
-pub fn read_text_request(request: &[u8]) -> Result<Option<(Vec<u8>,String)>, &'static str> {
-    if request.len()>MAX_TEXT+256 {return Err("clipboard RPC exceeds limit");}
+/// Take one clipboard text out of an RPC. `assembly` has to outlive the call: text bigger than
+/// the chunk limit arrives as several RPCs and only completes on the last one, so `Ok(None)`
+/// means either "this RPC carries no text" or "one chunk is buffered, more to come".
+pub fn read_text_request(assembly: &mut Assembly, request: &[u8]) -> Result<Option<(Vec<u8>, String)>, &'static str> {
+    if request.len()>MAX_CLIPBOARD_BYTES+256 {return Err("clipboard RPC exceeds limit");}
     let fields=decode_wire(request).map_err(|_|"invalid clipboard RPC")?;
     let data=fields.iter().find(|f|f.number==10);
     let Some(data)=data else {return Ok(None);};
@@ -70,11 +101,19 @@ pub fn read_text_request(request: &[u8]) -> Result<Option<(Vec<u8>,String)>, &'s
     let WireValue::Bytes(header)=header.value else {return Err("invalid clipboard RPC header");};
     if header.len()>32 {return Err("invalid clipboard RPC header length");}
     let header_fields=decode_wire(header).map_err(|_|"invalid clipboard RPC request id")?;
-    if header_fields.iter().any(|f|f.number!=1 || !matches!(f.value,WireValue::Varint(_))) {return Err("invalid clipboard RPC request id");}
+    if header_fields.len()>1 || header_fields.iter().any(|f|f.number!=1 || !matches!(f.value,WireValue::Varint(_))) {return Err("invalid clipboard RPC request id");}
     let WireValue::Bytes(data)=data.value else {return Err("invalid clipboard RPC text");};
     let parts=decode_wire(data).map_err(|_|"invalid clipboard RPC text")?;
     if !parts.iter().any(|f|f.number==1 && f.value==WireValue::Varint(1)) || parts.iter().any(|f|f.number==1 && f.value!=WireValue::Varint(1)) {return Err("unsupported clipboard RPC format");}
-    let text=Assembly::default().accept(data)?.ok_or("incomplete clipboard RPC text")?;
+    if let Some(WireValue::Varint(seq))=header_fields.first().map(|f|&f.value){
+        if assembly.rpc_ids.contains(seq) {
+            assembly.reject_tail();
+            return Err("duplicate clipboard chunk sequence");
+        }
+        assembly.rpc_ids.push(*seq);
+    }
+    let Some(text)=assembly.accept(data)? else {return Ok(None)};
+    assembly.rpc_ids.clear();
     Ok(Some((header.to_vec(),text)))
 }
 pub fn text_response(header: &[u8]) -> Vec<u8> {
@@ -90,12 +129,12 @@ pub fn encode(id: u32, text: &str, more: bool) -> Vec<u8> {
 }
 
 pub fn chunks(text: &str) -> Result<Vec<&str>, &'static str> {
-    if text.len() > MAX_TEXT { return Err("clipboard text exceeds limit"); }
+    if text.len() > MAX_CLIPBOARD_BYTES { return Err("clipboard text exceeds limit"); }
     if text.is_empty() { return Ok(vec![""]); }
     let mut chunks = Vec::new();
     let mut remaining = text;
     while !remaining.is_empty() {
-        let mut end = remaining.len().min(8192);
+        let mut end = remaining.len().min(if text.len()>63*8192 {128*1024}else{8192});
         while !remaining.is_char_boundary(end) { end -= 1; }
         chunks.push(&remaining[..end]); remaining = &remaining[end..];
     }
@@ -108,16 +147,54 @@ mod tests {
     #[test]
     fn rpc_text_roundtrip_preserves_request_id_and_returns_official_success() {
         let text="UU-test-中文🙂\n";
+        let mut assembly=Assembly::default();
         let request=text_request(0x12345678,text);
-        let (header,received)=read_text_request(&request).unwrap().unwrap();
+        let (header,received)=read_text_request(&mut assembly,&request).unwrap().unwrap();
         assert_eq!(received,text);
         assert_eq!(header,vec![8,0xf8,0xac,0xd1,0x91,1]);
         let response=text_response(&header);
         assert_eq!(&response[response.len()-4..],&[50,2,8,1]);
         assert_eq!(&response[2..2+header.len()],header.as_slice());
-        assert!(read_text_request(&[10,1,255,82,0]).is_err());
-        assert!(read_text_request(&[10,0,82,2,8,2]).is_err());
-        assert!(read_text_request(&[10,0,74,0]).unwrap().is_none());
+        assert!(read_text_request(&mut assembly,&[10,1,255,82,0]).is_err());
+        assert!(read_text_request(&mut assembly,&[10,0,82,2,8,2]).is_err());
+        assert!(read_text_request(&mut assembly,&[10,0,74,0]).unwrap().is_none());
+    }
+    #[test]
+    fn chunked_text_rpc_reassembles_large_payload_up_to_the_hard_cap() {
+        let text="中文🙂".repeat(12000); // >30 KiB, at least two chunks
+        assert!(text.len() > MAX_TEXT);
+        let parts=chunks(&text).unwrap();
+        assert!(parts.len()>1);
+        let mut assembly=Assembly::default();
+        for (index,part) in parts.iter().enumerate() {
+            let rpc=text_chunk_request(0x42+index as u64,part,index+1<parts.len());
+            let read=read_text_request(&mut assembly,&rpc).unwrap();
+            if index+1==parts.len(){assert_eq!(read.unwrap().1,text);}
+            else{assert!(read.is_none(),"chunk {} was handed out as a whole text",index);}
+        }
+        let single=text_chunk_request(7,"short",false);
+        assert_eq!(read_text_request(&mut assembly,&single).unwrap().unwrap().1,"short");
+    }
+    #[test]
+    fn repeated_rpc_sequence_cannot_commit_conflicting_chunks(){
+        let mut a=Assembly::default();
+        assert!(read_text_request(&mut a,&text_chunk_request(7,"first",true)).unwrap().is_none());
+        assert!(read_text_request(&mut a,&text_chunk_request(7,"conflict",true)).is_err());
+        assert!(read_text_request(&mut a,&text_chunk_request(8,"tail",false)).is_err());
+        assert_eq!(read_text_request(&mut a,&text_request(9,"fresh")).unwrap().unwrap().1,"fresh");
+    }
+    #[test]
+    fn bounded_text_never_commits_an_expired_or_excess_tail(){
+        let mut assembly=Assembly::default();
+        assembly.accept(&encode(1,"old",true)).unwrap();
+        assembly.pending.as_mut().unwrap().2-=Duration::from_secs(10);
+        assert!(assembly.accept(&encode(1,"tail",false)).is_err());
+        assert!(assembly.accept(&encode(1,&"a".repeat(128*1024+1),false)).is_err());
+        for _ in 0..63 {assembly.accept(&encode(2,"x",true)).unwrap();}
+        assert!(assembly.accept(&encode(2,"x",true)).is_err());
+        assert!(assembly.accept(&encode(2,"tail",false)).is_err());
+        assert_eq!(assembly.accept(&encode(2,"fresh",false)).unwrap().as_deref(),Some("fresh"));
+        assert!(chunks(&"中".repeat(MAX_CLIPBOARD_BYTES/3)).unwrap().len()<=64);
     }
     #[test]
     fn unicode_chunk_roundtrip_and_empty_copy() {
@@ -139,8 +216,9 @@ mod tests {
         assert!(assembly.accept(&[18,1,255]).is_err());
         assert!(assembly.accept(&[8,1,8,2]).is_err());
         assert!(assembly.accept(&[24,2]).is_err());
-        assert!(chunks(&"a".repeat(MAX_TEXT+1)).is_err());
-        assembly.accept(&encode(1,&"a".repeat(MAX_TEXT),true)).unwrap();
+        assert!(chunks(&"a".repeat(MAX_TEXT+1)).is_ok());
+        assert!(chunks(&"a".repeat(MAX_CLIPBOARD_BYTES+1)).is_err());
+        for _ in 0..8 {assembly.accept(&encode(1,&"a".repeat(128*1024),true)).unwrap();}
         assert!(assembly.accept(&encode(1,"b",false)).is_err());
         assert_eq!(assembly.accept(&encode(1,"fresh",false)).unwrap(),Some("fresh".into()));
     }

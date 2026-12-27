@@ -205,12 +205,12 @@ test('resolutionModeOptions offers follow-local, follow-remote and sorted preset
   assert.equal(follow.supported, false);
 });
 
-test('macScreenRows keeps physical and ordinary virtual screens and rejects super or unknown types', () => {
+test('macScreenRows keeps known screen types and rejects unknown types', () => {
   const rows = [screen({ id: 1, screenType: 0 }), screen({ id: 2, screenType: 1 }), screen({ id: 3, screenType: 2 }), screen({ id: 4, screenType: null }), screen({ id: 5, screenType: 9 })];
-  assert.deepEqual(M.macScreenRows(rows).map(s => s.id), [1, 2]);
+  assert.deepEqual(M.macScreenRows(rows).map(s => s.id), [1, 2, 3]);
   assert.equal(M.isMacSupportedScreen(rows[0]), true);
   assert.equal(M.isMacSupportedScreen(rows[1]), true);
-  assert.equal(M.isMacSupportedScreen(rows[2]), false);
+  assert.equal(M.isMacSupportedScreen(rows[2]), true);
   assert.equal(M.isPhysicalScreen(rows[0]), true);
   assert.equal(M.isPhysicalScreen(rows[1]), false);
   assert.equal(M.isPhysicalScreen(rows[2]), false);
@@ -413,8 +413,9 @@ const lifecycle = stripTypeScriptTypes(`
 `);
 const resolutionMethods = methods(desktop, '  private chooseResolutionMode(', '  private superScreenBlockedReason(');
 const setDisplayModeSource = methods(advanced, '  async setDisplayMode(', '  // Official EnterSuperScreen');
+const dpiSession={macTarget:true};
 const { Page: ResolutionPage } = vm.runInNewContext(stripTypeScriptTypes(`class Page { ${resolutionMethods} } ({ Page })`),
-  { evaluateFollowLocalDisplay: M.evaluateFollowLocalDisplay, session: { macTarget: true } });
+  { evaluateFollowLocalDisplay: M.evaluateFollowLocalDisplay, session: dpiSession });
 const displayModeErrorSource = advanced.slice(advanced.indexOf('export function displayModeErrorText'), advanced.indexOf('export class AdvancedClient')).replace(/^export /gm, '');
 const { Client: DisplayModeClient } = vm.runInNewContext(stripTypeScriptTypes(`${displayModeErrorSource}\nclass Client { ${setDisplayModeSource} } ({ Client })`),
   { validateDisplayModeRequest: M.validateDisplayModeRequest });
@@ -447,6 +448,28 @@ function superSession() {
   }
   return { page, session, events, modes, sample, report, clock };
 }
+
+test('Mac experimental super screen follows one matching fresh ACK and never reuses Windows DPI',async()=>{
+  for(const result of ['ok','error','watch','newRoom']){
+    const {page,session,events,modes,sample}=superSession();
+    Object.assign(session,{macTarget:true,ownedMacToolsAllowed:true});
+    const primary={...ordinary,primary:true};
+    page.centerView.display.screens=[primary];
+    await page.applySuperScreen(true);
+    assert.deepEqual(events,[{op:'peer_advanced',action:'super_screen',confirmed:true,enter:true}]);
+    const screens=[primary,superRow];
+    await sample({screens,inventoryGeneration:5});
+    await sample({screens,superScreen:{...ack,seq:ack.seq-1}});
+    assert.equal(events.length,1);
+    if(result==='watch')session.watch=true;
+    if(result==='newRoom')session.generation++;
+    if(result==='error')await sample({screens,superScreen:{...ack,state:'error',error:'super_screen_rejected'}});
+    await sample({screens});
+    await sample({screens});
+    assert.deepEqual(events.slice(1),result==='ok'?[{op:'peer_advanced',action:'switch_screen',id:4,confirmed:true}]:[]);
+    assert.deepEqual(modes,[]);
+  }
+});
 
 test('a delayed enter ACK with the previous screen removed sends one confirmed switch even without a current frame', async () => {
   const { page, events, sample, clock } = superSession();
@@ -542,7 +565,7 @@ test('a reconnect still restores remembered DPI once without implicitly selectin
   assert.deepEqual(events, []);
 });
 
-test('Mac resolution selection sends logical and pixel dimensions and DPI is ignored', () => {
+test('Mac resolution selection sends logical and pixel dimensions and only published DPI is allowed for an owner', () => {
   const modes = [], dialogs = [];
   const page = Object.assign(new ResolutionPage(), {
     desktopName: 'Mac', displayModeStatus: '', displayModeAvailable: () => true,
@@ -562,6 +585,13 @@ test('Mac resolution selection sends logical and pixel dimensions and DPI is ign
   assert.ok(page.displayModeStatus.includes('逻辑尺寸'));
   page.chooseDpi(screen({ id: 7 }), { value: 150, label: '150%', recommended: false, selected: false });
   assert.equal(modes.length, 1);
+  const row=screen({id:7,dpiScale:{dpis:[100,150]}});
+  page.chooseDpi(row,{value:150});
+  dpiSession.ownedMacToolsAllowed=true;
+  page.chooseDpi(row,{value:175});
+  assert.equal(modes.length,1);
+  page.chooseDpi(row,{value:150});
+  assert.deepEqual({...modes[1]},{screenId:7,dpiScale:150});
 });
 
 test('AdvancedClient forwards Mac logical and pixel dimensions and surfaces remote rejection', async () => {
@@ -585,25 +615,31 @@ test('AdvancedClient forwards Mac logical and pixel dimensions and surfaces remo
   assert.ok(client.view.displayModeText.includes('拒绝'));
 });
 
-test('Mac multi-screen allows ordinary virtual screens and blocks super screens', async () => {
+test('Mac multi-screen allows ordinary virtual screens and requires a unique primary and ownership for super screens', async () => {
   const macSession = { busy: true, generation: 1, multiMode: false, controlOpen: true, hasEstablishedVideo: true, appForeground: true, macTarget: true };
   const { Page } = vm.runInNewContext(lifecycle, { session: macSession, snapshotView: v => ({ ...v }), displayStatus: M.displayStatus, Date: { now: () => 0 }, setTimeout: () => 0 });
   const display = displayState({ switchCommandSupported: true,
-    screens: [screen({ id: 0, screenType: 0 }), screen({ id: 1, screenType: 1 }), screen({ id: 2, screenType: 2 })],
+    screens: [screen({ id: 0, screenType: 0,primary:false }), screen({ id: 1, screenType: 1 }), screen({ id: 2, screenType: 2 })],
     selectedScreen: 0, inventoryGeneration: 2 });
   let requested = -1;
   const page = Object.assign(new Page(), {
     visible: true, controlEnabled: true, hasFrame: true, safeReset() {}, refreshMobileCursor() {}, remoteCursorImageFailed: '',
-    advanced: { async switchScreen(id) { requested = id; return displayState({ screens: display.screens, selectedScreen: id }); }, view: { screenText: '' } },
+    advanced: { async switchScreen(id) { requested = id; return displayState({ switchCommandSupported:true, screens: display.screens, selectedScreen: id }); }, view: { screenText: '' } },
     centerView: { display },
   });
   assert.equal(page.monitorSelectionAvailable(), true);
   assert.equal(page.displayModeAvailable(), true);
-  assert.ok(page.superScreenBlockedReason().includes('Mac 暂不支持超级屏'));
+  assert.ok(page.superScreenBlockedReason().includes('自有 Mac'));
   assert.equal(page.superScreenAvailable(), false);
   await page.switchScreen(2);
   assert.equal(requested, -1);
-  assert.ok(page.monitorRequestError.includes('普通虚拟屏'));
+  assert.ok(page.monitorRequestError.includes('唯一物理主屏'));
+  macSession.ownedMacToolsAllowed=true;
+  assert.equal(page.superScreenAvailable(),false);
+  display.screens[0].primary=true;
+  assert.equal(page.superScreenAvailable(),true);
+  await page.switchScreen(2);
+  assert.equal(requested,2);
   await page.switchScreen(1);
   assert.equal(page.centerView.display.selectedScreen, 1);
 });
@@ -627,4 +663,19 @@ test('Mac monitor row keys change with logical size and available tiers',()=>{
   const input=screen({currentResolution:a,resolutions:[a,b]});
   assert.notEqual(page.screenKey(input),page.screenKey({...input,currentResolution:b}));
   assert.notEqual(page.screenKey(input),page.screenKey({...input,resolutions:[a]}));
+});
+
+test('Mac virtual operations block super-screen, switch and DPI controls until native completion', () => {
+  const session = { macTarget: true, ownedMacToolsAllowed: true, controlOpen: true, hasEstablishedVideo: true };
+  const { Page } = vm.runInNewContext(lifecycle, { session });
+  const display = displayState({ inventoryReceived: true, switchCommandSupported: true,
+    screens: [screen({ id: 0, primary: true, screenType: 0 })] });
+  const page = Object.assign(new Page(), { visible: true, controlEnabled: true, centerView: { display } });
+  for (const [busy, pending] of [[true, false], [false, true], [false, false]]) {
+    page.virtualScreenBusy = busy;
+    display.virtualDisplay = { pending };
+    for (const gate of ['monitorSelectionAvailable', 'displayModeAvailable', 'superScreenAvailable']) {
+      assert.equal(page[gate](), !busy && !pending, gate);
+    }
+  }
 });

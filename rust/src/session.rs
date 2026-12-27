@@ -3,7 +3,7 @@ use super::*;
 use crate::port_mapping::{BoundMapping, Config as PortMappingConfig, CAPTURE_TYPE as PORT_MAPPING};
 use crate::signal::SignalCore;
 #[derive(Default)]
-struct Lab { assistance:bool, takeover_token:Option<String>, room_generation:u64, peer_config:Option<Value>, retry_leave:Option<(u64,RoomLeave)>, mac_target:bool, mac_watch:bool, client_type:Option<u32>,multi_video:bool,primary_generation:u32,preferred_fps:Option<u64>,cursor_capture:Option<bool>,decoder_envelope:Option<(u32,u32,u32,u32,u32)>,capture_type:u32, signal:SignalCore, desktop:crate::unlock_binding::BoundDesktop, targets:Vec<Value>, selected:Option<String>, offline:bool, offer_delay:u64, assist_fallback:bool, assist_v2:bool, leave:Option<RoomLeave>, port_mapping:Option<BoundMapping>, borrowed_mapping:bool, mapping_stopping:bool }
+struct Lab { clipboard_watch:bool, assistance:bool, takeover_token:Option<String>, room_generation:u64, peer_config:Option<Value>, retry_leave:Option<(u64,RoomLeave)>, mac_target:bool, mac_watch:bool, client_type:Option<u32>,multi_video:bool,primary_generation:u32,preferred_fps:Option<u64>,cursor_capture:Option<bool>,decoder_envelope:Option<(u32,u32,u32,u32,u32)>,capture_type:u32, signal:SignalCore, desktop:crate::unlock_binding::BoundDesktop, mac_desktop:crate::unlock_binding::BoundDesktop, targets:Vec<Value>, selected:Option<String>, offline:bool, offer_delay:u64, assist_fallback:bool, assist_v2:bool, leave:Option<RoomLeave>, port_mapping:Option<BoundMapping>, borrowed_mapping:bool, mapping_stopping:bool }
 impl Lab {
  fn joined(&self)->bool { self.room_generation!=0 || self.signal.active() }
  fn mac_tool_room(&self,c:&Core)->bool{
@@ -14,6 +14,13 @@ impl Lab {
       && self.targets.iter().any(|dev|dev["device_id"].as_str()==Some(&room.device)
         && dev["platform"]==4 && crate::devices::mac_desktop(dev)
         && desktop_allowed(dev,&c.id.device_id,&c.id.previous_mobile_device_id)))
+ }
+ fn mac_wallpaper_target(&self,c:&Core,v:&Value)->Option<&Value>{
+  if self.capture_type!=1 || !self.mac_tool_room(c) || v["roomGeneration"].as_u64()!=Some(self.room_generation){return None}
+  let room=self.leave.as_ref()?;
+  self.targets.iter().find(|d|d["key"]==v["deviceKey"] && d["device_id"]==room.device
+      && d["platform"]==4 && crate::devices::mac_desktop(d)
+      && desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))
  }
  fn accept_room(&mut self) {
   static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
@@ -99,16 +106,24 @@ fn account_lab(slot:u32)->Arc<Mutex<Lab>>{
 }
 #[cfg(test)]
 fn lab()->Arc<Mutex<Lab>>{account_lab(0)}
-pub(super) fn unlock_context(c:&Core)->Option<(String,u64)>{
+pub(super) fn mac_unlock_context(c:&Core,room:Option<u64>)->Option<(String,u64)>{
     let handle=account_lab(c.slot);let l=handle.lock().unwrap();
-    if !l.signal.active(){return None}
+    if l.capture_type!=1 || room.is_some_and(|r|r!=l.room_generation) || !l.mac_tool_room(c) ||
+        l.mac_desktop.platform()!=crate::unlock_binding::PLATFORM_MAC {return None}
+    l.mac_desktop.current(c).map(|(scope,epoch)|(scope.to_owned(),epoch))
+}
+pub(super) fn unlock_context_for(c:&Core,platform:u8)->Option<(String,u64)>{
+    if platform==crate::unlock_binding::PLATFORM_MAC{return mac_unlock_context(c,None)}
+    let handle=account_lab(c.slot);let l=handle.lock().unwrap();
+    if !l.signal.active()||c.suspended||!c.logged()||l.assistance{return None}
+    if l.mac_target{return None}
     l.desktop.current(c).map(|(scope,epoch)|(scope.to_owned(),epoch))
 }
 fn now(v:&Value)->u64{v["nowMs"].as_u64().unwrap_or(0)}
 fn err(s:&str)->Value{json!({"error":s,"actions":[],"signal":{"state":"error","message":s}})}
 fn allowed(dev:&Value,own:&str,previous_mobile:&str)->bool{dev["platform"]==1 && dev["status"]=="CONNECTED" && dev["device_id"].as_str().is_some_and(|s|!s.is_empty()&&s!=own&&s!=previous_mobile)}
-// Only selection and single-screen desktops use this gate. Windows tools
-// continue to require allowed(), even when attached to an existing session.
+// Basic desktop selection can use the OS fallback. Mac tools additionally
+// require an explicit platform 4 on the authenticated room's device.
 fn desktop_allowed(dev:&Value, own:&str, previous_mobile:&str)->bool {
     allowed(dev,own,previous_mobile) || (crate::devices::mac_desktop(dev)
         && dev["status"]=="CONNECTED" && dev["device_id"].as_str()
@@ -137,14 +152,35 @@ fn room_mac(selected_mac:bool, publisher:&Value, assistance:bool)->Result<bool,&
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum MacRole { Desktop, Watch, Assist }
 pub(crate) fn mac_role(watch:bool,assist:bool)->MacRole { if watch {MacRole::Watch} else if assist {MacRole::Assist} else {MacRole::Desktop} }
+// New controller operations must carry the active account's room, including
+// calls made from another slot while the shared worker owns a Mac peer.
+pub(crate) fn owned_mac_display(event:&Value)->bool {
+    matches!(event["action"].as_str(),Some("super_screen"|"create_virtual_screen"|"delete_virtual_screen")) || (event["action"]=="set_display_mode" && !event["dpiScale"].is_null())
+}
+pub(crate) fn owned_mac_operation(v:&Value)->bool {
+    match v["op"].as_str() {
+        Some("peer_catalog"|"peer_multi") => true,
+        Some("peer_setting") => matches!(v["event"]["kind"].as_str(),Some("host_mute"|"reboot"|"shutdown"|"fps")),
+        Some("peer_advanced") => owned_mac_display(&v["event"]),
+        _ => false,
+    }
+}
+pub(crate) fn files_only_operation(op:&str)->bool {
+    matches!(op,"peer_poll"|"peer_receive"|"peer_files_prepare"|"peer_files_status"|"peer_files_read"
+        |"peer_close"|"peer_release_all"|"peer_end_media")
+}
+fn multi_cleanup(v:&Value)->bool {
+    v["op"]=="peer_multi" && matches!(v["event"]["action"].as_str(),Some("snapshot"|"revoke"|"close"))
+}
 pub(crate) fn mac_operation_role(v:&Value,role:MacRole)->bool {
     let watching=role==MacRole::Watch;
+    if owned_mac_operation(v) {return role==MacRole::Desktop || (watching && multi_cleanup(v))}
     match v["op"].as_str() {
         Some("peer_poll"|"peer_receive"|"peer_close"|"peer_end_media"|"peer_video_request"
             |"peer_input"|"peer_input_batch"|"peer_release_all"|"peer_metrics") => true,
         // Owned, non-watch, non-assist Mac desktop only: TERM and Message 27 port mapping.
         Some("peer_terminal"|"peer_port_mapping_attach"|"peer_port_mapping_stop") => role==MacRole::Desktop,
-        Some("peer_clipboard") => !watching || matches!(v["event"]["action"].as_str(),Some("disable"|"status")),
+        Some("peer_clipboard") => role==MacRole::Desktop || matches!(v["event"]["action"].as_str(),Some("disable"|"status")),
         Some("peer_setting") => match v["event"]["kind"].as_str() {
             // Independent role allowlist: lock/auto-lock 10/19 are owned-desktop only.
             Some("watch") => true,
@@ -238,6 +274,11 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
  let op=v["op"].as_str().unwrap_or("");
  if let Some(result)=ws_op(&v){return result;}
  if op.starts_with("peer_"){
+    // A Mac capture-5 room has no desktop, even before the peer has opened.
+    if op!="peer_start" && !files_only_operation(op) {
+        let handle=account_lab(c.slot);let l=handle.lock().unwrap();
+        if l.mac_target && l.capture_type==5{return err("mac_desktop_only")}
+    }
     match op {
       "peer_start" => {
         let handle=account_lab(c.slot);let mut l=handle.lock().unwrap();
@@ -245,11 +286,14 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         let assist=l.assistance;
         if assist && (v["multiVideo"]==true || l.multi_video) {return err("assistance_multi_video_unsupported")}
         if !c.logged() || !l.authorize_peer(&v) {return err("unverified_peer_generation")}
-        if l.mac_target && matches!(l.capture_type,8|PORT_MAPPING) && !l.mac_tool_room(c){return err("mac_desktop_only")}
-        if l.mac_target && (["filesOnly","catalogOnly","lockOnly","multiVideo"].iter().any(|k|v[*k]==true)
-            || !matches!(l.capture_type,1|8|PORT_MAPPING)
+        if l.mac_target && (matches!(l.capture_type,5|7|8|PORT_MAPPING)||l.multi_video) && !l.mac_tool_room(c){return err("mac_desktop_only")}
+        if l.mac_target && (v["lockOnly"]==true
+            || !matches!(l.capture_type,1|5|7|8|PORT_MAPPING)
+            || (l.capture_type==7)!=(v["catalogOnly"]==true)
+            || l.multi_video!=(v["multiVideo"]==true)
             || (l.capture_type==8)!=(v["terminalOnly"]==true)
-            || ((l.capture_type==8 || l.capture_type==PORT_MAPPING || v["terminalOnly"]==true) && (l.mac_watch || l.assistance))
+            || (l.capture_type==5)!=(v["filesOnly"]==true)
+            || ((l.capture_type==5 || l.capture_type==8 || l.capture_type==PORT_MAPPING || v["terminalOnly"]==true) && (l.mac_watch || l.assistance))
             || !l.signal.active()) {return err("mac_desktop_only")}
         if l.capture_type == PORT_MAPPING {
           if !c.logged() || !l.signal.active() { return err("port_mapping_room_required"); }
@@ -267,6 +311,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         }
         if v["filesOnly"]!=true&&v["catalogOnly"]!=true&&v["lockOnly"]!=true&&v["terminalOnly"]!=true&&l.decoder_envelope.is_none(){return err("primary_decoder_not_ready")}
         l.desktop.peer_start(&v["config"]);
+        if l.mac_tool_room(c) && l.capture_type==1 { l.mac_desktop.peer_start(&v["config"]); }
         let mut request=v;
         request["decoderCodec"]=json!(l.decoder_envelope.map(|d|d.2).unwrap_or(1));
         request["decoderLevel"]=json!(l.decoder_envelope.map(|d|d.3).unwrap_or(31));
@@ -285,7 +330,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
           request["rendererLimit"]=json!(unsafe{s5_video_slot_max_instances(0,l.primary_generation)}.min(crate::advanced_controls::MAX_SCREENS as u32));
         }
         let result=crate::peer::call(request);
-        if !result["offer"].is_string(){l.desktop=Default::default()}
+        if !result["offer"].is_string(){l.desktop=Default::default();l.mac_desktop=Default::default()}
         return result;
       }
       "peer_receive" if v["event"]["type"]=="answer" => {
@@ -293,18 +338,51 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         let handle=account_lab(c.slot);let mut l=handle.lock().unwrap();
         if result["answered"]==true && result.get("error").is_none() {
           l.desktop.peer_answer(v["event"]["sdp"].as_str().unwrap_or(""));
-        } else {l.desktop=Default::default()}
+          l.mac_desktop.peer_answer(v["event"]["sdp"].as_str().unwrap_or(""));
+        } else {l.desktop=Default::default();l.mac_desktop=Default::default()}
         return result;
+      }
+      "peer_clipboard"=>{
+        let handle=account_lab(c.slot);let l=handle.lock().unwrap();
+        let cleanup=matches!(v["event"]["action"].as_str(),Some("disable"|"status"));
+        if l.capture_type!=1 || l.room_generation==0 || v["roomGeneration"].as_u64()!=Some(l.room_generation)
+           || (!cleanup && (l.assistance || l.clipboard_watch || l.mac_watch || !l.signal.active() || !c.logged() || c.suspended)) {
+            return err("clipboard_desktop_required")
+        }
+        let mut request=v;
+        request["allowFileOffers"]=json!(l.mac_tool_room(c)&&!l.clipboard_watch);
+        return crate::peer::call(request)
       }
       "peer_terminal"|"peer_files_prepare"|"peer_files_status"|"peer_files_read"=>{
         let handle=account_lab(c.slot);let l=handle.lock().unwrap();
         let mut request=v;
         // The peer worker is shared by slots. Never trust a bridge-supplied generation.
         request["toolRoom"]=json!(if l.mac_tool_room(c){l.room_generation}else{0});
+        if request["event"].get("desktopSource").is_some() &&
+           (!l.mac_tool_room(c)||l.capture_type!=1||l.clipboard_watch||
+            request["roomGeneration"].as_u64()!=Some(l.room_generation)){
+          return err("mac_desktop_only")
+        }
         if l.mac_target && (request["toolRoom"]==0 ||
-            !(l.capture_type==1 || (request["op"]=="peer_terminal"&&l.capture_type==8))){
+            (request["op"]!="peer_terminal" && request["roomGeneration"].as_u64()!=Some(l.room_generation)) ||
+            !(l.capture_type==1 || (request["op"]=="peer_terminal"&&l.capture_type==8)
+              || (l.capture_type==5 && matches!(request["op"].as_str(),Some("peer_files_prepare"|"peer_files_status"|"peer_files_read"))))){
          return err("mac_desktop_only")
         }
+        return crate::peer::call(request);
+      }
+      _ if owned_mac_operation(&v) || (op=="peer_advanced" && matches!(v["event"]["action"].as_str(),Some("switch_screen"|"set_display_mode")))=>{
+        let handle=account_lab(c.slot);let l=handle.lock().unwrap();
+        let scoped=l.mac_tool_room(c) && (l.capture_type==1 ||
+            (op=="peer_catalog" && l.capture_type==7 && v["event"]["action"]!="launch"));
+        // An existing multi-window desktop must still be able to release slots in watch mode.
+        let cleanup=l.mac_target && l.multi_video && !l.assistance && l.capture_type==1 && l.room_generation!=0 &&
+            l.mac_watch && l.signal.active() && c.logged() && !c.suspended && multi_cleanup(&v);
+        if l.mac_target && owned_mac_operation(&v) && ((!scoped && !cleanup)
+            || v["roomGeneration"].as_u64()!=Some(l.room_generation)
+            || (op=="peer_multi" && !l.multi_video)) {return err("mac_desktop_only")}
+        let mut request=v;
+        request["toolRoom"]=json!(if scoped||cleanup{l.room_generation}else{0});
         return crate::peer::call(request);
       }
       "peer_setting" if v["event"]["kind"]=="watch"=>{
@@ -312,15 +390,16 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         let mut request=v;
         request["toolRoom"]=json!(l.room_generation);
         let result=crate::peer::call(request);
+        if result["localApplied"]==true{l.clipboard_watch=result["watch"]==true;}
         if l.mac_target && result["localApplied"]==true{
          l.mac_watch=result["watch"]==true;
-         if l.mac_watch{l.borrowed_mapping=false;}
+         if l.mac_watch{l.borrowed_mapping=false;l.mac_desktop=Default::default();}
         }
         return result;
       }
       "peer_close"|"peer_end_media" => {
         let handle=account_lab(c.slot);let mut l=handle.lock().unwrap();
-        l.desktop=Default::default();
+        l.desktop=Default::default();l.mac_desktop=Default::default();
         if l.mac_target{l.mapping_stopping=true;}
       }
       _=>()
@@ -335,7 +414,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
       l.peer_config=Some(result["peerConfig"].clone());
       result["roomGeneration"]=json!(l.room_generation);
     }
-    if l.signal.active(){l.desktop.observe_signal(&result)}else{l.desktop=Default::default();if was_active{l.prepare_session_close();}}
+    if l.signal.active(){l.desktop.observe_signal(&result);if l.mac_tool_room(c){l.mac_desktop.observe_signal(&result)}else{l.mac_desktop=Default::default()}}else{l.desktop=Default::default();l.mac_desktop=Default::default();if was_active{l.prepare_session_close();}}
     return result
  }
  match op {
@@ -370,6 +449,17 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
     }else{l.stop_port_mapping()}
   },
   "privacy_wallpaper_request"=>{
+   // Wallpaper selection never creates or reads a Windows password binding.
+   let denied=||json!({"error":"owned_desktop_required"});
+   if l.assistance || l.mac_watch {return denied()}
+   if l.mac_target {
+    let Some(target)=l.mac_wallpaper_target(c,&v) else{return denied()};
+    if !crate::peer::mac_wallpaper_ready(l.room_generation){return denied()}
+    // Recheck the live room after the ticket round trip, before sending bytes.
+    if v["action"]=="check_upload" {return json!({"allowed":true})}
+    return crate::privacy_wallpaper::request(c,target,&v);
+   }
+   if !matches!(v["action"].as_str(),Some("list"|"select")){return denied()}
    // The one-use selection is consumed by join; use the authenticated active
    // desktop binding for settings made after the connection has been opened.
    if !c.logged()||c.suspended||!l.signal.active()||l.capture_type!=1||!v["deviceKey"].as_str().is_some_and(|key|l.desktop.owns_current(c,key)){return err("owned_desktop_required")}
@@ -411,10 +501,13 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    let legacy=v["legacy"]==true;
    if legacy&&!l.assist_fallback{return err("assistance_fallback_not_authorized")}
    if v["multiVideo"]==true {return err("assistance_multi_video_unsupported")}
+   if v["filesOnly"]==true {return err("assistance_file_transfer_forbidden")}
+   if ["terminalOnly","catalogOnly","lockOnly"].iter().any(|k|v[*k]==true)||v.get("portMapping").is_some(){return err("assistance_tool_forbidden")}
    let client_type=match session_client_type(c){Ok(t)=>t,Err(e)=>return err(e)};
    let decoder=match decoder_envelope(&v,false){Ok(d)=>Some(d),Err(e)=>return err(e)};
+   l.clipboard_watch=true;
    l.assistance=true;l.cursor_capture=None;l.mac_target=false;l.mac_watch=false;
-   l.client_type=Some(client_type);l.leave=None;l.desktop=Default::default();l.multi_video=false;l.preferred_fps=None;l.decoder_envelope=decoder;l.capture_type=1;l.assist_fallback=false;l.assist_v2=!legacy;l.selected=None;l.offer_delay=v["offerDelayMs"].as_u64().unwrap_or(0).min(3000);
+   l.client_type=Some(client_type);l.leave=None;l.desktop=Default::default();l.mac_desktop=Default::default();l.multi_video=false;l.preferred_fps=None;l.decoder_envelope=decoder;l.capture_type=1;l.assist_fallback=false;l.assist_v2=!legacy;l.selected=None;l.offer_delay=v["offerDelayMs"].as_u64().unwrap_or(0).min(3000);
    let path=if legacy{"/api/v1/room/join/share/by_code"}else{"/api/v2/room/join/share/by_code"};
    let mut r=c.request("assist_join",path,Some(json!({"connect_id":id,"connect_code":code})));
    // Only an opaque comparison key survives clearing the invitation credentials.
@@ -437,13 +530,15 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    if let Some((_,kind))=&c.pending{return err(if kind=="join"||kind=="assist_join"{"join_request_pending"}else{"auth_busy"})}
    if l.joined(){return err("session_already_active")}
    if !c.has_device_snapshot(){return err("device_list_unavailable")}
-   let Some(key)=l.selected.as_deref() else{return err("device_selection_required")};
-   if v["deviceKey"].as_str()!=Some(key){return err("selection_confirmation_mismatch")}
+   let Some(key)=l.selected.clone() else{return err("device_selection_required")};
+   if v["deviceKey"].as_str()!=Some(key.as_str()){return err("selection_confirmation_mismatch")}
    let Some(dev)=l.targets.iter().find(|d|d["key"]==key&&desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))else{return err("device_no_longer_online")};
    let mac=crate::devices::mac_desktop(dev);
    if mac&&v.get("watch").is_some_and(|watch|!watch.is_boolean()){return err("invalid_watch")}
-   let mac_tool_ok=dev["platform"]==4&&!c.suspended&&v["watch"]!=true&&(mapping.is_some() || v["terminalOnly"]==true);
-   if mac && ((data_only && !mac_tool_ok) || v["multiVideo"]==true) {return err("mac_desktop_only")}
+   let mac_owner=dev["platform"]==4&&!c.suspended&&v["watch"]!=true;
+   let mac_tool_ok=mac_owner&&(mapping.is_some() || v["terminalOnly"]==true || v["catalogOnly"]==true || v["filesOnly"]==true);
+   if mac && ((data_only && !mac_tool_ok) || (v["multiVideo"]==true &&
+       (!mac_owner || data_only || force_join || session_client_type(c)!=Ok(3)))) {return err("mac_desktop_only")}
    let client_type=match session_client_type(c){Ok(t)=>t,Err(e)=>return err(e)};
    // A refresh can land while the renderer is being prepared. Check the projected
    // participant identity at the last local point before creating the join POST.
@@ -464,9 +559,14 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    let path=format!("/api/v1/room/join/by_device/{}",segment(dev["device_id"].as_str().unwrap()));
    let (cursor_capture,cursor_target)=if mac{(None,"mac")}else if data_only{(None,"data_only")}else{windows_cursor_capture(dev,client_type,&v["captureWindowsCursor"])};
    let leave=RoomLeave{source:LeaveSource::Owned,device:dev["device_id"].as_str().unwrap().into(),client:c.id.client_id.clone(),owner:c.account.user_id.clone(),accepted:false,participant:None};
+   let mac_platform=dev["platform"]==4;
    l.desktop=if !mac && v["watch"]==false && !data_only {
-     crate::unlock_binding::BoundDesktop::for_device(c,key)
+     crate::unlock_binding::BoundDesktop::for_device(c,&key)
    }else{Default::default()};
+   l.mac_desktop=if mac && mac_platform && v["watch"]==false && !data_only {
+     crate::unlock_binding::BoundDesktop::for_mac_device(c,&key)
+   }else{Default::default()};
+   l.clipboard_watch=v["watch"]==true;
    l.assistance=false;l.mac_target=mac;l.mac_watch=mac && v["watch"]==true;
    l.cursor_capture=cursor_capture;
    l.leave=Some(leave);
@@ -505,7 +605,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
        Ok(mac)=>l.mac_target=mac,
        Err(reason)=>{
          if kind=="join" {if let Some(leave)=l.leave.as_mut(){leave.source=LeaveSource::Conflict;}}
-         l.desktop=Default::default();l.port_mapping=None;l.client_type=None;l.decoder_envelope=None;
+         l.desktop=Default::default();l.mac_desktop=Default::default();l.port_mapping=None;l.client_type=None;l.decoder_envelope=None;
          let mut out=err(reason);
          out["roomJoined"]=json!(true);
          return out;
@@ -537,7 +637,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
     }
    }
   },
-  "session_cancel"=>{let mapping_stopped=l.prepare_session_close();l.client_type=None;l.cursor_capture=None;l.desktop=Default::default();l.decoder_envelope=None;
+  "session_cancel"=>{let mapping_stopped=l.prepare_session_close();l.client_type=None;l.cursor_capture=None;l.desktop=Default::default();l.mac_desktop=Default::default();l.decoder_envelope=None;
    let generation=std::mem::take(&mut l.room_generation);
    l.peer_config=None;
    let room=l.leave.take();
@@ -598,10 +698,11 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
     if !l.selected.as_ref().is_some_and(|key|l.targets.iter().any(|d|d["key"]==key.as_str()
       && selected_platform==Some((crate::devices::mac_desktop(d),harmony_host(d)))
       && desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))){l.selected=None;}
+    if l.mac_target && !l.mac_tool_room(c){l.mac_desktop=Default::default();}
    } else if devices { l.selected=None; }
-   if !c.logged(){l.stop_port_mapping();l.leave=None;l.desktop=Default::default();l.targets.clear();l.selected=None;}r
+   if !c.logged(){l.stop_port_mapping();l.leave=None;l.desktop=Default::default();l.mac_desktop=Default::default();l.targets.clear();l.selected=None;}r
   },
-  "logout"=>{l.prepare_session_close();l.retry_leave=None;l.room_generation=0;l.peer_config=None;l.stop_port_mapping();l.leave=None;l.desktop=Default::default();l.targets.clear();l.selected=None;c.call(v)},
+  "logout"=>{l.prepare_session_close();l.retry_leave=None;l.room_generation=0;l.peer_config=None;l.stop_port_mapping();l.leave=None;l.desktop=Default::default();l.mac_desktop=Default::default();l.targets.clear();l.selected=None;c.call(v)},
   _=>c.call(v)
  }
 }
@@ -1134,13 +1235,28 @@ pub fn cleanup(){
     assert_eq!(selection["macTarget"],true);
     assert_eq!(selection["harmonyHost"],false);
     let request=json!({"op":"join","deviceKey":key,"confirmed":true,"watch":watch,"captureWindowsCursor":true});
-    for role in ["filesOnly","catalogOnly","lockOnly","multiVideo"] {
+    for role in ["lockOnly","multiVideo"] {
      let mut tool=request.clone();
      tool[role]=json!(true);
-     assert_eq!(dispatch(&mut c,tool)["error"],"mac_desktop_only");
+     let expected=if role=="multiVideo"&&!watch{"primary_renderer_required"}else{"mac_desktop_only"};
+     assert_eq!(dispatch(&mut c,tool)["error"],expected);
      assert!(c.pending.is_none());
     }
-    for role in ["terminalOnly","portMapping"] {
+    // Owned Mac filesOnly is an independent data-only room, never watch mode.
+    let mut files=request.clone();files["filesOnly"]=json!(true);
+    if watch {
+     assert_eq!(dispatch(&mut c,files)["error"],"mac_desktop_only");
+     assert!(c.pending.is_none());
+    } else {
+     let issued_files=dispatch(&mut c,files);
+     assert!(issued_files["request"].is_object(),"{issued_files}");
+     assert_eq!(lab().lock().unwrap().capture_type,5);
+     assert!(!lab().lock().unwrap().mac_watch);
+     assert!(!lab().lock().unwrap().assistance);
+     dispatch(&mut c,json!({"op":"session_cancel"}));
+     assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":key}))["selectionValid"],true);
+    }
+    for role in ["terminalOnly","portMapping","catalogOnly"] {
      let mut tool=request.clone();
      tool[role]=if role=="portMapping"{json!({})}else{json!(true)};
      if watch {
@@ -1153,7 +1269,7 @@ pub fn cleanup(){
       }
       let accepted=dispatch(&mut c,tool);
       assert!(accepted["request"].is_object(),"{role}: {accepted}");
-      assert_eq!(lab().lock().unwrap().capture_type,if role=="portMapping"{PORT_MAPPING}else{8});
+      assert_eq!(lab().lock().unwrap().capture_type,if role=="portMapping"{PORT_MAPPING}else if role=="catalogOnly"{7}else{8});
       dispatch(&mut c,json!({"op":"session_cancel"}));
       assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":key}))["selectionValid"],true);
      }
@@ -1175,7 +1291,7 @@ pub fn cleanup(){
      assert_eq!(joined["cursorTarget"],"mac");
      assert!(lab().lock().unwrap().signal.active());
     }
-    assert!(unlock_context(&c).is_none());
+    assert!(unlock_context_for(&c,1).is_none()&&unlock_context_for(&c,4).is_none());
     assert_eq!(dispatch(&mut c,json!({"op":"privacy_wallpaper_request","deviceKey":key}))["error"],"owned_desktop_required");
     let start=dispatch(&mut c,json!({"op":"port_mapping_start","confirmed":true,"deviceKey":key}));
     assert_eq!(start["error"],if !watch&&publisher!=1{"invalid_port_mapping_options"}else{"port_mapping_desktop_required"});
@@ -1186,6 +1302,119 @@ pub fn cleanup(){
     }else{assert!(cancelled["leaveRequest"].is_object());}
    }
   }
+  *lab().lock().unwrap()=Lab::default();
+ }
+
+ #[test]
+ fn mac_files_only_uses_owned_platform4_room_and_blocks_watch_assist_and_desktop_tools() {
+  let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+  *lab().lock().unwrap()=Lab::default();
+  let mut c=core();
+  let dev=json!({"device_id":"synthetic-mac-files","platform":4,"status":"CONNECTED"});
+  c.pending=Some((9900,"devices".into()));
+  dispatch(&mut c,json!({"op":"response","id":9900,"httpStatus":200,
+    "body":json!({"code":0,"data":{"my_binded_devices":[dev]}}).to_string()}));
+  let key=crate::devices::key(&c,&dev).unwrap();
+  let selected=dispatch(&mut c,json!({"op":"select_device","deviceKey":key}));
+  assert_eq!(selected["macTarget"],true);
+  assert_eq!(selected["macTools"],true);
+  let join_files=|watch:bool|json!({"op":"join","deviceKey":key,"confirmed":true,"watch":watch,
+    "filesOnly":true,"viewerWidth":0,"viewerHeight":0,"viewerRefresh":0});
+  // Watch mode never gains an independent filesOnly room.
+  assert_eq!(dispatch(&mut c,join_files(true))["error"],"mac_desktop_only");
+  assert!(c.pending.is_none());
+  // Assistance-by-code never accepts filesOnly either.
+  let assist=json!({"op":"assist_join","confirmed":true,"connectId":"partner","connectCode":"sample",
+    "filesOnly":true,"viewerWidth":1280,"viewerHeight":720,"viewerRefresh":60});
+  assert_eq!(dispatch(&mut c,assist)["error"],"assistance_file_transfer_forbidden");
+  assert!(c.pending.is_none());
+  // A Mac identified only by OS text (no platform=4) stays excluded from owned filesOnly.
+  let other=json!({"device_id":"synthetic-macos-text","os":"macOS","status":"CONNECTED"});
+  c.pending=Some((9901,"devices".into()));
+  dispatch(&mut c,json!({"op":"response","id":9901,"httpStatus":200,
+    "body":json!({"code":0,"data":{"my_binded_devices":[dev,other]}}).to_string()}));
+  let other_key=crate::devices::key(&c,&other).unwrap();
+  assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":other_key}))["selectionValid"],true);
+  assert_eq!(dispatch(&mut c,json!({"op":"join","deviceKey":other_key,"confirmed":true,"filesOnly":true}))["error"],"mac_desktop_only");
+  assert!(c.pending.is_none());
+  assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":key}))["selectionValid"],true);
+  // Owned online platform=4 joins a data-only room with NO viewer/desktop setup.
+  let issued=dispatch(&mut c,join_files(false));
+  assert!(issued["request"].is_object(),"{issued}");
+  assert_eq!(lab().lock().unwrap().capture_type,5);
+  assert!(!lab().lock().unwrap().mac_watch);
+  assert!(!lab().lock().unwrap().assistance);
+  assert!(!lab().lock().unwrap().mac_tool_room(&c));
+  let room=json!({"code":0,"data":{"publisher_platform":4,"token":"fixture",
+    "signaling_list":["wss://synthetic.invalid"],"report_token":"fixture","report_url":"https://synthetic.invalid"}});
+  let joined=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,"body":room.to_string()}));
+  assert_eq!(joined["joinPassed"],true);
+  assert_eq!(joined["cursorTarget"],"mac");
+  let generation={let l=lab();let l=l.lock().unwrap();assert!(l.mac_tool_room(&c));assert_eq!(l.capture_type,5);assert!(!l.mac_desktop.enrolled());l.room_generation};
+  // peer_start accepts only the matching filesOnly role of this owned room.
+  {let handle=lab();let mut l=handle.lock().unwrap();l.peer_config=Some(json!({"synthetic":true}));}
+  let mut start=json!({"op":"peer_start","roomGeneration":generation,"config":{"synthetic":true},"filesOnly":true});
+  let desktop_start=dispatch(&mut c,start.clone());
+  assert!(desktop_start.get("error").is_none(),"{desktop_start}");
+  // The peer config is consumed once; re-arm for negative role assertions.
+  {let handle=lab();let mut l=handle.lock().unwrap();l.peer_config=Some(json!({"synthetic":true}));}
+  start["filesOnly"]=json!(false);
+  assert_eq!(dispatch(&mut c,start)["error"],"mac_desktop_only");
+  {let handle=lab();let mut l=handle.lock().unwrap();l.mac_watch=true;l.peer_config=Some(json!({"synthetic":true}));}
+  let watch_start=json!({"op":"peer_start","roomGeneration":generation,"config":{"synthetic":true},"filesOnly":true});
+  assert_eq!(dispatch(&mut c,watch_start)["error"],"mac_desktop_only");
+  {let handle=lab();let mut l=handle.lock().unwrap();l.mac_watch=false;}
+  // Only peer_files_* reach the peer; terminal stays closed for the filesOnly capture type.
+  for source in ["paste","copy","drop"]{
+   let request=json!({"op":"peer_files_prepare","roomGeneration":generation,"event":{"desktopSource":source,"op":"list"}});
+   assert_eq!(dispatch(&mut c,request)["error"],"mac_desktop_only");
+  }
+  for op in ["peer_files_prepare","peer_files_status","peer_files_read"] {
+   assert_eq!(dispatch(&mut c,json!({"op":op,"roomGeneration":generation+1,"toolRoom":generation}))["error"],"mac_desktop_only");
+   let result=dispatch(&mut c,json!({"op":op,"toolRoom":0,"roomGeneration":generation}));
+   assert!(result.get("error").is_none(),"{op}: {result}");
+  }
+  let terminal=dispatch(&mut c,json!({"op":"peer_terminal","toolRoom":generation,"event":{"action":"open"}}));
+  assert_eq!(terminal["error"],"mac_desktop_only");
+  for op in ["peer_input","peer_input_batch","peer_touch","peer_catalog","peer_multi","peer_advanced",
+      "peer_setting","peer_microphone","peer_clipboard","peer_port_mapping_attach","peer_video_request","peer_metrics"] {
+   let command=json!({"op":op,"roomGeneration":generation,"toolRoom":generation,"event":{"confirmed":true,"action":"super_screen","kind":"shutdown"}});
+   assert_eq!(dispatch(&mut c,command)["error"],"mac_desktop_only","{op}");
+  }
+  for action in ["list","select","upload_ticket","check_upload","bind_custom"] {
+   let command=json!({"op":"privacy_wallpaper_request","deviceKey":key,"action":action,"roomGeneration":generation});
+   assert_eq!(dispatch(&mut c,command)["error"],"owned_desktop_required","{action}");
+  }
+  assert_eq!(dispatch(&mut c,json!({"op":"port_mapping_start","confirmed":true,"deviceKey":key}))["error"],"port_mapping_desktop_required");
+  // Cancellation clears the room and late file calls cannot reuse it.
+  let cancelled=dispatch(&mut c,json!({"op":"session_cancel"}));
+  assert!(cancelled["leaveRequest"].is_object());
+  assert_eq!(dispatch(&mut c,json!({"op":"peer_files_status"}))["error"],"mac_desktop_only");
+  *lab().lock().unwrap()=Lab::default();
+ }
+
+ #[test]
+ fn windows_files_only_keeps_watch_flag_and_ct5_after_mac_files_only_changes() {
+  let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+  *lab().lock().unwrap()=Lab::default();
+  let mut c=core();
+  let key=refresh(&mut c);
+  select(&mut c,&key);
+  let issued=dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"watch":true,"filesOnly":true}));
+  assert!(issued["request"].is_object(),"{issued}");
+  assert_eq!(lab().lock().unwrap().capture_type,5);
+  assert!(lab().lock().unwrap().mac_target==false);
+  assert_eq!(issued.get("cursorTarget"),None);
+  let room=json!({"code":0,"data":{"token":"fixture","signaling_list":["wss://synthetic.invalid"],
+    "report_token":"fixture","report_url":"https://synthetic.invalid"}});
+  let joined=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,"body":room.to_string()}));
+  assert_eq!(joined["joinPassed"],true);
+  let generation=lab().lock().unwrap().room_generation;
+  {let handle=lab();let mut l=handle.lock().unwrap();l.peer_config=Some(json!({"synthetic":true}));}
+  let started=dispatch(&mut c,json!({"op":"peer_start","roomGeneration":generation,"config":{"synthetic":true},"filesOnly":true}));
+  assert!(started.get("error").is_none(),"{started}");
+  assert!(dispatch(&mut c,json!({"op":"peer_files_status"})).get("error").is_none());
+  dispatch(&mut c,json!({"op":"session_cancel"}));
   *lab().lock().unwrap()=Lab::default();
  }
 
@@ -1298,7 +1527,7 @@ pub fn cleanup(){
   }
   assert!(room_mac(true,&Value::Null,false).is_ok()); // 自有设备缺 publisher_platform 沿用已选设备
   assert!(room_mac(true,&Value::Null,true).is_err());
-  for op in ["peer_catalog","peer_multi","peer_microphone"] {
+  for op in ["peer_microphone","peer_unknown"] {
    assert!(!mac_operation(&json!({"op":op}),false));
   }
   for op in ["peer_terminal","peer_port_mapping_attach","peer_port_mapping_stop"] {
@@ -1315,14 +1544,14 @@ pub fn cleanup(){
   }
   assert_eq!(mac_role(false,true),MacRole::Assist);
   assert_eq!(mac_role(true,true),MacRole::Watch);
-  for kind in ["reboot","shutdown","resolution","host_mute","quality","fps","chroma"] {
+  for kind in ["resolution","quality","chroma","unlock"] {
    assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false),"{kind}");
   }
   assert!(mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy","value":2}}),false));
   assert!(mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy","value":1}}),false));
   assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy","value":3}}),false));
   assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy"}}),false));
-  for kind in ["auto_lock","lock_now"] {
+  for kind in ["auto_lock","lock_now","reboot","shutdown","host_mute","fps"] {
    assert!(mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false),"kind {kind}");
    for role in [MacRole::Watch,MacRole::Assist] {
     assert!(!mac_operation_role(&json!({"op":"peer_setting","event":{"kind":kind}}),role),"role lock {kind}");
@@ -1335,14 +1564,31 @@ pub fn cleanup(){
   let watch_assist=mac_role(true,true);
   assert!(!mac_operation_role(&json!({"op":"peer_clipboard","event":{"action":"send"}}),watch_assist));
   assert!(!mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"lock_now"}}),watch_assist));
-  assert!(!mac_operation(&json!({"op":"peer_advanced","event":{"action":"super_screen"}}),false));
+  for req in [
+   json!({"op":"peer_advanced","event":{"action":"super_screen"}}),
+   json!({"op":"peer_advanced","event":{"action":"set_display_mode","dpiScale":125}}),
+   json!({"op":"peer_multi","event":{"action":"open","screenId":4}}),
+   json!({"op":"peer_multi","event":{"action":"claim"}}),
+   json!({"op":"peer_catalog","event":{"action":"scan"}}),
+   json!({"op":"peer_catalog","event":{"action":"launch"}}),
+  ] {
+   assert!(mac_operation_role(&req,MacRole::Desktop));
+   for role in [MacRole::Watch,MacRole::Assist]{assert!(!mac_operation_role(&req,role));}
+  }
   for action in ["status","switch_screen","set_display_mode"] {
    assert!(mac_operation(&json!({"op":"peer_advanced","event":{"action":action}}),false));
+  }
+  for action in ["create_virtual_screen","delete_virtual_screen"] {
+   assert!(mac_operation(&json!({"op":"peer_advanced","event":{"action":action}}),false),"desktop {action}");
+   for role in [MacRole::Watch,MacRole::Assist] {
+    assert!(!mac_operation_role(&json!({"op":"peer_advanced","event":{"action":action}}),role),"{action} role {role:?}");
+   }
   }
   for op in ["peer_input","peer_input_batch","peer_release_all","peer_clipboard","peer_close"] {
    assert!(mac_operation(&json!({"op":op}),false));
   }
-  for action in ["send","listen","peek","applied"] {
+  for action in ["send","listen","peek","applied","fallback"] {
+    assert!(!mac_operation_role(&json!({"op":"peer_clipboard","event":{"action":action}}),MacRole::Assist));
     assert!(!mac_operation(&json!({"op":"peer_clipboard","event":{"action":action}}),true));
   }
   assert!(mac_operation(&json!({"op":"peer_clipboard","event":{"action":"disable"}}),true));
@@ -1420,9 +1666,9 @@ pub fn cleanup(){
     assert_eq!(selected["macTarget"],true);assert_eq!(selected["macTools"],platform==4);
     assert_eq!(dispatch(&mut c,json!({"op":"join","confirmed":true,"deviceKey":key,"terminalOnly":true,"watch":"false"}))["error"],"invalid_watch");
     if platform.is_null(){
-     for role in ["portMapping","terminalOnly"]{
+     for role in ["portMapping","terminalOnly","catalogOnly","multiVideo"]{
       let mut request=json!({"op":"join","confirmed":true,"deviceKey":key,"watch":false});
-      request[role]=if role=="terminalOnly"{json!(true)}else{json!({})};
+      request[role]=if role=="portMapping"{json!({})}else{json!(true)};
       assert_eq!(dispatch(&mut c,request)["error"],"mac_desktop_only");
      }
     }
@@ -1432,8 +1678,20 @@ pub fn cleanup(){
      "body":json!({"code":0,"data":room}).to_string()}));
     assert_eq!(joined["joinPassed"],true);
     assert_eq!(lab().lock().unwrap().mac_tool_room(&c),platform==4);
+    for source in ["paste","copy","drop"]{
+     let generation=lab().lock().unwrap().room_generation;
+     let event=json!({"op":"peer_files_prepare","roomGeneration":generation,"event":{"desktopSource":source,"op":"list"}});
+     assert_eq!(dispatch(&mut c,event.clone())["error"]=="mac_desktop_only",platform.is_null());
+     lab().lock().unwrap().clipboard_watch=true;
+     assert_eq!(dispatch(&mut c,event.clone())["error"],"mac_desktop_only");
+     lab().lock().unwrap().clipboard_watch=false;
+     lab().lock().unwrap().assistance=true;
+     assert_eq!(dispatch(&mut c,event)["error"],"mac_desktop_only");
+     lab().lock().unwrap().assistance=false;
+    }
     for op in ["peer_terminal","peer_files_read","peer_files_status","peer_files_prepare"]{
-     let request=json!({"op":op,"toolRoom":777});
+     let generation=lab().lock().unwrap().room_generation;
+     let request=json!({"op":op,"toolRoom":777,"roomGeneration":generation});
      assert_eq!(dispatch(&mut c,request.clone())["error"]=="mac_desktop_only",platform.is_null());
      lab().lock().unwrap().mac_watch=true;
      assert_eq!(dispatch(&mut c,request.clone())["error"],"mac_desktop_only");
@@ -1448,6 +1706,88 @@ pub fn cleanup(){
     l.leave.as_mut().unwrap().owner="another-account".into();assert!(!l.mac_tool_room(&c));
    }
    *lab().lock().unwrap()=Lab::default();
+  }
+  #[test]
+  fn mac_catalog_wallpaper_and_settings_are_scoped_to_the_accepted_room() {
+   let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+   for catalog in [true,false] {
+    *lab().lock().unwrap()=Lab::default();
+    let mut c=core();
+    let dev=json!({"device_id":"mac-catalog","platform":4,"status":"CONNECTED"});
+    c.pending=Some((5678,"devices".into()));
+    dispatch(&mut c,json!({"op":"response","id":5678,"httpStatus":200,
+      "body":json!({"code":0,"data":{"my_binded_devices":[dev]}}).to_string()}));
+    let key=crate::devices::key(&c,&dev).unwrap();
+    dispatch(&mut c,json!({"op":"select_device","deviceKey":key}));
+    let issued=dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"watch":false,"catalogOnly":catalog}));
+    let room=json!({"publisher_platform":4,"token":"fixture","signaling_list":["wss://synthetic.invalid"],"report_token":"","report_url":""});
+    let joined=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,
+       "body":json!({"code":0,"data":room}).to_string()}));
+    assert_eq!(joined["joinPassed"],true);
+    let generation=lab().lock().unwrap().room_generation;
+    let mut wallpaper=json!({"deviceKey":key,"roomGeneration":generation,"action":"list"});
+    // No live OHOS peer in host tests. A refusal must be local to the
+    // wallpaper action, with neither a signed request nor a signal error.
+    let handle=lab();
+    for action in ["upload_ticket","check_upload","bind_custom"] {
+     let upload=json!({"op":"privacy_wallpaper_request","action":action,"deviceKey":key,"roomGeneration":generation});
+     for (assist,watch) in [(true,false),(false,true),(false,false)] {
+      {let mut l=handle.lock().unwrap();l.assistance=assist;l.mac_watch=watch;
+       assert_eq!(l.mac_wallpaper_target(&c,&upload).is_some(),!catalog&&!assist&&!watch);}
+      assert_eq!(dispatch(&mut c,upload.clone()),json!({"error":"owned_desktop_required"}));
+      let l=handle.lock().unwrap();assert!(l.signal.active());assert_eq!(l.room_generation,generation);
+     }
+    }
+    {
+     let mut l=handle.lock().unwrap();
+     assert_eq!(l.mac_wallpaper_target(&c,&wallpaper).is_some(),!catalog);
+     if !catalog {
+      let target=l.mac_wallpaper_target(&c,&wallpaper).unwrap();
+      assert_eq!(crate::privacy_wallpaper::request(&c,target,&wallpaper)["request"]["method"],"GET");
+      for kind in ["preset","custom"]{
+       let select=json!({"action":"select","selectedType":kind,"presetId":if kind=="custom"{""}else{"1"}});
+       assert_eq!(crate::privacy_wallpaper::request(&c,target,&select)["request"]["method"],"PUT");
+      }
+     }
+     wallpaper["roomGeneration"]=json!(generation+1);assert!(l.mac_wallpaper_target(&c,&wallpaper).is_none());
+     wallpaper["roomGeneration"]=json!(generation);wallpaper["deviceKey"]=json!("wrong");assert!(l.mac_wallpaper_target(&c,&wallpaper).is_none());
+     wallpaper["deviceKey"]=json!(key);
+     if !catalog {
+      wallpaper["action"]=json!("upload_ticket");
+      for (field,value) in [("status",json!("DISCONNECTED")),("device_id",json!(c.id.device_id)),("platform",json!(1)),("platform",Value::Null)]{
+       let before=l.targets[0][field].clone();l.targets[0][field]=value;
+       assert!(l.mac_wallpaper_target(&c,&wallpaper).is_none());l.targets[0][field]=before;
+      }
+      let owner=c.account.user_id.clone();c.account.user_id="other-account".into();
+      assert!(l.mac_wallpaper_target(&c,&wallpaper).is_none());c.account.user_id=owner;
+      assert!(l.mac_wallpaper_target(&c,&wallpaper).is_some());
+     }
+    }
+    assert!(unlock_context_for(&c,1).is_none()&&unlock_context_for(&c,4).is_none());
+    for mut req in [
+     json!({"op":"peer_catalog","event":{"action":"scan"}}),
+     json!({"op":"peer_catalog","event":{"action":"launch","confirmed":true}}),
+     json!({"op":"peer_setting","event":{"kind":"host_mute","confirmed":true,"enabled":true}}),
+     json!({"op":"peer_setting","event":{"kind":"reboot","confirmed":true}}),
+     json!({"op":"peer_setting","event":{"kind":"shutdown","confirmed":true}}),
+     json!({"op":"peer_advanced","event":{"action":"super_screen","confirmed":true}}),
+     json!({"op":"peer_advanced","event":{"action":"create_virtual_screen","confirmed":true}}),
+     json!({"op":"peer_advanced","event":{"action":"delete_virtual_screen","confirmed":true,"id":4}}),
+    ] {
+     req["roomGeneration"]=json!(generation+1);req["toolRoom"]=json!(generation);
+     assert_eq!(dispatch(&mut c,req.clone())["error"],"mac_desktop_only");
+     req["roomGeneration"]=json!(generation);
+     let allowed=!catalog||req["event"]["action"]=="scan";
+     assert_eq!(dispatch(&mut c,req.clone())["hostProtocolOnly"]==true,allowed);
+     for (assist,watch) in [(true,false),(false,true)]{
+      {let handle=lab();let mut l=handle.lock().unwrap();l.assistance=assist;l.mac_watch=watch;
+       assert!(l.mac_wallpaper_target(&c,&wallpaper).is_none());}
+      assert_eq!(dispatch(&mut c,req.clone())["error"],"mac_desktop_only");
+     }
+     let handle=lab();let mut l=handle.lock().unwrap();l.assistance=false;l.mac_watch=false;
+    }
+    dispatch(&mut c,json!({"op":"session_cancel"}));
+   }
   }
   #[test]
   fn mac_owned_terminal_and_port_mapping_stop_before_refresh_and_reject_watch_assist() {
@@ -1600,5 +1940,54 @@ pub fn cleanup(){
    dispatch(&mut c,json!({"op":"session_cancel"}));*lab().lock().unwrap()=Lab::default();
   }
 
+
+
+ #[test]
+ fn mac_unlock_binding_role_and_platform_gates_are_strict_and_wallpaper_is_untouched(){
+  let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+  for (platform,watch,catalog,terminal,allowed) in [
+   (json!(4),false,false,false,true),(json!(1),false,false,false,false),(json!(4),true,false,false,false),
+   (json!(4),false,true,false,false),(json!(4),false,false,true,false),
+   (json!(1),true,false,false,false),
+   (Value::Null,false,false,false,false)
+  ]{
+   *lab().lock().unwrap()=Lab::default();
+   let mut c=core();c.id.device_id="synthetic-viewer".into();
+   let dev=json!({"device_id":"mac-target","platform":platform,"status":"CONNECTED","os":"macOS"});
+   c.pending=Some((777,"devices".into()));
+   dispatch(&mut c,json!({"op":"response","id":777,"httpStatus":200,"body":json!({"code":0,"data":{"my_binded_devices":[dev]}}).to_string()}));
+   let key=crate::devices::key(&c,&dev).unwrap();
+   dispatch(&mut c,json!({"op":"select_device","deviceKey":key}));
+   let mut req=json!({"op":"join","deviceKey":key,"confirmed":true,"watch":watch,"catalogOnly":catalog,"terminalOnly":terminal});
+   if catalog||terminal{req["viewerWidth"]=Value::Null;}
+   let issued=dispatch(&mut c,req);
+   assert!(issued["request"].is_object(),"{issued}");
+   let publisher=if platform.is_null(){json!(4)}else{platform.clone()};
+   let joined=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,"body":json!({"code":0,"data":{"publisher_platform":publisher,"token":"t","signaling_list":["wss://synthetic.invalid"],"report_token":"","report_url":""}}).to_string()}));
+   assert_eq!(joined["joinPassed"],true,"{joined}");
+   {let handle=lab();let l=handle.lock().unwrap();
+    assert_eq!(l.mac_desktop.enrolled(),allowed,"mac_desktop {platform} {watch}");
+    assert_eq!(l.desktop.enrolled(),platform==json!(1)&&!watch,"windows desktop binding only for Windows");
+   }
+   if watch {
+    let room=lab().lock().unwrap().room_generation;
+    for action in ["send","listen","peek","applied","fallback"]{
+     let reply=dispatch(&mut c,json!({"op":"peer_clipboard","roomGeneration":room,"event":{"action":action}}));
+     assert_eq!(reply["error"],"clipboard_desktop_required");
+    }
+   }
+   assert!(unlock_context_for(&c,4).is_none());
+   dispatch(&mut c,json!({"op":"session_cancel"}));
+  }
+  *lab().lock().unwrap()=Lab::default();
+  let mut c=core();
+  let ass=dispatch(&mut c,json!({"op":"assist_join","confirmed":true,"connectId":"cid","connectCode":"code","viewerWidth":1920,"viewerHeight":1080,"viewerRefresh":60}));
+  assert!(ass["request"].is_object());
+  dispatch(&mut c,json!({"op":"join_response","id":ass["request"]["id"],"httpStatus":200,"body":json!({"code":0,"data":{"publisher_platform":4,"publisher_device_id":"pub","token":"t","signaling_list":["wss://synthetic.invalid"],"report_token":"","report_url":""}}).to_string()}));
+  assert!(!lab().lock().unwrap().mac_desktop.enrolled());
+  assert!(unlock_context_for(&c,4).is_none());
+  dispatch(&mut c,json!({"op":"session_cancel"}));
+  *lab().lock().unwrap()=Lab::default();
+ }
 
 }

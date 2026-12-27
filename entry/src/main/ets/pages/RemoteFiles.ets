@@ -9,7 +9,7 @@ import { activeDataOwner } from './AccountDataScope';
 import { normalizeMacRemotePath, remoteFileErrorText } from './RemoteFilesModel';
 
 export interface FileEntry {kind:number;name:string;size:number;modified:number;path:string;}
-export interface FilesEvent {op:string;path?:string;directory?:string;name?:string;size?:number;modified?:number;foreground?:boolean;confirmed?:boolean;generation?:number;task?:number;offset?:number;base64?:string;token?:number;bytes?:number;}
+export interface FilesEvent {op:string;desktopSource?:string;batchCount?:number;clipboardRevision?:number;clipboardVersion?:number;budget?:number;path?:string;directory?:string;name?:string;size?:number;modified?:number;foreground?:boolean;confirmed?:boolean;generation?:number;task?:number;offset?:number;base64?:string;token?:number;bytes?:number;}
 export interface FilesCommand {op:string;event?:FilesEvent;}
 export interface FilesStatus {remoteDownloadPath?:string;generation:number;task:number;state:string;mode:string;directory:string;name:string;transferred:number;total:number;sentMessages:number;correlatedAcks:number;remoteComplete:boolean;localSaved:boolean;needUploadChunk:boolean;downloadAvailable:boolean;entries:FileEntry[];error?:string;requiresReconnect?:boolean;cleanupPending?:boolean;}
 interface FileChunk {available:boolean;generation:number;task:number;token:number;offset:number;bytes:number;base64:string;error?:string;}
@@ -63,7 +63,17 @@ export class RemoteFiles {
   private localOffset:number=0;
   private base64:util.Base64Helper=new util.Base64Helper();
   private macPosix:()=>boolean;
-  constructor(send:(c:FilesCommand)=>Promise<string>,macPosix:()=>boolean=()=>false){this.send=send;this.macPosix=macPosix;}
+  private desktopValid:(()=>boolean)|undefined=undefined;
+  constructor(send:(c:FilesCommand)=>Promise<string>,macPosix:()=>boolean=()=>false,desktopValid?:()=>boolean){
+    this.send=send;this.macPosix=macPosix;this.desktopValid=desktopValid;
+  }
+  // Only expose the app-owned URI after native exclusive publication and protocol completion.
+  savedDesktopUri():string{
+    const saved=this.completedDownload;
+    if(!this.desktopValid?.()||!saved||this.status.mode!=='download'||this.status.state!=='complete'||
+       !this.status.localSaved||saved.name!==this.status.name||saved.size!==this.status.total){return '';}
+    return fileUri.getUriFromPath(saved.path);
+  }
   setContext(context:common.UIAbilityContext):void{this.context=context;}
   enableHistory():void{this.historyOwner=activeDataOwner();}
   private async record(state:FilesStatus, result:string, folder:string='', fingerprint:string='', branch:string[]=[]):Promise<void>{
@@ -78,10 +88,10 @@ export class RemoteFiles {
   observe(fn:((s:FilesStatus,text:string)=>void)|undefined):void{this.observer=fn;this.emit();}
   setForeground(value:boolean):void{this.foreground=value;if(!value){this.cancel();}}
   private emit():void{if(this.observer){this.observer(this.status,this.text);}}
-  private current(run:number):void{if(run!==this.epoch||this.disposed||!this.foreground){throw new Error('file_ui_generation_changed');}}
+  private current(run:number):void{if(run!==this.epoch||this.disposed||!this.foreground||(this.desktopValid&&!this.desktopValid())){throw new Error('file_ui_generation_changed');}}
   private picker():picker.DocumentViewPicker{if(!this.context){throw new Error('file_picker_context_required');}return new picker.DocumentViewPicker(this.context);}
   private stopTimer():void{if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}}
-  private watch():void{this.stopTimer();this.timer=setInterval(()=>{this.refresh();},120);}
+  private watch():void{if(this.desktopValid){return;}this.stopTimer();this.timer=setInterval(()=>{this.refresh();},120);}
   private async closeFiles():Promise<void>{
     const a=this.input;const b=this.output;const directory=this.outputDirectory;const temporary=this.temporaryName;
     this.input=undefined;this.output=undefined;this.outputDirectory=undefined;this.temporaryName='';this.destinationName='';this.destinationFolder='';this.destinationBranch=[];
@@ -98,7 +108,10 @@ export class RemoteFiles {
   private idle(allowChoice:boolean=false):void{if((this.choice&&!allowChoice)||this.uploading||this.downloading||!['idle','complete','failed','canceled','disconnected'].includes(this.status.state)){throw new Error('file_operation_busy');}}
   private work(fn:(run:number)=>Promise<void>):Promise<void>{
     if(this.locked||this.disposed||!this.foreground){return Promise.resolve();}this.locked=true;const run=this.epoch;
-    this.active=(async()=>{try{await fn(run);}catch(error){if(run===this.epoch){
+    this.active=(async()=>{try{if(this.desktopValid){this.current(run);}await fn(run);}catch(error){
+      // The desktop batch owns its pump and scoped cleanup. Never cancel a different file window's task.
+      if(this.desktopValid){throw new Error(error instanceof Error?error.message:'mac_file_uri');}
+      if(run===this.epoch){
       this.stopTimer();const reason=error instanceof Error?error.message:'file_operation_failed';
       try{const current=JSON.parse(await this.send({op:'peer_files_status'})) as FilesStatus;if(current.state){this.status=current;}
         if(!['idle','complete','failed','canceled','disconnected'].includes(this.status.state)){const stopped=JSON.parse(await this.send({op:'peer_files_prepare',event:{op:'cancel',generation:this.status.generation}})) as FilesStatus;if(stopped.state){this.status=stopped;}}
@@ -130,7 +143,9 @@ export class RemoteFiles {
   async selectLocalUpload(path:string,name:string,directory:string):Promise<void>{return this.work(async(run:number)=>{
     this.idle();
     if(!safeLocalName(name)){throw new Error('unsafe_upload_name');}
-    const file=await fileIo.open(path,fileIo.OpenMode.READ_ONLY|fileIo.OpenMode.NOFOLLOW);
+    // A drag provider can supply a FIFO. Never wait for its writer before fstat.
+    const mode=fileIo.OpenMode.READ_ONLY|fileIo.OpenMode.NOFOLLOW;
+    const file=await fileIo.open(path,this.desktopValid?mode|fileIo.OpenMode.NONBLOCK:mode);
     this.input=file;this.current(run);
     const stat=await fileIo.stat(file.fd);this.current(run);
     if(!stat.isFile()||!Number.isSafeInteger(stat.size)||stat.size<0){throw new Error('upload_regular_safe_size_required');}
@@ -183,7 +198,7 @@ export class RemoteFiles {
     const temporary='.uu-partial-'+util.generateRandomUUID();
     this.output=filesNative.createExclusive(directory.fd,temporary);
     this.temporaryName=temporary;
-    this.current(run);this.localOffset=0;this.downloading=true;
+    this.current(run);if(this.desktopValid){this.completedDownload=undefined;}this.localOffset=0;this.downloading=true;
     await this.command({op:'download',path:selected.path,foreground:true,confirmed:true,generation:generation},run);this.watch();
   });}
   async refresh():Promise<void>{return this.work(async(run:number)=>{
@@ -207,6 +222,10 @@ export class RemoteFiles {
       const file=this.output;const directory=this.outputDirectory;
       if(file===undefined||!directory||this.localOffset!==this.status.total||(await fileIo.stat(file)).size!==this.status.total){throw new Error('download_save_size_mismatch');}
       await fileIo.fsync(file);this.current(run);await fileIo.close(file);this.output=undefined;this.current(run);
+      if(this.desktopValid){
+        await this.statusOnly(run);this.current(run);
+        if(this.status.state!=='download_save_ready'||this.status.error){throw new Error('stale_clipboard_command');}
+      }
       const fingerprint: string = filesNative.finishTemporary(directory.fd,this.temporaryName,this.destinationName);
       this.temporaryName='';
       await this.record(this.status,'complete',this.destinationFolder,fingerprint,this.destinationBranch);
@@ -234,6 +253,6 @@ export class RemoteFiles {
   });}
   async cancel():Promise<void>{const previous=this.active;this.epoch++;const run=this.epoch;this.stopTimer();const generation=this.status.generation;const raw=await this.send({op:'peer_files_prepare',event:{op:'cancel',generation:generation}}).catch(()=>'');await previous;await this.closeFiles();if(run!==this.epoch){return;}if(raw){const state=JSON.parse(raw) as FilesStatus;if(state.state){this.status=state;}}this.text=this.status.requiresReconnect?'已停止本机传输，请重新连接文件通道。':'已取消传输。';this.emit();}
   async connectionLost():Promise<void>{this.epoch++;this.stopTimer();await this.active;const choice=this.choice;if(choice&&!this.uploading&&!this.downloading){choice.directory='';}else{await this.closeFiles();}this.status.state='disconnected';this.status.mode='';this.status.entries=[];this.status.requiresReconnect=true;this.status.error=undefined;this.text=choice?'文件连接已中断；已保留 '+choice.name+'，重新连接后请确认接收目录。':'文件连接已中断，未完成的传输请重新选择后重试。';this.emit();}
-  async disconnect():Promise<void>{this.foreground=false;this.epoch++;this.stopTimer();await this.active;await this.closeFiles();this.status.state='disconnected';this.text='连接已断开，文件资源已释放';this.emit();}
+  async disconnect():Promise<void>{this.foreground=false;this.epoch++;this.stopTimer();if(this.desktopValid){await this.active.catch(()=>{});}else{await this.active;}await this.closeFiles();this.status.state='disconnected';this.text='连接已断开，文件资源已释放';this.emit();}
   async dispose():Promise<void>{this.disposed=true;await this.disconnect();this.observer=undefined;this.context=undefined;}
 }

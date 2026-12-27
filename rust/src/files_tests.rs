@@ -1,4 +1,155 @@
 use super::*;
+
+fn desktop_list(source:&str)->(FileState,Vec<Outbound>){
+ let mut f=FileState::default();f.set_mac_posix(true);
+ let paths=vec!["/Users/m/Downloads/a".into()];
+ let event=json!({"desktopSource":source,"batchCount":1,"generation":f.generation,"op":"list","path":"~/Downloads/","foreground":true,"confirmed":true});
+ let out=f.prepare_desktop(&event,Some(&paths),0).unwrap();
+ (f,out)
+}
+fn desktop_listing_response(f:&mut FileState,out:&[Outbound],size:u64){
+ let mut body=id(f.task,0);
+ wire::bytes(2,b"/Users/m/Downloads",&mut body);
+ wire::bytes(3,&row(4,"a","/Users/m/Downloads/a",size),&mut body);
+ wire::int(4,1,&mut body);
+ assert!(response(f,out,7,body).is_empty());
+ assert_eq!(f.state,"complete");
+}
+#[test]
+fn mac_clipboard_download_requires_listed_bound_home_size_and_revocable_blocks(){
+ let (mut f,out)=desktop_list("copy");
+ desktop_listing_response(&mut f,&out,4);
+ let paths=vec!["/Users/m/Downloads/a".into()];
+ let mut event=json!({"desktopSource":"copy","batchCount":1,"generation":f.generation,"op":"download","path":paths[0],"budget":3,"foreground":true,"confirmed":true});
+ assert_eq!(f.prepare_desktop(&event,Some(&paths),102).unwrap_err(),"mac_file_size_limit");
+ event["budget"]=json!(4);
+ assert!(f.prepare_desktop(&event,None,102).is_err());
+ let mut link=f.entries[0].clone();
+ link["kind"]=json!(5);link["size"]=json!(crate::mac_desktop_files::MAX_BYTES+1);
+ f.entries.insert(0,link);
+ assert_eq!(f.prepare_desktop(&event,Some(&paths),102).unwrap_err(),"download_requires_listed_file");
+ f.entries.remove(0);
+ let home=f.mac_home.take();
+ assert_eq!(f.prepare_desktop(&event,Some(&paths),102).unwrap_err(),"mac_file_home_unverified");
+ f.mac_home=home;
+ let out=f.prepare_desktop(&event,Some(&paths),102).unwrap();
+ let mut info=nested(1,b"a");wire::int(2,4,&mut info);
+ let mut b=id(f.task,0);wire::int(2,1,&mut b);wire::bytes(3,&info,&mut b);response(&mut f,&out,2,b);
+ let mut start=id(f.task,1);wire::int(3,4,&mut start);
+ let ack=host(&mut f,900,3,start);
+ block(&mut f,0,b"data");
+ let read=json!({"desktopSource":"copy","generation":f.generation,"task":f.task});
+ assert_eq!(f.read_desktop_chunk(&read)["available"],true);
+ assert_eq!(f.read_desktop_chunk(&json!({"desktopSource":"copy","generation":f.generation,"task":f.task+1}))["error"],"stale_file_generation");
+ let mut clipboard=crate::clipboard::Clipboard::default();
+ f.bind_desktop_guard(clipboard.desktop_guard());
+ let send_guard=f.desktop_guard().unwrap();
+ clipboard.revoke(7);
+ assert!(send_guard.has_changed().unwrap());
+ assert_eq!(f.read_desktop_chunk(&read)["available"],false);
+ assert_eq!(f.tick(202).len(),2); // negative block ACK + task cancellation
+ assert!(ack[0].revoked.has_changed().unwrap());
+ assert!(f.tick(203).is_empty());
+}
+#[test]
+fn mac_clipboard_paste_is_scoped_to_downloads_and_tcc_is_recoverable(){
+ let (mut f,out)=desktop_list("paste");
+ let mut denied=id(f.task,0);wire::int(4,4,&mut denied);
+ response(&mut f,&out,7,denied);
+ assert_eq!(f.snapshot()["error"],"remote_file_error_4");
+ assert!(!f.requires_reconnect);
+ for bad in ["~/../x","/Users/other/Downloads","~/Desktop/","C:\\Downloads"]{
+  let v=json!({"desktopSource":"paste","batchCount":1,"op":"list","path":bad,"generation":f.generation,"foreground":true,"confirmed":true});
+  assert!(f.prepare_desktop(&v,None,102).is_err());
+ }
+ assert!(f.prepare(&json!({"op":"list","path":"~/","foreground":true,"confirmed":true}),103).is_ok());
+ let old=f.generation;
+ let mut clip=crate::clipboard::Clipboard::default();
+ f.bind_desktop_guard(clip.desktop_guard());
+ clip.revoke(1);
+ assert!(f.tick(104).is_empty());
+ assert_eq!(old,f.generation); // ordinary file panel unaffected
+}
+#[test]
+fn mac_drop_revoked_before_send_and_cancel_does_not_touch_mapping(){
+ let (mut f,out)=desktop_list("drop");
+ let mut clip=crate::clipboard::Clipboard::default();
+ f.bind_desktop_guard(clip.desktop_guard());
+ let guard=f.desktop_guard().unwrap();
+ assert!(clip.revoke(2));
+ assert!(guard.has_changed().unwrap());
+ assert!(f.on_packet(FILE,&wire::envelope(9,27,b"mapping"),3).unwrap().is_empty());
+ assert!(f.tick(4).is_empty());
+ assert!(out[0].revoked.has_changed().unwrap());
+ assert_eq!(f.state,"canceled");
+ assert!(f.entries.is_empty());
+}
+#[test]
+fn desktop_listing_is_private_and_cannot_be_adopted_by_other_sources(){
+ let (mut f,out)=desktop_list("copy");
+ let mut clip=crate::clipboard::Clipboard::default();f.bind_desktop_guard(clip.copy_guard());
+ assert_eq!(f.status_for(&Value::Null)["error"],"file_operation_busy");
+ desktop_listing_response(&mut f,&out,4);
+ let ordinary=f.status_for(&Value::Null);
+ assert_eq!(ordinary["entries"],json!([]));
+ assert_eq!(ordinary["directory"],"");
+ let own=json!({"desktopSource":"copy","generation":f.generation});
+ assert_eq!(f.status_for(&own)["entries"][0]["name"],"a");
+ let mut upload=json!({"desktopSource":"drop","generation":f.generation,"batchCount":1,"op":"upload",
+  "directory":"~/Downloads/","name":"b","modified":0,"size":1,"budget":10,"confirmed":true,"foreground":true});
+ assert_eq!(f.prepare_desktop(&upload,None,110).unwrap_err(),"file_operation_busy");
+ upload.as_object_mut().unwrap().remove("desktopSource");
+ assert_eq!(f.prepare(&upload,111).unwrap_err(),"file_operation_busy");
+ clip.revoke(8);
+ assert_eq!(f.status_for(&own)["entries"],json!([]));
+ f.prepare(&json!({"op":"list","path":"~/","generation":f.generation,"foreground":true,"confirmed":true}),112).unwrap();
+ assert!(f.entries.is_empty());
+ assert_eq!(f.status_for(&own)["error"],"file_operation_busy");
+}
+#[test]
+fn mac_drop_upload_isolated_from_mapping_and_other_file_owners(){
+ let (mut f,out)=desktop_list("drop");
+ let mut mixed=wire::envelope(9,27,b"mapping");
+ mixed.extend(rpc(out[0].request_id,true,7,&[32,4]));
+ assert!(f.on_packet(FILE,&mixed,1).unwrap().is_empty());
+ assert_eq!(f.state,"listing");assert_eq!(f.ack_count,0);
+ assert_eq!(f.prepare(&json!({"op":"cancel","generation":f.generation}),2).unwrap_err(),"file_operation_busy");
+ desktop_listing_response(&mut f,&out,0);
+ let mut event=json!({"desktopSource":"drop","batchCount":1,"op":"upload","directory":"~/Downloads/","name":"b","generation":f.generation,"foreground":true,"confirmed":true,"modified":0,"size":1,"budget":4});
+ let pre=f.prepare_desktop(&event,None,111).unwrap();
+ let mut b=id(f.task,0);wire::int(4,1,&mut b);wire::bytes(2,b"/Users/m/Downloads/",&mut b);
+ let begin=response(&mut f,&pre,7,b);
+ assert_eq!(f.state,"upload_accept");
+ let upload=blob(blob(blob(&begin[0].data,21).unwrap(),8).unwrap(),1).unwrap();
+ assert_eq!(text(upload,2).unwrap(),"~/Downloads/");
+ assert!(blob(&begin[0].data,27).is_none());
+ event=json!({"op":"cancel","desktopSource":"paste","generation":f.generation});
+ assert!(f.prepare_desktop(&event,None,112).is_err());
+ event["desktopSource"]=json!("drop");
+ assert_eq!(f.prepare_desktop(&event,None,113).unwrap().len(),1);
+ assert!(begin[0].revoked.has_changed().unwrap());
+ assert_eq!(f.state,"canceled");
+}
+#[test]
+fn mac_drop_refuses_oversize_traversal_and_windows_and_survives_tcc(){
+ let (mut f,out)=desktop_list("drop");
+ desktop_listing_response(&mut f,&out,0);
+ let mut event=json!({"desktopSource":"drop","batchCount":9,"op":"upload","directory":"~/Downloads/","name":"../b","generation":f.generation,"foreground":true,"confirmed":true,"modified":0,"size":1,"budget":JS_MAX});
+ assert_eq!(f.prepare_desktop(&event,None,109).unwrap_err(),"mac_file_count_limit");
+ event["batchCount"]=json!(1);
+ assert!(f.prepare_desktop(&event,None,110).is_err());
+ event["name"]=json!("b");event["size"]=json!(crate::mac_desktop_files::MAX_BYTES+1);
+ assert_eq!(f.prepare_desktop(&event,None,111).unwrap_err(),"mac_file_size_limit");
+ event["size"]=json!(1);
+ f.set_mac_posix(false);
+ assert_eq!(f.prepare_desktop(&event,None,112).unwrap_err(),"mac_desktop_only");
+ f.set_mac_posix(true);
+ let pre=f.prepare_desktop(&event,None,113).unwrap();
+ let mut b=id(f.task,0);wire::int(4,4,&mut b);
+ response(&mut f,&pre,7,b);
+ assert_eq!(f.snapshot()["error"],"remote_file_error_4");
+ assert!(!f.requires_reconnect&&f.cleanup.is_none());
+}
 fn response(f:&mut FileState,out:&[Outbound],case:u32,body:Vec<u8>)->Vec<Outbound>{assert_eq!(out.len(),1);f.sent(out[0].request_id,true,100);f.on_packet(FILE,&rpc(out[0].request_id,true,case,&body),101).unwrap()}
 fn row(kind:u64,nm:&str,p:&str,size:u64)->Vec<u8>{let mut b=vec![];wire::int(1,kind,&mut b);wire::bytes(2,nm.as_bytes(),&mut b);wire::int(3,size,&mut b);wire::bytes(5,p.as_bytes(),&mut b);b}
 fn listed(rows:Vec<Vec<u8>>)->FileState{let mut f=FileState::default();let out=f.prepare(&json!({"op":"list","path":"/safe","foreground":true,"confirmed":true}),0).unwrap();let mut b=id(f.task,0);wire::int(4,1,&mut b);let mut list=vec![];for row in rows{wire::bytes(1,&row,&mut list)}wire::bytes(5,&compressed(&list).unwrap(),&mut b);assert!(response(&mut f,&out,7,b).is_empty());assert_eq!(f.state,"complete");f}

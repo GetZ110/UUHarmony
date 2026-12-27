@@ -3,9 +3,10 @@ import { RtpDiagnostics, logRtpDiagnostics } from './RtpDiagnostics';
 import { RemotePreferences } from './RemotePreferences';
 import { selectableFps } from './FrameRate';
 import { MultiVideoClient, MultiSnapshot } from './MultiVideoClient';
-import { windowsUnlockStatus, windowsUnlockEnroll, windowsUnlockSetEnabled, windowsUnlockDelete, windowsUnlockUse } from 'libs3c.so';
+import { windowsUnlockStatus, windowsUnlockEnroll, windowsUnlockSetEnabled, windowsUnlockDelete, windowsUnlockUse, macUnlockStatus, macUnlockEnroll, macUnlockSetEnabled, macUnlockDelete, macUnlockUse } from 'libs3c.so';
 import { deviceLockRequest } from './DeviceLockRequest';
 import micNative from 'libuumic.so';
+import { FilesEvent } from './RemoteFiles';
 import { AdvancedCommand, ClipboardEvent } from './AdvancedClient';
 import { DisplayState, displayStatus, currentFrameReady } from './DisplayModel';
 import { center, SettingRequest, SettingReply, NetworkSample, ConnectionInfo, DecoderSample } from './ControlCenter';
@@ -32,9 +33,10 @@ interface WsHandleReq { op: string; handle: number; }
 interface TabletWireEvent {type:string;points:TabletPoint[];}
 export interface TerminalCommand {action:string;confirmed?:boolean;text?:string;cols?:number;rows?:number;session?:number;sessionToken?:number;cursor?:number;limit?:number;streamEpoch?:number|string;}
 export interface PortMappingStatus {ruleId:number;state:string;activeConnections:number;lastError:string;bytesSent?:number;bytesReceived?:number;}
-interface PrivacyWallpaperCommand {op:string;deviceKey:string;action:string;selectedType:string;presetId:string;}
+export interface PrivacyUploadInfo {width:number;height:number;size:number;mime:string;}
+interface PrivacyWallpaperCommand {op:string;roomGeneration?:number;deviceKey:string;action:string;selectedType:string;presetId:string;upload?:PrivacyUploadInfo;imageUrl?:string;}
 interface SocketOpen {status:number;message:string;}
-interface DisplayAction {action:string;id?:number;confirmed?:boolean;}
+interface DisplayAction {action:string;dpiScale?:number;screenId?:number;id?:number;confirmed?:boolean;}
 interface Action { kind: string; url?: string; headers?: Record<string,string>; text?: string; base64?: string; cursorCaptureWire?:number; }
 interface Status { state: string; message: string; pings?: number; }
 interface Request { id:number;url:string;headers:Record<string,string>;body:string;timeoutMs:number;participantBinding?:string; }
@@ -50,7 +52,7 @@ interface EmptyIceConfig {iceServers:string[];}
 interface FileDiagnostic {state?:string;error?:string;sentMessages?:number;correlatedAcks?:number;entries?:Object[];}
 interface Candidate { candidate:string;sdpMid:string;sdpMLineIndex:number; }
 interface Command {op:string;participantToken?:string;revokeClipboard?:boolean;roomGeneration?:number;allowLeaveRetry?:boolean;leaveGeneration?:number;retry?:boolean;acknowledged?:boolean;ruleId?:number;multiVideo?:boolean;renderSlot?:number;videoGeneration?:number;watch?:boolean;filesOnly?:boolean;catalogOnly?:boolean;lockOnly?:boolean;terminalOnly?:boolean;portMapping?:PortMappingOptions;connectId?:string;connectCode?:string;legacy?:boolean;offerDelayMs?:number;text?:string;base64?:string;nowMs?:number;deviceKey?:string;confirmed?:boolean;forceJoin?:boolean;forceJoinConfirmed?:boolean;id?:number;httpStatus?:number;body?:string;sdp?:string;candidate?:Object;config?:Object;event?:Object;events?:RemoteInput[];viewerWidth?:number;viewerHeight?:number;viewerRefresh?:number;preferredFps?:number;captureWindowsCursor?:boolean;collectDiagnostics?:boolean;}
-export interface WindowsUnlockReply {ok?:boolean;available?:boolean;enrolled?:boolean;enabled?:boolean;submissionAllowed?:boolean;reenrollmentRequired?:boolean;reason?:string;error?:string;sent?:boolean;}
+export interface WindowsUnlockReply {ok?:boolean;available?:boolean;enrolled?:boolean;enabled?:boolean;submissionAllowed?:boolean;reenrollmentRequired?:boolean;reason?:string;error?:string;sent?:boolean;pendingConfirmation?:boolean;}
 class SessionClient {
   private lastIceTick:number=0;
   private maxTickGap:number=0;
@@ -110,6 +112,8 @@ class SessionClient {
   get macTarget():boolean{return this.cursorTargetOs==='mac';}
   // Owned, online, non-local Mac desktop only; assistance and watch never open TERM or port mapping.
   private macTools:boolean=false;
+  private unlockSlot:number=-1;
+  private unlockDevice:string='';
   get ownedMacToolsAllowed():boolean{return this.macTarget&&this.macTools&&!this.watch&&this.detailOwner===0&&!this.assistancePending&&!!this.selected&&this.selected!=='assistance'&&/^[a-f0-9]{64}$/.test(this.selected);}
   get cursorCaptureEnabled():boolean{return this.cursorCaptureFlag;}
   get cursorShape():CursorShapeData|undefined{return this.cursorShapeData;}
@@ -143,7 +147,7 @@ class SessionClient {
     return client.view.loggedIn&&!this.macTarget&&!this.isHarmonyTarget()&&client.view.devices.some((device)=>
       device.key===this.selected&&!device.current&&device.fields['platform']===1);
   }
-  get separateWindowsAvailable():boolean{return !!this.selected&&this.selected!=='assistance'&&!this.isHarmonyTarget()&&!this.macTarget;}
+  get separateWindowsAvailable():boolean{return !!this.selected&&this.selected!=='assistance'&&!this.isHarmonyTarget()&&(!this.macTarget||(this.ownedMacToolsAllowed&&!this.dataOnly));}
 
   private primaryClosedWithSibling:boolean=false;
   private endedHiddenRoom:boolean=false;
@@ -189,7 +193,7 @@ class SessionClient {
   get primarySurfaceAvailable():boolean{return !!this.surface;}
   private async pollMulti():Promise<void>{
     const multi=this.multi;if(!multi){return;}await multi.poll();if(this.multi!==multi||this.closing){return;}const state=multi.snapshot();
-    if(state.error){this.lastFailure=state.error;this.legacyRetryAvailable=true;return;}
+    if(state.error){this.lastFailure=this.macTarget?'Mac 未完成多屏协商，可使用单窗口重试。':state.error;this.legacyRetryAvailable=true;return;}
     const replacement=this.privacyReplacement(state);
     if(replacement>=0){
       this.privacySwitchUntil=0;
@@ -199,8 +203,8 @@ class SessionClient {
     }
     if(this.primaryAttached&&this.primaryScreen<0&&state.rendererLimit>0&&state.inventoryReceived&&state.screens.length&&!this.multiOpening&&this.surface){
       if(this.primarySlot<0){this.primarySlot=this.freeRendererSlot();}
-      const candidates=state.screens.filter((screen)=>!this.detachedScreens.has(screen.id));const reported=state.currentReported??state.captureReported;const primary=candidates.find((screen)=>screen.id===reported)||candidates.find((screen)=>screen.primary)||candidates[0];
-      if(primary&&this.primarySlot>=0){this.primaryScreen=primary.id;this.multiOpening=true;const run=this.epoch;multi.open(primary.id,this.primarySlot,this.surface).catch(()=>{if(run===this.epoch&&this.multi===multi&&!this.closing){this.lastFailure='显示器解码器启动失败';}}).then(()=>{if(run===this.epoch&&this.multi===multi){this.multiOpening=false;}});}
+      const candidates=state.screens.filter((screen)=>!this.detachedScreens.has(screen.id)&&(!this.macTarget||screen.screenType!==2));const reported=state.currentReported??state.captureReported;const primary=candidates.find((screen)=>screen.id===reported)||candidates.find((screen)=>screen.primary)||candidates[0];
+      if(primary&&this.primarySlot>=0){this.primaryScreen=primary.id;this.multiOpening=true;const run=this.epoch;multi.open(primary.id,this.primarySlot,this.surface).catch(()=>{if(run===this.epoch&&this.multi===multi&&!this.closing){this.lastFailure='显示器解码器启动失败';if(this.macTarget){this.legacyRetryAvailable=true;}}}).then(()=>{if(run===this.epoch&&this.multi===multi){this.multiOpening=false;}});}
     }
     if(Date.now()-this.multiLogAt>=1000){this.multiLogAt=Date.now();multi.log(state);}
     const stream=state.streams.find((item)=>item.screenId===this.primaryScreen);
@@ -240,12 +244,51 @@ class SessionClient {
   private unlockPending:boolean=false;
   private unlockAttemptEpoch:number=-1;
   windowsUnlockAllowed():boolean{return !this.macTarget&&this.foreground&&this.windowActive&&this.busy&&!this.closing&&this.controlOpen&&this.controlEcho&&!this.watch&&!this.dataOnly&&!this.detailOwner&&this.selected.length>0&&this.selected!=='assistance';}
-  async privacyWallpaperRequest(action:string,selectedType:string='',presetId:string=''):Promise<string>{
-    if(!this.windowsUnlockAllowed()){return '{"error":"owned_desktop_required"}';}
-    const run=this.epoch;const key=this.selected;let result='{"error":"session_changed"}';
-    const command:PrivacyWallpaperCommand={op:'privacy_wallpaper_request',deviceKey:key,action:action,selectedType:selectedType,presetId:presetId};
-    this.chain=this.chain.then(async()=>{if(run===this.epoch&&key===this.selected&&this.windowsUnlockAllowed()){result=await invoke(JSON.stringify(command));}}).catch(()=>{});
-    await this.chain;return run===this.epoch&&key===this.selected?result:'{"error":"session_changed"}';
+  macUnlockAllowed():boolean{return this.unlockDevice===this.selected&&this.unlockSlot===client.activeSlot()&&this.ownedMacDesktopActive();}
+  private ownedMacDesktopActive(requireFocus:boolean=true):boolean{
+    return this.ownedMacToolsAllowed&&this.foreground&&(!requireFocus||this.windowActive)&&this.busy&&!this.closing&&
+      this.controlOpen&&this.controlEcho&&!this.dataOnly&&this.peerGeneration>0&&
+      client.view.loggedIn&&!client.view.suspended&&
+      client.view.devices.some((d)=>d.key===this.selected&&!d.current&&d.fields['platform']===4&&d.fields['status']==='CONNECTED');
+  }
+  async macUnlock(action:string,password:string=''):Promise<WindowsUnlockReply>{
+    if(!this.macUnlockAllowed()||this.unlockPending){return {error:'session_unavailable'};}
+    const run=this.epoch,key=this.selected,slot=this.unlockSlot,room=this.peerGeneration;this.unlockPending=true;
+    let result:WindowsUnlockReply={error:'session_changed'};
+    this.chain=this.chain.then(async()=>{
+      if(run!==this.epoch||key!==this.selected||slot!==this.unlockSlot||room!==this.peerGeneration||!this.macUnlockAllowed()){return;}
+      const raw: string = action==='status'?await macUnlockStatus(slot,room):action==='enroll'?await macUnlockEnroll(password,slot,room):action==='enable'?await macUnlockSetEnabled(true,slot,room):action==='disable'?await macUnlockSetEnabled(false,slot,room):action==='delete'?await macUnlockDelete(slot,room):action==='use'?await macUnlockUse(slot,room):'{"error":"invalid_action"}';
+      if(run===this.epoch&&key===this.selected&&slot===this.unlockSlot&&room===this.peerGeneration&&this.macUnlockAllowed()){
+        const reply=JSON.parse(raw) as WindowsUnlockReply;
+        result={ok:reply.ok,available:reply.available,enrolled:reply.enrolled,enabled:reply.enabled,
+          submissionAllowed:reply.submissionAllowed,reenrollmentRequired:reply.reenrollmentRequired,
+          sent:reply.sent,pendingConfirmation:reply.pendingConfirmation,
+          error:reply.error&&['unlock_send_failed','mac_unlock_retry_exhausted'].includes(reply.error)?reply.error:reply.error?'unlock_unavailable':undefined,
+          reason:reply.reason&&['mac_gate_blocked','peer_identity_changed'].includes(reply.reason)?reply.reason:undefined};
+      }
+    }).catch(()=>{result={error:'secure_storage_or_bridge_unavailable'};});
+    try{await this.chain;return result;}finally{password='';this.unlockPending=false;}
+  }
+  privacyWallpaperAllowed():boolean{
+    return this.macTarget?this.ownedMacToolsAllowed&&this.foreground&&this.windowActive&&this.busy&&!this.closing&&
+      this.controlOpen&&this.controlEcho&&!this.dataOnly&&this.peerGeneration>0:this.windowsUnlockAllowed();
+  }
+  macWallpaperScope():()=>boolean{
+    const run=this.epoch,key=this.selected,room=this.peerGeneration;
+    const slot=client.activeSlot(),owner=client.view.wallpaperAccountKey;
+    return ():boolean=>this.macTarget&&this.privacyWallpaperAllowed()&&run===this.epoch&&key===this.selected&&
+      room===this.peerGeneration&&slot===client.activeSlot()&&!!owner&&client.view.loggedIn&&!client.view.suspended&&
+      owner===client.view.wallpaperAccountKey;
+  }
+  async privacyWallpaperRequest(action:string,selectedType:string='',presetId:string='',upload?:PrivacyUploadInfo,imageUrl?:string):Promise<string>{
+    const uploading=action!=='list'&&action!=='select';
+    if(!this.privacyWallpaperAllowed()||(uploading&&!this.macTarget)){return '{"error":"owned_desktop_required"}';}
+    const run=this.epoch,key=this.selected,room=this.peerGeneration;
+    const current=uploading?this.macWallpaperScope():():boolean=>run===this.epoch&&key===this.selected&&room===this.peerGeneration&&this.privacyWallpaperAllowed();
+    let result='{"error":"session_changed"}';
+    const command:PrivacyWallpaperCommand={op:'privacy_wallpaper_request',roomGeneration:this.macTarget?this.peerGeneration:undefined,deviceKey:key,action:action,selectedType:selectedType,presetId:presetId,upload:upload,imageUrl:imageUrl};
+    this.chain=this.chain.then(async()=>{if(current()){result=await invoke(JSON.stringify(command));}}).catch(()=>{});
+    await this.chain;return current()?result:'{"error":"session_changed"}';
   }
   async windowsUnlock(action:string,password:string=''):Promise<WindowsUnlockReply>{
     if(!this.windowsUnlockAllowed()||this.unlockPending){return {error:'session_unavailable'};}
@@ -350,9 +393,25 @@ class SessionClient {
     }
   }
   async joinTerminalConfirmed(deviceKey:string):Promise<void>{if(this.busy||this.closing||this.detailOwner||!this.foreground||!this.windowActive||deviceKey!==this.selected||(this.macTarget&&!this.ownedMacToolsAllowed)){return;}this.terminalOnly=true;await this.joinConfirmed(deviceKey);}
-  async joinCatalogConfirmed(deviceKey:string):Promise<void>{if(this.macTarget||this.busy||this.closing||this.detailOwner||!this.foreground||deviceKey!==this.selected){return;}this.catalogOnly=true;await this.joinConfirmed(deviceKey);}
-  async catalogCommand(command:AdvancedCommand):Promise<string>{if(this.filesOnly||this.detailOwner||this.watch||command.op!=='peer_catalog'||!this.foreground||!this.windowActive||!this.busy||this.closing||!this.controlOpen){return '{"error":"catalog_session_required"}';}const run=this.epoch;let result='{"error":"session_changed"}';this.chain=this.chain.then(async()=>{if(run===this.epoch&&!this.filesOnly&&!this.detailOwner&&!this.watch&&this.foreground&&this.windowActive&&!this.closing){result=await invoke(JSON.stringify(command));}}).catch(()=>{});await this.chain;return result;}
-  async joinFilesConfirmed(deviceKey:string):Promise<void>{if(this.macTarget||this.busy||this.closing||this.detailOwner||!this.foreground||deviceKey!==this.selected){return;}this.filesOnly=true;await this.joinConfirmed(deviceKey);}
+  async joinCatalogConfirmed(deviceKey:string):Promise<void>{
+    if(this.busy||this.closing||this.detailOwner||!this.foreground||deviceKey!==this.selected||
+      (this.macTarget&&(!this.ownedMacToolsAllowed||!this.windowActive))){return;}
+    this.catalogOnly=true;await this.joinConfirmed(deviceKey);
+  }
+  async catalogCommand(command:AdvancedCommand):Promise<string>{
+    const run=this.epoch,key=this.selected,room=this.peerGeneration;
+    const allowed=():boolean=>run===this.epoch&&key===this.selected&&room===this.peerGeneration&&!this.filesOnly&&!this.detailOwner&&!this.watch&&
+      command.op==='peer_catalog'&&this.foreground&&this.windowActive&&this.busy&&!this.closing&&this.controlOpen&&
+      (!this.macTarget||(this.ownedMacToolsAllowed&&(!this.dataOnly||this.catalogOnly)&&this.peerGeneration>0&&
+        !(this.catalogOnly&&(command.event as DisplayAction)?.action==='launch')));
+    if(!allowed()){return '{"error":"catalog_session_required"}';}
+    let result='{"error":"session_changed"}';
+    this.chain=this.chain.then(async()=>{
+      if(allowed()){result=await invoke(JSON.stringify({op:command.op,event:command.event,roomGeneration:this.macTarget?this.peerGeneration:undefined}));}
+    }).catch(()=>{});
+    await this.chain;return allowed()?result:'{"error":"session_changed"}';
+  }
+  async joinFilesConfirmed(deviceKey:string):Promise<void>{if((this.macTarget&&!this.ownedMacToolsAllowed)||this.busy||this.closing||this.detailOwner||!this.foreground||deviceKey!==this.selected){return;}this.filesOnly=true;await this.joinConfirmed(deviceKey);}
   private fileDiagnostic:string='';
   async filesCommand(command:AdvancedCommand):Promise<string>{if(!this.filesOnly||!['peer_files_prepare','peer_files_status','peer_files_read'].includes(command.op)){return '{"error":"files_session_required"}';}const raw=await this.advancedCommand(command);if(command.op!=='peer_files_read'){try{const state=JSON.parse(raw) as FileDiagnostic;const summary='state='+(state.state||'')+' error='+(state.error||'')+' sent='+(state.sentMessages||0)+' acks='+(state.correlatedAcks||0)+' entries='+(state.entries?.length||0);if(summary!==this.fileDiagnostic){this.fileDiagnostic=summary;hilog.info(0x0303,'UUFiles','%{public}s',summary);}}catch(_){}}return raw;}
   private viewerWidth:number=1280;private viewerHeight:number=720;private viewerRefresh:number=30;private viewerKnown:boolean=false;
@@ -385,7 +444,7 @@ class SessionClient {
   setWindowActive(value:boolean):void{
     if(value&&!this.foreground){return;}
     this.windowActive=value;if(value||this.portMappingOptions){return;}deviceLockRequest.cancel();this.releaseInputs();
-    if(this.macTarget){this.show('窗口失焦，已暂停 Mac 键鼠输入。');return;}
+    if(this.macTarget){this.show(this.filesOnly?'窗口失焦，已暂停文件操作。':'窗口失焦，已暂停 Mac 键鼠输入。');return;}
     if(this.terminalOnly){this.show('窗口失焦：终端输入已暂停，会话仍保留。');return;}
     if(this.busy&&!this.closing&&this.peer&&(!this.macTarget||this.ownedMacToolsAllowed)){const run=this.epoch;const event:TerminalCommand={action:'detach_selected'};const close:Command={op:'peer_terminal',event:event};this.chain=this.chain.then(async()=>{if(run!==this.epoch||!this.peer||this.closing){return;}await invoke(JSON.stringify(close));}).catch(()=>{});}
     this.show('窗口失焦：已撤销待执行锁屏并关闭终端，防窥保持开启。');
@@ -486,12 +545,50 @@ class SessionClient {
     if(!this.peer||this.dataOnly||!this.peerGeneration){return false;}
     try{return revokeNativeClipboard(this.peerGeneration,this.clipboardRevision)===true;}catch(_){return false;}
   }
-  private macFilesForbidden(command:AdvancedCommand):boolean {
-    return this.macTarget&&command.op.startsWith('peer_files_')&&(!this.ownedMacToolsAllowed||this.dataOnly);
+  get desktopFileRevision():number{return this.clipboardRevision;}
+  private desktopAccount:string='';
+  private desktopDevice:string='';
+  private desktopSlot:number=-1;
+  get macClipboardOwner():boolean{
+    return this.desktopSlot===client.activeSlot()&&this.desktopDevice===this.selected&&this.ownedMacDesktopActive(false)&&!!this.desktopAccount&&
+      this.desktopAccount===(client.view.accountIdentity||client.view.wallpaperAccountKey);
   }
-  private advancedAllowed(command:AdvancedCommand):boolean {if(this.macFilesForbidden(command)){return false;}if(this.macTarget&&this.watch&&command.op==='peer_clipboard'&&!['disable','status'].includes((command.event as ClipboardEvent)?.action)){return false;}if(this.foreground){return true;}return (command.op==='peer_microphone'&&command.event!==undefined&&(command.event as ClipboardEvent).action==='stop')||command.op==='peer_clipboard'&&command.event!==undefined&&(command.event as ClipboardEvent).action==='disable';}
-  async advancedCommand(command:AdvancedCommand):Promise<string>{
-    if(this.macFilesForbidden(command)){return '{"error":"mac_desktop_only"}';}
+  // While dragging from another PC window the source may still own focus.
+  // Only stage the confirmation then. Every FILE command requires active focus.
+  get desktopDropEligible():boolean{return this.macClipboardOwner&&this.firstFrame&&this.filesReady;}
+  get desktopFilesReady():boolean{return this.desktopDropEligible&&this.windowActive;}
+  private macFilesForbidden(command:AdvancedCommand):boolean {
+    if(command.op.startsWith('peer_files_')&&command.event){
+      const event=command.event as FilesEvent;
+      if(event.desktopSource!==undefined){
+        if(event.op==='cancel'){return !this.ownedMacToolsAllowed||this.dataOnly||event.clipboardRevision!==this.clipboardRevision;}
+        return !this.desktopFilesReady||event.clipboardRevision!==this.clipboardRevision;
+      }
+    }
+    return this.macTarget&&command.op.startsWith('peer_files_')&&(!this.ownedMacToolsAllowed||(this.dataOnly&&!this.filesOnly));
+  }
+  private macVirtualForbidden(command:AdvancedCommand):boolean {
+    if(!this.macTarget||command.op!=='peer_advanced'){return false;}
+    const action=(command.event as DisplayAction)?.action;
+    if(action!=='create_virtual_screen'&&action!=='delete_virtual_screen'){return false;}
+    return !this.ownedMacToolsAllowed||this.dataOnly||!this.windowActive||this.watch||!this.controlEcho||this.multiMode;
+  }
+  private advancedAllowed(command:AdvancedCommand):boolean {if(this.macFilesForbidden(command)||this.macVirtualForbidden(command)){return false;}
+    if(this.macTarget&&this.filesOnly&&!['peer_files_prepare','peer_files_status','peer_files_read'].includes(command.op)){return false;}
+    if(this.macTarget&&command.op==='peer_advanced'){
+      const event=command.event as DisplayAction;
+      if((this.selected==='assistance'||this.assistancePending)&&(event?.action==='switch_screen'||event?.action==='set_display_mode')){
+        const id=event.action==='switch_screen'?event.id:event.screenId;
+        if(!this.latestDisplay?.screens.some((row)=>row.id===id&&row.screenType===0)){return false;}
+      }
+      if(event?.action!=='status'&&(this.latestDisplay?.virtualDisplay?.pending||this.latestDisplay?.superScreen?.state==='pending')){return false;}
+      if((event?.action==='super_screen'||typeof event?.dpiScale==='number'||
+        (event?.action==='switch_screen'&&this.latestDisplay?.screens.some((row)=>row.id===event.id&&row.screenType===2)))&&
+        (!this.ownedMacToolsAllowed||this.dataOnly||!this.windowActive||!this.controlEcho||this.multiMode)){return false;}
+    }
+    if((this.watch||this.dataOnly||this.assistancePending||this.selected==='assistance')&&command.op==='peer_clipboard'&&!['disable','status'].includes((command.event as ClipboardEvent)?.action)){return false;}if(this.foreground){return true;}return (command.op==='peer_microphone'&&command.event!==undefined&&(command.event as ClipboardEvent).action==='stop')||command.op==='peer_clipboard'&&command.event!==undefined&&(command.event as ClipboardEvent).action==='disable';}
+  async advancedCommand(command:AdvancedCommand,stillValid?:()=>boolean):Promise<string>{
+    if(this.macFilesForbidden(command)||this.macVirtualForbidden(command)){return '{"error":"mac_desktop_only"}';}
     const clipboard=command.op==='peer_clipboard';
     if(clipboard&&(command.event as ClipboardEvent)?.action==='disable'){
       // Revocation is local and synchronous. Only the remote echo uses the send queue.
@@ -512,12 +609,41 @@ class SessionClient {
     const revision=this.clipboardRevision;
     if(this.detailOwner||!this.advancedAllowed(command)||!this.busy||this.closing||!this.controlOpen){return '{"error":"active_foreground_session_required"}';}
     if(!['peer_advanced','peer_clipboard','peer_files_prepare','peer_files_status','peer_files_read','peer_microphone'].includes(command.op)){return '{"error":"advanced_operation_not_allowed"}';}
-    if(this.advancedPending>=8){return '{"error":"advanced_queue_limit"}';}this.advancedPending++;
+    const file=command.op==='peer_files_prepare'?command.event as FilesEvent:undefined;
+    const desktopCancel=file?.desktopSource!==undefined&&file.op==='cancel';
+    if(this.advancedPending>=(desktopCancel?9:8)){return '{"error":"advanced_queue_limit"}';}this.advancedPending++;
     const switching=command.op==='peer_advanced'&&command.event!==undefined&&(command.event as DisplayAction).action==='switch_screen';
-    const previousBlock=this.displayBlocked;if(switching){this.displayBlocked=true;this.releaseInputs();}
-    const run=this.epoch;let result:string='{"error":"session_changed"}';this.chain=this.chain.then(async()=>{if(run!==this.epoch||this.closing||!this.peer||this.detailOwner||!this.advancedAllowed(command)||(clipboard&&revision!==this.clipboardRevision)){return;}
-      const payload=clipboard?JSON.stringify({op:command.op,event:command.event,roomGeneration:this.peerGeneration,clipboardRevision:revision}):JSON.stringify(command);
-      result=await invoke(payload);if(run!==this.epoch||this.closing||this.macFilesForbidden(command)||(clipboard&&revision!==this.clipboardRevision)){result='{"error":"session_changed"}';return;}if(switching){const state=JSON.parse(result) as DisplayState;if(state.displayEpoch!==undefined){this.displayState(state);}else{this.displayBlocked=previousBlock;}}}).catch(()=>{result='{"error":"advanced_bridge_failed"}';});await this.chain;this.advancedPending=Math.max(0,this.advancedPending-1);return result;
+    const event=command.event as DisplayAction;
+    const changing=switching || (this.macTarget&&command.op==='peer_advanced'&&
+      (event?.action==='super_screen'||(event?.action==='delete_virtual_screen'&&event.id===this.latestDisplay?.selectedScreen)));
+    const previousBlock=this.displayBlocked,displayEpoch=this.displayEpoch,room=this.peerGeneration;
+    if(changing){this.displayBlocked=true;this.releaseInputs();}
+    const run=this.epoch;let result:string='{"error":"session_changed"}';this.chain=this.chain.then(async()=>{if(run!==this.epoch||room!==this.peerGeneration||this.closing||!this.peer||this.detailOwner||!this.advancedAllowed(command)||(clipboard&&revision!==this.clipboardRevision)||(stillValid&&!stillValid())){
+        if(changing&&this.macTarget&&run===this.epoch&&room===this.peerGeneration&&displayEpoch===this.displayEpoch){this.displayBlocked=previousBlock;}
+        return;
+      }
+      const payload=clipboard?JSON.stringify({op:command.op,event:command.event,roomGeneration:this.peerGeneration,clipboardRevision:revision}):
+        this.macTarget&&(command.op==='peer_advanced'||command.op.startsWith('peer_files_'))?JSON.stringify({op:command.op,event:command.event,roomGeneration:this.peerGeneration}):JSON.stringify(command);
+      result=await invoke(payload);
+      if(run!==this.epoch||room!==this.peerGeneration||this.closing){result='{"error":"session_changed"}';return;}
+      if(changing||(this.macTarget&&command.op==='peer_advanced')){
+        const state=JSON.parse(result) as DisplayState;
+        if(state.displayEpoch!==undefined){
+          if(this.macTarget){this.latestDisplay=state;}
+          if(changing){this.displayState(state);}
+        }else if(changing&&displayEpoch===this.displayEpoch){this.displayBlocked=previousBlock;}
+      }
+      if(this.macFilesForbidden(command)||this.macVirtualForbidden(command)||(clipboard&&revision!==this.clipboardRevision)){
+        // Focus may be lost while native prepare is in flight. Return only
+        // its cleanup generation, never file data or directory entries.
+        const generation=file?.desktopSource!==undefined?(JSON.parse(result) as FilesEvent).generation:undefined;
+        result=generation?JSON.stringify({state:'canceled',generation:generation,error:'session_changed'}):'{"error":"session_changed"}';
+      }
+    }).catch(()=>{
+      if(changing&&run===this.epoch&&room===this.peerGeneration&&displayEpoch===this.displayEpoch){this.displayBlocked=previousBlock;}
+      result='{"error":"advanced_bridge_failed"}';
+    });
+    await this.chain;this.advancedPending=Math.max(0,this.advancedPending-1);return result;
   }
   private terminalPending:boolean=false;
   async terminalCommand(event:TerminalCommand,closing:boolean=false,current:()=>boolean=()=>true):Promise<string>{
@@ -556,8 +682,14 @@ class SessionClient {
         if(request.value===1&&center.view.privacySupport<1&&!center.view.privacyOwned){return '{"error":"remote_privacy_capability_required"}';}
       }
       if(request.kind==='auto_lock'&&!center.view.autoLockSupported){return '{"error":"remote_auto_lock_capability_required"}';}
-      if(request.kind==='host_mute'){return '{"error":"mac_desktop_only"}';}
-      if(request.kind==='reboot'||request.kind==='shutdown'){return '{"error":"mac_power_unsupported"}';}
+    }
+    const room=this.peerGeneration;
+    const macOwned=this.macTarget&&['host_mute','reboot','shutdown','fps'].includes(request.kind);
+    if(macOwned){
+      if(!this.ownedMacToolsAllowed||this.dataOnly||!this.peerGeneration){return '{"error":"mac_desktop_only"}';}
+      if(!this.foreground||!this.windowActive){return '{"error":"active_foreground_session_required"}';}
+      if(!this.controlEcho){return '{"error":"control_echo_required"}';}
+      if(request.kind!=='fps'&&request.confirmed!==true){return '{"error":"explicit_remote_state_confirmation_required"}';}
     }
     if(["lock_now","reboot","shutdown","privacy"].includes(request.kind)&&(!this.foreground||!this.windowActive)){return '{"error":"active_foreground_session_required"}';}
     const run=this.epoch;const target=this.selected;if(request.kind==='watch'&&request.enabled){try{micNative.stop();}catch(_){}this.watch=true;this.releaseInputs();}
@@ -573,7 +705,8 @@ class SessionClient {
       const previousScreen=this.primaryScreen;
       const previousMode=center.view.privacyCurrent;
       if(privacy){this.privacySwitchUntil=0;}
-      const cancellable=privacy||request.kind==='auto_lock';
+      if(macOwned&&(room!==this.peerGeneration||!this.ownedMacToolsAllowed||this.selected!==target||this.dataOnly||!this.foreground||!this.windowActive||!this.controlEcho)){return;}
+      const cancellable=macOwned||privacy||request.kind==='auto_lock';
       if(cancellable&&revision!==this.settingRevision){reply='{"error":"setting_cancelled"}';return;}
       if(lockSetting&&!detailLockAllowed&&!directLockAllowed&&this.watch){reply='{"error":"lock_setting_role_forbidden"}';return;}
       reply=await invoke(JSON.stringify({op:"peer_setting",event:request,roomGeneration:cancellable?this.peerGeneration:undefined,settingRevision:cancellable?revision:undefined}));
@@ -669,7 +802,7 @@ class SessionClient {
   get generation():number{return this.epoch;}
   get appForeground():boolean{return this.foreground;}
   private fileChannelOpen:boolean=false;
-  get filesReady():boolean{return (!this.macTarget||(this.ownedMacToolsAllowed&&!this.dataOnly))&&this.controlOpen&&this.fileChannelOpen&&this.controlEcho;}
+  get filesReady():boolean{return (!this.macTarget||(this.ownedMacToolsAllowed&&(!this.dataOnly||this.filesOnly)))&&this.controlOpen&&this.fileChannelOpen&&this.controlEcho;}
   controlEcho:boolean=false; touchSupport:number=0;
   controlOpen:boolean=false; videoText:string='桌面尚未连接';deviceName:string='';firstFrame:boolean=false;lastFailure:string='';joinBusy:boolean=false;joinBusyDeviceKey:string='';diagnostic:string='尚无会话'; frameWidth:number=1280; frameHeight:number=720;
   private surface:string=''; private surfaceWidth:number=0;private surfaceHeight:number=0;private surfaceVersion:number=0;
@@ -987,11 +1120,18 @@ class SessionClient {
   async joinConfirmed(deviceKey:string,retryH264:boolean=false,forceJoin:boolean=false):Promise<void>{
     if(!this.foreground||this.busy||this.closing||deviceKey!==this.selected){return;}
     const expectedMac=this.macTarget,expectedHarmony=this.isHarmonyTarget();
+    this.unlockSlot=expectedMac&&this.ownedMacToolsAllowed&&!this.dataOnly?client.activeSlot():-1;
+    this.unlockDevice=this.unlockSlot>=0?deviceKey:'';
+    // Remember the room owner even if it opens in watch mode. Access still
+    // requires the current control role and never grants unlock privileges.
+    this.desktopSlot=expectedMac&&this.macTools&&!this.dataOnly&&deviceKey!=='assistance'?client.activeSlot():-1;
+    this.desktopDevice=this.desktopSlot>=0?deviceKey:'';
+    this.desktopAccount=this.desktopSlot>=0?(client.view.accountIdentity||client.view.wallpaperAccountKey||''):'';
     if(!retryH264){this.decoderOverride=-1;this.codecFallbackAttempted=false;this.hevcJoin2002Retries=0;this.deviceCodecOverride=this.videoPreferences?.loadDeviceCodec(deviceKey)===1?1:-1;}
     this.joinBusy=false;this.joinBusyDeviceKey='';
     this.desktopOfferAt=0;
     this.controlOpenedAt=0;
-    if(this.macTarget){this.multiRequested=false;}
+    if(this.macTarget&&(!this.ownedMacToolsAllowed||forceJoin)){this.multiRequested=false;}
     if(this.isHarmonyTarget()){
       this.multiRequested=false;
       hilog.info(0x0303,'UUS5','target=HarmonyOS desktop_mode=single codec=AVC');
@@ -1021,7 +1161,8 @@ class SessionClient {
       const cursorPreference=!this.macTarget&&!assist&&this.selected!=='assistance'?this.videoPreferences?.loadWindowsCursorCapture():false;
       this.cursorCaptureFlag=!this.macTarget&&cursorPreference===true;
       this.resetCursorShape();
-      const r=await this.command({op:assist?'assist_join':'join',connectId:assist?this.assistanceId:undefined,connectCode:assist?this.assistanceCode:undefined,deviceKey:deviceKey,confirmed:true,forceJoin:allowForce?true:undefined,forceJoinConfirmed:allowForce?true:undefined,watch:this.watch||this.detailOwner!==0||this.filesOnly||this.catalogOnly||this.lockOnly,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,portMapping:this.portMappingOptions,offerDelayMs:this.offerDelayMs,viewerWidth:this.viewerWidth,viewerHeight:this.viewerHeight,viewerRefresh:this.viewerRefresh,preferredFps:this.pendingViewerFps||undefined,captureWindowsCursor:cursorPreference,multiVideo:!!this.multi,renderSlot:this.multi?0:undefined,videoGeneration:this.multi?this.preparedGeneration:undefined});
+      const macFilesJoin=this.macTarget&&this.filesOnly&&this.ownedMacToolsAllowed;
+      const r=await this.command({op:assist?'assist_join':'join',connectId:assist?this.assistanceId:undefined,connectCode:assist?this.assistanceCode:undefined,deviceKey:deviceKey,confirmed:true,forceJoin:allowForce?true:undefined,forceJoinConfirmed:allowForce?true:undefined,watch:this.watch||this.detailOwner!==0||(this.filesOnly&&!macFilesJoin)||(!this.macTarget&&this.catalogOnly)||this.lockOnly,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,portMapping:this.portMappingOptions,offerDelayMs:this.offerDelayMs,viewerWidth:this.viewerWidth,viewerHeight:this.viewerHeight,viewerRefresh:this.viewerRefresh,preferredFps:this.pendingViewerFps||undefined,captureWindowsCursor:cursorPreference,multiVideo:!!this.multi,renderSlot:this.multi?0:undefined,videoGeneration:this.multi?this.preparedGeneration:undefined});
       if(run!==this.epoch){if(r.request){r.request.body='';r.request.headers={};r.request.url='';}return;}
       if(assist){this.assistanceTarget=r.assistanceTarget||'';}
       const roomTarget=assist?this.assistanceTarget:deviceKey;
@@ -1224,7 +1365,7 @@ class SessionClient {
     if(run!==this.epoch){return;}
     if(r.peerConfig){
       this.markTiming('peerStart');
-      const p=await this.peerCommand({op:'peer_start',roomGeneration:r.roomGeneration,config:r.peerConfig,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,multiVideo:!!this.multi});if(run!==this.epoch){return;}if(p.error||!p.offer){await this.cancel(p.error||'missing_offer');return;}this.peerGeneration=r.roomGeneration||0;this.clipboardRevision=0;this.settingRevision=0;this.peer=true;const lines=p.offer.split('\r\n');
+      const p=await this.peerCommand({op:'peer_start',roomGeneration:r.roomGeneration,config:r.peerConfig,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,multiVideo:!!this.multi});if(run!==this.epoch){return;}if(p.error||!p.offer){await this.cancel(p.error||'missing_offer');return;}this.peerGeneration=r.roomGeneration||0;if(this.macTarget&&this.multi){this.multi.roomGeneration=this.peerGeneration;}this.clipboardRevision=0;this.settingRevision=0;this.peer=true;const lines=p.offer.split('\r\n');
       hilog.info(0x0303,'UUS5','real_offer app=%{public}d audio=%{public}d video=%{public}d quic=%{public}d max_message=%{public}d delay_ms=0',lines.filter((l:string)=>l.startsWith('m=application')).length,lines.filter((l:string)=>l.startsWith('m=audio')).length,lines.filter((l:string)=>l.startsWith('m=video')).length,p.offer.includes('a=x-uuremote-quic')?1:0,p.offer.includes('a=max-message-size:262144')?1:0);
       hilog.info(0x0303,'UUS5','offer_extensions videoCount=%{public}d hasMid=%{public}d hasRid=%{public}d hasRepairedRid=%{public}d',lines.filter((l:string)=>l.startsWith('m=video')).length,lines.some((l:string)=>l.startsWith('a=extmap:')&&l.includes('urn:ietf:params:rtp-hdrext:sdes:mid'))?1:0,lines.some((l:string)=>l.startsWith('a=extmap:')&&l.includes('urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id'))?1:0,lines.some((l:string)=>l.startsWith('a=extmap:')&&l.includes('urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id'))?1:0);
       await this.apply(await this.command({op:'signal_offer',sdp:p.offer}),run);p.offer='';

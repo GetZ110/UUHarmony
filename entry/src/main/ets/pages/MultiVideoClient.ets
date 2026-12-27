@@ -63,6 +63,7 @@ interface MultiEvent {
     token?: number;
 }
 interface MultiCommand {
+    roomGeneration?: number;
     op: string;
     event: MultiEvent;
 }
@@ -98,6 +99,7 @@ class Renderer {
 }
 // Owned by the room; a window only receives a screen/slot lease and never owns the peer.
 export class MultiVideoClient {
+    roomGeneration?: number;
     private slots: Map<number, Renderer> = new Map();
     private queue: Promise<void> = Promise.resolve();
     private current: MultiSnapshot = { multiVideo: true, rendererLimit: 0, registrationAck: null, inventoryReceived: false, screens: [], streams: [], tracks: [], error: null };
@@ -132,7 +134,7 @@ export class MultiVideoClient {
     private scopeEpoch: Map<string, number> = new Map();
     private listeners: Map<number, (value: MultiSnapshot) => void> = new Map();
     private listenerId: number = 0;
-    private async request(event: MultiEvent): Promise<MultiReply> { const command: MultiCommand = { op: 'peer_multi', event: event }; return JSON.parse(await invoke(JSON.stringify(command))) as MultiReply; }
+    private async request(event: MultiEvent): Promise<MultiReply> { const command: MultiCommand = { op: 'peer_multi', event: event, roomGeneration: this.roomGeneration }; return JSON.parse(await invoke(JSON.stringify(command))) as MultiReply; }
     observe(fn: (value: MultiSnapshot) => void): () => void { const id = ++this.listenerId; this.listeners.set(id, fn); fn(this.current); return () => { this.listeners.delete(id); }; }
     snapshot(): MultiSnapshot { return this.current; }
     freeSlot(excluded: number[]): number {

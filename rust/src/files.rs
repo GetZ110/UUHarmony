@@ -12,6 +12,8 @@ fn next()->u64{NEXT.fetch_add(1,Ordering::Relaxed)}
 #[derive(Clone,Debug)]struct Pending{rid:u64,expected:u32,stage:&'static str,deadline:u64,sent:bool}
 #[derive(Debug)]struct Block{rid:u64,data:Vec<u8>,used:usize}
 #[derive(Debug)]pub struct FileState{
+ desktop_source:Option<String>,
+ #[cfg(any(test,target_env="ohos"))]desktop_guard:Option<tokio::sync::watch::Receiver<()>>,
  #[cfg(any(test,target_env="ohos"))]revocation:tokio::sync::watch::Sender<()>,
  generation:u64,task:u64,state:&'static str,mode:&'static str,error:Option<String>,
  download_path:String,directory:String,target:String,name:String,total:u64,done:u64,modified:u64,
@@ -24,6 +26,8 @@ fn next()->u64{NEXT.fetch_add(1,Ordering::Relaxed)}
 }
 pub type Files=FileState;
 impl Default for FileState{fn default()->Self{Self{
+ desktop_source:None,
+ #[cfg(any(test,target_env="ohos"))]desktop_guard:None,
  #[cfg(any(test,target_env="ohos"))]revocation:tokio::sync::watch::channel(()).0,
  generation:next(),task:0,state:"idle",mode:"",error:None,download_path:String::new(),directory:String::new(),target:String::new(),name:String::new(),total:0,done:0,modified:0,
  entries:vec![],listed:String::new(),pending:None,last_at:0,sent_count:0,ack_count:0,remote_done:false,local_saved:false,
@@ -84,8 +88,112 @@ impl FileState{
   }
   self.blocks.clear();self.early_start=None;self.base_deadline=None;self.file_end=None;self.token=next();self.generation=next();out
  }
+ #[cfg(any(test,target_env="ohos"))]
+ pub fn bind_desktop_guard(&mut self,guard:tokio::sync::watch::Receiver<()>){
+  if self.desktop_active()&&self.desktop_guard.is_none(){self.desktop_guard=Some(guard);}
+ }
+ #[cfg(any(test,target_env="ohos"))]
+ pub fn desktop_guard(&self)->Option<tokio::sync::watch::Receiver<()>>{
+  if !self.desktop_active(){return None}
+  self.desktop_guard.clone()
+ }
+ fn desktop_scope_revoked(&self)->bool{
+  #[cfg(any(test,target_env="ohos"))]
+  if self.desktop_guard.as_ref().is_some_and(|g|!matches!(g.has_changed(),Ok(false))){return true}
+  false
+ }
+ pub fn desktop_revoked(&self)->bool{self.desktop_active()&&self.desktop_scope_revoked()}
+ // The synchronous clipboard path only signals a watch channel. Abort on the
+ // next packet/poll, without taking the file lock on the UI thread.
+ fn revoke_desktop(&mut self,now:u64)->Vec<Outbound>{
+  let out=self.abort(now);
+  self.state="canceled";
+  self.entries.clear();self.listed.clear();self.directory.clear();self.name.clear();self.target.clear();
+  out
+ }
+ pub fn desktop_active(&self)->bool{self.desktop_source.is_some()&&self.busy()}
+ // A second file window polls the same peer. Never let it adopt a desktop
+ // listing, start a transfer from that listing or see a revoked file name.
+ pub fn status_for(&self,event:&Value)->Value{
+  let source=event["desktopSource"].as_str();
+  if source==self.desktop_source.as_deref() && (source.is_none()||
+     (event["generation"].as_u64()==Some(self.generation)&&!self.desktop_scope_revoked())){
+   return self.snapshot()
+  }
+  if self.busy(){return json!({"error":"file_operation_busy"})}
+  let error=if source.is_some()&&source==self.desktop_source.as_deref(){self.error.as_deref()}else{None};
+  json!({"generation":self.generation,"task":0,"mode":"","state":"idle","entries":[],"name":"","directory":"",
+    "remoteDownloadPath":self.download_path,"error":error,"requiresReconnect":self.requires_reconnect,
+    "cleanupPending":self.cleanup.is_some(),"total":0,"transferred":0})
+ }
+ pub fn read_desktop_chunk(&self,v:&Value)->Value{
+  if !self.desktop_active()||self.desktop_source.as_deref()!=Some("copy")||v["desktopSource"]!="copy"||
+     self.mode!="download"||self.identity(v).is_err(){return json!({"error":"stale_file_generation"})}
+  self.read_chunk()
+ }
+ pub fn prepare_desktop(&mut self,v:&Value,paths:Option<&[String]>,now:u64)->Result<Vec<Outbound>,String>{
+  use crate::mac_desktop_files::{parent,MAX_BYTES,MAX_FILES};
+  let source=s(v,"desktopSource")?;
+  if !self.mac_posix||!matches!(source,"paste"|"copy"|"drop"){return Err("mac_desktop_only".into())}
+  if n(v,"generation")?!=self.generation{return Err("stale_file_generation".into())}
+  let op=s(v,"op")?;
+  if self.desktop_revoked()||(op!="list"&&self.desktop_source.is_some()&&self.desktop_scope_revoked()){
+   return Err("stale_clipboard_command".into())
+  }
+  let upload=source!="copy";
+  if matches!(op,"upload"|"download")&&
+     (self.desktop_source.as_deref()!=Some(source)||self.mode!="list"||self.state!="complete"){
+   return Err("file_operation_busy".into())
+  }
+  if matches!(op,"list"|"upload"|"download"){
+   let count=n(v,"batchCount")?;
+   if !(1..=MAX_FILES as u64).contains(&count){return Err("mac_file_count_limit".into())}
+   if !upload&&paths.is_none_or(|items|items.len() as u64!=count){return Err("mac_file_home_unverified".into())}
+  }
+  match op{
+   "list"=>{
+    let path=s(v,"path")?;
+    if !(if upload{path=="~/Downloads/"}else{
+     paths.is_some_and(|items|items.iter().any(|p|parent(p).as_deref()==Some(path)))
+    }){return Err("unsafe_remote_path".into())}
+   },
+   "upload" if upload=>{
+    if s(v,"directory")?!="~/Downloads/"{return Err("unsafe_remote_path".into())}
+    if s(v,"name")?.contains('%'){return Err("unsafe_remote_name".into())}
+    if n(v,"size")?>n(v,"budget")?.min(MAX_BYTES){return Err("mac_file_size_limit".into())}
+   },
+   "download" if !upload=>{
+    let path=s(v,"path")?;
+    if !paths.is_some_and(|items|items.iter().any(|p|p==path))
+      ||!self.mac_home.as_ref().is_some_and(|home|path.strip_prefix(home).is_some_and(|p|p.starts_with('/'))){
+     return Err("mac_file_home_unverified".into())
+    }
+    // The generic downloader also accepts links (kind 5). Reject a duplicate
+    // path so it cannot reselect another row after checking a regular file.
+    let mut rows=self.entries.iter().filter(|e|e["path"]==path);
+    let entry=rows.next().filter(|e|e["kind"]==4&&rows.next().is_none()).ok_or("download_requires_listed_file")?;
+    if n(entry,"size")?>n(v,"budget")?.min(MAX_BYTES){return Err("mac_file_size_limit".into())}
+   },
+   "cancel"|"upload_chunk"|"download_written"|"download_saved" if self.desktop_active()&&self.desktop_source.as_deref()==Some(source)=>{},
+   _=>return Err("invalid_mac_file_operation".into()),
+  }
+  let out=self.prepare_inner(v,now)?;
+  // The confirmed file is now pinned by name and size. Do not serialize an
+  // entire home-directory listing again for every 32 KiB chunk.
+  if matches!(op,"download"|"upload"){self.entries.clear();}
+  #[cfg(any(test,target_env="ohos"))]
+  if matches!(op,"list"|"upload"|"download"){self.desktop_guard=None;}
+  self.desktop_source=Some(source.into());
+  Ok(out)
+ }
  /// All starts require explicit foreground and UI confirmation. Local URIs are never accepted.
  pub fn prepare(&mut self,v:&Value,now:u64)->Result<Vec<Outbound>,String>{
+  if self.desktop_source.is_some()&&(self.busy()||v["op"]!="list"){return Err("file_operation_busy".into())}
+  let out=self.prepare_inner(v,now)?;
+  self.desktop_source=None;
+  Ok(out)
+ }
+ fn prepare_inner(&mut self,v:&Value,now:u64)->Result<Vec<Outbound>,String>{
   if self.tools_blocked{return Err("mac_desktop_only".into())}
   let op=s(v,"op")?;
   if op=="cancel"{if let Some(g)=v["generation"].as_u64(){if g!=self.generation{return Err("stale_file_generation".into())}}let out=self.abort(now);self.state="canceled";return Ok(out)}
@@ -96,7 +204,11 @@ impl FileState{
    if v.get("localPath").is_some()||v.get("uri").is_some(){return Err("local_path_not_allowed".into())}
    if let Some(g)=v["generation"].as_u64(){if g!=self.generation{return Err("stale_file_generation".into())}}
    match op{
-    "list"=>{let p=s(v,"path")?;if self.mac_posix{if !p.is_empty(){mac_path(p)?;}}else if !p.is_empty(){path(p)?;}let p=if self.mac_posix&&p.is_empty(){"~/"}else{p};self.start("list",now);self.directory=p.into();return Ok(self.directory_request(p,"listing",now))},
+    "list"=>{let p=s(v,"path")?;if self.mac_posix{if !p.is_empty(){mac_path(p)?;}}else if !p.is_empty(){path(p)?;}let p=if self.mac_posix&&p.is_empty(){"~/"}else{p};
+     if self.desktop_source.is_some()||v.get("desktopSource").is_some(){
+      self.entries.clear();self.listed.clear();self.name.clear();self.target.clear();
+     }
+     self.start("list",now);self.directory=p.into();return Ok(self.directory_request(p,"listing",now))},
     "download"=>{let p=s(v,"path")?;if self.mac_posix{mac_path(p)?;}else{path(p)?;}let entry=self.entries.iter().find(|e|matches!(e["kind"].as_u64(),Some(4|5))&&e["path"]==p).ok_or("download_requires_listed_file")?;let size=n(entry,"size")?;let filename=s(entry,"name")?.to_string();self.start("download",now);self.total=size;self.name=filename;self.target=p.into();let mut b=id(self.task,0);wire::bytes(2,p.as_bytes(),&mut b);return Ok(self.request(2,b,2,"download_accept",now))},
     "upload"=>{let dir=s(v,"directory")?;let filename=s(v,"name")?;let target=if self.mac_posix{mac_join(dir,filename)?}else{join(dir,filename)?};let listed_match=if self.mac_posix{mac_same_path(dir,&self.listed)||mac_expanded_home(dir,&self.listed).is_some_and(|home|self.mac_home.as_deref()==Some(home))}else{same_path(dir,&self.listed)};if !listed_match{return Err("upload_requires_listed_directory".into())}let size=n(v,"size")?;let modified=n(v,"modified")?;self.start("upload",now);self.directory=dir.into();self.target=target;self.name=filename.into();self.total=size;self.modified=modified;return Ok(self.directory_request(dir,"upload_preflight",now))},_=>unreachable!()
    }
@@ -154,8 +266,10 @@ impl FileState{
  }
  fn upload_begin(&mut self,now:u64)->Result<Vec<Outbound>,String>{
   if self.entries.iter().any(|e|e["name"].as_str().is_some_and(|n|if self.mac_posix{n==self.name}else{n.eq_ignore_ascii_case(&self.name)})){return Err("remote_name_exists_no_overwrite".into())}
+  if self.desktop_source.is_some(){self.entries.clear();}
   let mut info=nested(1,self.name.as_bytes());wire::int(2,self.total,&mut info);wire::int(3,self.modified,&mut info);
-  let mut b=id(self.task,0);wire::bytes(2,self.directory.as_bytes(),&mut b);wire::bytes(3,&info,&mut b);
+  let destination=if self.desktop_source.is_some(){"~/Downloads/"}else{&self.directory};
+  let mut b=id(self.task,0);wire::bytes(2,destination.as_bytes(),&mut b);wire::bytes(3,&info,&mut b);
   // FOS_SKIP=3. Never request overwrite(1), duplicate(2), resume(4), folder creation or deletion.
   wire::int(4,3,&mut b);wire::bytes(6,&compressed(&nested(1,&info))?,&mut b);wire::bytes(7,format!("harmony-{}-{}",self.generation,self.task).as_bytes(),&mut b);
   Ok(self.request(1,b,1,"upload_accept",now))
@@ -249,6 +363,7 @@ impl FileState{
  /// Safe for CONTROL/FILE callbacks. Unrelated packets and stale request ids are ignored.
  pub fn on_packet(&mut self,channel:usize,data:&[u8],now:u64)->Result<Vec<Outbound>,String>{
   if ![CONTROL,TEXT,FILE].contains(&channel)||blob(data,27).is_some(){return Ok(vec![])}
+  if self.desktop_revoked(){return Ok(self.revoke_desktop(now))}
   if self.tools_blocked {
    // Accept only a correlated cancellation ACK, never new work or file data.
    if self.cleanup.is_some()&&data.len()<=256*1024{let _=self.response(data,now);}
@@ -261,6 +376,7 @@ impl FileState{
   match r{Ok(out)=>Ok(out),Err(e)=>Ok(self.fail(&e,now))}
  }
  pub fn tick(&mut self,now:u64)->Vec<Outbound>{
+  if self.desktop_revoked(){return self.revoke_desktop(now)}
   if self.next_block.is_none()&&self.base_deadline.is_some_and(|deadline|now>=deadline)&&self.blocks.contains_key(&1){
    self.next_block=Some(1);self.base_deadline=None;
   }
@@ -273,10 +389,12 @@ impl FileState{
  pub fn poll(&self)->Value{self.snapshot()}
  /// Explicit read only; stable token until matching written confirmation (safe retries).
  pub fn read_chunk(&self)->Value{
+  if self.desktop_revoked(){return json!({"available":false,"error":"stale_clipboard_command"})}
   let Some(k)=self.next_block else{return json!({"available":false,"generation":self.generation,"task":self.task})};let Some(b)=self.blocks.get(&k)else{return json!({"available":false,"generation":self.generation,"task":self.task})};
   let bytes=&b.data[b.used..(b.used+CHUNK).min(b.data.len())];json!({"available":true,"generation":self.generation,"task":self.task,"token":self.token,"offset":self.done,"bytes":bytes.len(),"base64":STANDARD.encode(bytes)})
  }
  pub fn disconnect(&mut self){
+  self.desktop_source=None;
   #[cfg(any(test,target_env="ohos"))]self.revocation.send_replace(());
   self.tools_blocked=true;self.download_path.clear();self.blocks.clear();self.entries.clear();self.listed.clear();self.pending=None;self.cleanup=None;self.cleanup_request=None;self.state="disconnected";self.error=None;self.generation=next();self.token=next();self.requires_reconnect=true;}
 }

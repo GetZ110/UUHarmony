@@ -72,6 +72,48 @@ test('Mac Retina overlay applies each video scale to the logical size and hotspo
   }
 });
 
+test('phone Mac cursors stay readable at fit and 3x, with exact non-central hotspots', () => {
+  const base = { revision: 2, hash: 'retina', cursorType: 0, screenId: 7, pngBase64: 'AAA=' };
+  for (const [w, h] of [[3024, 1964], [2880, 1800]]) {
+    for (const zoom of [1, 3]) {
+      const videoScale = Math.min(390 / w, 844 / h) * zoom;
+      for (const [width, height] of [[32, 32], [16, 19], [21, 32], [128, 85]]) {
+        const shape = { ...base, width, height, hotX: 5, hotY: 7 };
+        for (const [sx, sy] of [[1, 1], [2, 2], [2, 1.5], [0.75, 1.25], [undefined, undefined]]) {
+          const layout = model.mobileCursorLayout({ ...shape, scaleX: sx, scaleY: sy }, 1, 7, videoScale, true);
+          const px = width * (sx ?? 1), py = height * (sy ?? 1);
+          const longest = Math.min(32, Math.max(24, Math.max(px, py) * videoScale));
+          assert.ok(Math.abs(Math.max(layout.widthVp, layout.heightVp) - longest) < 1e-10);
+          assert.ok(Math.abs(layout.widthVp / layout.heightVp - px / py) < 1e-10);
+          const x = 195 + 23 + (0.46 - 0.5) * w * videoScale;
+          const y = 422 - 31 + (0.57 - 0.5) * h * videoScale;
+          assert.ok(Math.abs(x - layout.hotXvp + 5 / width * layout.widthVp - x) < 1e-10);
+          assert.ok(Math.abs(y - layout.hotYvp + 7 / height * layout.heightVp - y) < 1e-10);
+        }
+        const fallback = model.mobileCursorLayout(shape, 1, 7, videoScale, true);
+        for (const bad of [0, NaN, Infinity, 1e-310, -1, 17, undefined]) {
+          for (const [scaleX, scaleY] of [[2, bad], [bad, 2], [bad, bad]]) {
+            assert.deepEqual(model.mobileCursorLayout({ ...shape, scaleX, scaleY }, 1, 7, videoScale, true), fallback);
+          }
+        }
+        assert.equal(model.mobileCursorLayout(shape, 1, 0, videoScale, true), undefined);
+      }
+    }
+  }
+});
+
+test('Mac sizing respects the user preference, image fallback and final cap without changing other targets', () => {
+  const shape = { revision: 1, hash: 'a', cursorType: 0, width: 32, height: 32, hotX: 3, hotY: 5, pngBase64: 'AAA=' };
+  const fit = 390 / 3024;
+  for (const [size, edge] of [[0.8, 19.2], [1, 24], [1.4, 32], [NaN, 24]]) {
+    assert.ok(Math.abs(model.mobileCursorLayout(shape, size, 0, fit, true).widthVp - edge) < 1e-10);
+    assert.equal(model.mobileFallbackCursor(size, fit, true).heightVp, edge);
+  }
+  assert.equal(model.mobileFallbackCursor(1, 2, true).heightVp, 32);
+  assert.equal(model.mobileCursorLayout(shape, 1, 0, fit, false).widthVp, 12);
+  assert.equal(model.mobileFallbackCursor(1, fit, false).heightVp, 9.4);
+});
+
 test('scales mobile cursor bitmaps with the displayed video and keeps hotspot aligned', () => {
   const ibeam = {
     revision: 1, hash: 'h1', cursorType: 32513, width: 32, height: 32, hotX: 8, hotY: 9, pngBase64: 'AAA=',

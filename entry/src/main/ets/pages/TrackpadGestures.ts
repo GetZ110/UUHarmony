@@ -15,6 +15,7 @@ export enum TrackpadAction {
   LeftClick = 'left_click',
   RightClick = 'right_click',
   LeftDrag = 'left_drag',
+  Viewport = 'viewport',
   Scroll = 'scroll'
 }
 
@@ -269,7 +270,10 @@ export class TrackpadGestures {
       return;
     }
     if (!stroke.suppressed) {
-      if (active.length > 4 || (kind === TouchEventKind.Down && (stroke.lifted || stroke.action !== TrackpadAction.None))) {
+      // Let MobileTouch release a held drag immediately and accept a pinch.
+      const dragToPair = stroke.action === TrackpadAction.LeftDrag && active.length === 2;
+      if (active.length > 4 || (kind === TouchEventKind.Down &&
+        (stroke.lifted || (stroke.action !== TrackpadAction.None && !dragToPair)))) {
         stroke.suppressed = true;
         stroke.candidate = TrackpadCandidate.None;
         this.stopLower(stroke);
@@ -296,6 +300,8 @@ export class TrackpadGestures {
       this.dispatching = stroke;
       try {
         this.touch.handle(kind, kind === TouchEventKind.Up ? changed : active, active, now);
+        // A third contact after zooming must not promote the pair to a shortcut.
+        if (this.touch.isTransforming()) { stroke.action = TrackpadAction.Viewport; }
       } finally {
         this.dispatching = undefined;
       }

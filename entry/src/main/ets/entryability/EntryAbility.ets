@@ -12,6 +12,7 @@ import { appAppearance } from '../pages/AppAppearance';
 import { client } from '../pages/AuthClient';
 import { detached } from '../pages/DetachedCoordinator';
 import { session } from '../pages/SessionClient';
+import { diag } from '../pages/ConnectionDiagnostics';
 import { windowPolicy } from '../pages/WindowPolicy';
 import { pcHost } from '../pc/PcHostService';
 import { pcFileWindows } from '../pc/PcFileWindows';
@@ -90,6 +91,7 @@ export default class EntryAbility extends UIAbility {
     client.activate(accountMeta.selectedSlot());
     const offLegacy=client.slotClient(0).monitor((view:AuthView)=>{initializeDataOwner(this.context,view);});
     const offSelection=client.monitor((view:AuthView)=>{
+      if(!pcHost.supported){session.checkMobileAccount();}
       virtualSelection.setScope(view.loggedIn?(view.wallpaperAccountKey||'unavailable'):'offline');
     });
     this.selectionMonitor=()=>{offLegacy();offSelection();};
@@ -114,6 +116,7 @@ export default class EntryAbility extends UIAbility {
     stage.loadContent('pages/Index');
   }
   onForeground():void {
+    diag.addSession(session.generation,'onForeground');
     this.inBackground=false;
     windowPolicy.setScreenForeground(true);
     windowPolicy.refreshSystemBars();
@@ -129,6 +132,7 @@ export default class EntryAbility extends UIAbility {
     client.resume();
   }
   onBackground():void {
+    diag.addSession(session.generation,'onBackground');
     this.inBackground=true;
     virtualLibraryLifecycle.suspend();
     windowPolicy.setScreenForeground(false);

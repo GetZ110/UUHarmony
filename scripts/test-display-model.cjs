@@ -352,6 +352,48 @@ function methods(file, start, end) {
   assert.ok(i >= 0 && j > i, start);
   return file.slice(i, j);
 }
+
+test('phone overlay takes scale from the fitted video and follows the selected Mac screen, including ID zero', () => {
+  const session = { macTarget: true, cursorCaptureEnabled: false };
+  const cursor = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/RemoteCursorModel.ts'), 'utf8');
+  const Page = vm.runInNewContext(stripTypeScriptTypes(`
+    ${cursor.replace(/^export /gm, '')}
+    class Page {
+      ${methods(desktop, '  private mobileVideoScale(', '  private syncRemoteCursor(')}
+      ${methods(desktop, '  private fitWidth(', '  private trackpadObservation(')}
+    }
+    Page`), { session, pcHost: { supported: false } });
+  const shape = { revision: 1, hash: 'test', cursorType: 0, width: 32, height: 32, hotX: 2, hotY: 9,
+    screenId: 0, scaleX: 2, scaleY: 2, pngBase64: 'AAA=' };
+  const page = Object.assign(new Page(), { stageW: 390, stageH: 844, frameWidth: 3024, frameHeight: 1964,
+    mouseSize: 1, zoom: 1, centerView: { display: { selectedScreen: 0 } }, remoteCursorShape: shape });
+  page.refreshMobileCursor();
+  assert.equal(page.mobileCursorView.widthVp, 24);
+  page.zoom = 3;
+  page.refreshMobileCursor();
+  assert.ok(Math.abs(page.mobileCursorView.widthVp - 32 * 2 * 390 * 3 / 3024) < 1e-10);
+  page.centerView.display.selectedScreen = 8;
+  page.refreshMobileCursor();
+  assert.equal(page.mobileCursorView, undefined);
+  assert.equal(page.mobileFallbackView.heightVp, 24);
+  Object.assign(page, { frameWidth: 2880, frameHeight: 1800, zoom: 1,
+    remoteCursorShape: { ...shape, screenId: 8, scaleX: undefined, scaleY: undefined } });
+  page.refreshMobileCursor();
+  assert.equal(page.mobileCursorView.widthVp, 24);
+  page.remoteCursorImageFailed = shape.hash;
+  page.refreshMobileCursor();
+  assert.equal(page.mobileCursorView, undefined);
+  assert.equal(page.mobileFallbackView.heightVp, 24);
+  page.remoteCursorImageFailed = '';
+  session.macTarget = false;
+  for (const harmonyDesktop of [false, true]) {
+    session.harmonyDesktop = harmonyDesktop;
+    page.refreshMobileCursor();
+    assert.equal(page.mobileCursorView.widthVp, 12);
+    assert.equal(page.mobileFallbackView.heightVp, 9.4);
+  }
+});
+
 const lifecycle = stripTypeScriptTypes(`
   ${source.replace(/^export /gm, '')}
   class Page {

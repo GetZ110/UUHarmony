@@ -631,6 +631,146 @@ test('Mac blur, background, and disconnect release input without invoking Window
   assert.equal(session.macTarget,false);
 });
 
+function surfaceHarness() {
+  const updates = [], timers = [], slots = [];
+  let rendered = 5, slot = 0, accept = true;
+  const client = { activeSlot: () => slot, view: { loggedIn: true, wallpaperAccountKey: 'owner', devices: [] },
+    refreshDevices: async () => true };
+  const ctx = setup(undefined, {
+    client,
+    updateVideoSurface(generation, id) {
+      updates.push([generation, id]);
+      rendered = 0;
+      return accept;
+    },
+    videoStatus: () => JSON.stringify({ generation: 77, ready: true, running: true }),
+    videoMetrics: () => JSON.stringify({ rendered, renderedEpoch: 3, videoEpoch: 3, width: 1280, height: 720 }),
+    setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
+    clearTimeout(id) { timers[id - 1].cleared = true; },
+    async invokeNative(raw, _, slot) {
+      const command = JSON.parse(raw);
+      ctx.calls.push(command);
+      if (command.op === 'session_cancel') slots.push(slot);
+      return '{"sent":true}';
+    },
+  });
+  Object.assign(ctx.session, { peer: true, answered: true, surface: '100', displayEpoch: 3, legacyEverFrame: true });
+  Object.assign(ctx.page, { surfaceId: '100', syncScreenOn() {}, surfaceController: { getXComponentSurfaceId: () => '101' } });
+  return { ...ctx, updates, timers, slots, view: client.view, changeSlot() { slot++; },
+    draw() { rendered++; ctx.session.readVideo(); }, refuse() { accept = false; } };
+}
+
+test('mobile decoder rebinds across either lifecycle ordering, gates input until a fresh frame and keeps the room', async () => {
+  for (const destroyFirst of [true, false]) for (const loadFirst of [true, false]) {
+    const ctx = surfaceHarness();
+    const { page, session, calls, timers, updates } = ctx;
+    const run = session.epoch;
+    if (destroyFirst) page.onSurfaceDestroyed();
+    session.suspendMobileDesktop();
+    if (!destroyFirst) page.onSurfaceDestroyed();
+    ctx.advanceTime(15000);
+    for (const timer of timers) timer.fn();
+    assert.ok(session.busy && !session.isClosing);
+    assert.equal(session.firstFrame, false);
+    assert.equal(session.sendInput(mouse), false);
+    if (loadFirst) page.onSurfaceReady();
+    session.resumeMobileDesktop(Promise.resolve());
+    if (!loadFirst) page.onSurfaceReady();
+    page.onSurfaceReady();
+    session.surfaceDestroyed('100');
+    assert.deepEqual(updates, [[77, ''], [77, '101']]);
+    assert.equal(session.sendInput(mouse), false);
+    ctx.draw();
+    assert.ok(session.firstFrame);
+    assert.equal(session.epoch, run);
+    assert.equal(session.sendInput(mouse), true);
+    await session.chain;
+    assert.equal(calls.filter(c => c.op === 'peer_video_request').length, 1);
+    assert.equal(calls.some(c => ['join', 'session_cancel', 'peer_close'].includes(c.op)), false);
+    assert.match(ctx.diag.render('', ''), /surface_destroy[\s\S]*surface_ready[\s\S]*surface_rebind[\s\S]*surface_frame/);
+  }
+});
+
+test('rebind failure or foreground frame timeout takes the single recovery path and ignores stale timers', async () => {
+  for (const refuse of [true, false]) {
+    const ctx = surfaceHarness();
+    ctx.session.suspendMobileDesktop();
+    ctx.page.onSurfaceDestroyed();
+    ctx.session.resumeMobileDesktop(Promise.resolve());
+    if (refuse) ctx.refuse();
+    ctx.page.onSurfaceReady();
+    if (!refuse) ctx.timers.at(-1).fn();
+    await ctx.session.cleanupTask;
+    assert.equal(ctx.session.lastFailure, 'surface_destroyed');
+    assert.ok(ctx.session.takeMobileDesktopReturn(key));
+    assert.equal(ctx.session.takeMobileDesktopReturn(key), undefined);
+    for (const t of ctx.timers) t.fn();
+    assert.equal(ctx.calls.filter(c => c.op === 'session_cancel').length, 1);
+    assert.match(ctx.diag.render('', ''), /source=surface_rebind_failed/);
+  }
+});
+
+test('an interrupted rebind ignores the previous foreground deadline and preserves the same decoder', () => {
+  const { session, page, timers, updates, draw } = surfaceHarness();
+  session.suspendMobileDesktop();
+  page.onSurfaceDestroyed();
+  session.resumeMobileDesktop(Promise.resolve());
+  page.onSurfaceReady();
+  const prior = timers.at(-1);
+  session.suspendMobileDesktop();
+  session.resumeMobileDesktop(Promise.resolve());
+  prior.fn();
+  assert.equal(session.isClosing, false);
+  page.onSurfaceDestroyed();
+  page.onSurfaceReady();
+  draw();
+  timers.forEach(timer => timer.fn());
+  assert.deepEqual(updates, [[77, ''], [77, '101'], [77, ''], [77, '101']]);
+  assert.equal(session.isClosing, false);
+  assert.ok(session.busy && session.firstFrame);
+});
+
+test('user exit, real page pop, logout or slot switch while detached never bind another surface or reconnect', async () => {
+  for (const reason of ['user_disconnect', 'remote_page_closed', 'logout', 'account_switch']) {
+    const ctx = surfaceHarness();
+    ctx.page.onSurfaceDestroyed();
+    ctx.session.suspendMobileDesktop();
+    if (reason === 'account_switch') ctx.changeSlot();
+    else if (reason === 'logout') ctx.view.loggedIn = false;
+    else {
+      ctx.session.setMobileDesktopRoute('');
+      await ctx.session.cancel(reason);
+    }
+    ctx.session.checkMobileAccount();
+    await ctx.session.cleanupTask;
+    ctx.session.resumeMobileDesktop(Promise.resolve());
+    ctx.session.setSurface('102');
+    ctx.timers.forEach(t => t.fn());
+    assert.deepEqual(ctx.updates, [[77, '']]);
+    assert.deepEqual(ctx.slots, [0]);
+    assert.equal(ctx.session.takeMobileDesktopReturn(key), undefined);
+    assert.equal(ctx.session.busy, false);
+    assert.ok(ctx.diag.render('', '').includes('source=' + (reason === 'user_disconnect' ? 'user_exit' : reason)));
+  }
+});
+
+test('non-mobile surfaces retain normal teardown and session diagnostics never retain raw source or event fields', async () => {
+  const ctx = surfaceHarness();
+  ctx.session.setMobileDesktopRoute('');
+  ctx.page.onSurfaceDestroyed();
+  await ctx.session.cleanupTask;
+  assert.deepEqual(ctx.updates, []);
+  assert.equal(ctx.session.lastFailure, 'surface_destroyed');
+  const secret = 'password token=private redacted-user 203.0.113.11 ' + key;
+  ctx.diag.addSession(4, 'onBackground');
+  ctx.diag.addSession(4, secret, secret);
+  ctx.diag.addSession(4, 'cancel', secret);
+  ctx.diag.addSession(4, 'onForeground');
+  const report = ctx.diag.render('', '');
+  assert.match(report, /onBackground[\s\S]*cancel source=other[\s\S]*onForeground/);
+  assert.doesNotMatch(report + JSON.stringify(ctx.diag.events), /password|token=|redacted-user|203\.0\.113|a{64}/);
+});
+
 test('a working room survives foreground changes and background input is blocked', async () => {
   const { session, page, calls } = setup();
   session.suspendMobileDesktop();
@@ -1460,6 +1600,208 @@ function createSocketTracker(options = {}) {
   };
 }
 
+function signalingHarness(opts = {}) {
+  const { sockets, webSocket } = createSocketTracker(opts);
+  const net = { netId: 1, bearerTypes: [1], interfaceName: 'wlan0' };
+  const deadlines = [];
+  const replies = [];
+  const ctx = setup(command => {
+    if (command.op === 'ws_poll') return replies.shift() || { status: 'connecting' };
+    if (command.op === 'ws_open' || command.op === 'ws_send') return { ok: true };
+    if (command.op === 'signal_text') return { signal: { state: 'socket_wait', message: 'ok' } };
+  }, {
+    webSocket, connection: {
+      getDefaultNetSync: () => net, getNetCapabilitiesSync: () => net, getConnectionPropertiesSync: () => net,
+    },
+    setTimeout(fn, ms) { deadlines.push({ fn, ms }); return deadlines.length; },
+    clearTimeout(id) { deadlines[id - 1].cleared = true; },
+    setInterval: () => 1, clearInterval() {},
+  });
+  const { session, calls } = ctx;
+  const endpoint = 'wss://EDGE.invalid:443/socket.io/?token=must-not-cache';
+  const connect = async (url = endpoint, token = 'room-secret') => {
+    session.busy = true;
+    session.controlOpen = false;
+    session.selected = key;
+    await session.connect({ kind: 'connect', url, headers: syntheticHeaders(token) }, session.epoch);
+  };
+  const poll = async data => {
+    replies.push(data);
+    await session.rustTick(session.epoch);
+    await session.chain;
+  };
+  const confirm = () => poll({ status: 'open', http: 101, frames: [{ type: 'text', text: '0{}' }] });
+  const learn = async () => {
+    await connect();
+    sockets.at(-1).handlers.error({ code: 200, data: '400' });
+    assert.equal(session.directKey, '');
+    await poll({ status: 'open', http: 101 });
+    assert.equal(session.directKey, '');
+    await confirm();
+    assert.ok(session.directKey);
+    await session.cancel('user_disconnect');
+    session.epoch++;
+  };
+  const opens = () => calls.filter(c => c.op === 'ws_open');
+  return { ...ctx, net, sockets, deadlines, connect, poll, confirm, learn, opens };
+}
+
+test('3s bounds stalled NetworkKit, late 400, 101 and rejected connect promise cannot affect Rust', async () => {
+  let reject;
+  const ctx = signalingHarness();
+  await ctx.connect();
+  const late = { ...ctx.sockets[0].handlers };
+  assert.equal(ctx.deadlines[0].ms, 3000);
+  ctx.deadlines[0].fn();
+  assert.match(ctx.session.text, /切换信令直连/);
+  late.error({ code: 200, data: 400 });
+  late.close({}, { code: 1000 });
+  late.open({}, { status: 101 });
+  await ctx.confirm();
+  assert.equal(ctx.opens().length, 1);
+  assert.equal(ctx.session.directKey, '', 'timeout alone is not a 400');
+  assert.match(ctx.diag.render('', ''), /primary_timeout/);
+  const socket = fakeSocket();
+  socket.connect = () => new Promise((_, fail) => { reject = fail; });
+  const timers = [];
+  const { session, calls } = setup(undefined, {
+    webSocket: { createWebSocket: () => socket },
+    setTimeout(fn) { timers.push(fn); return 1; }, clearTimeout() {},
+  });
+  await session.connect({ url: 'wss://test.invalid/', headers: syntheticHeaders('test') }, session.epoch);
+  timers[0]();
+  reject(new Error('late'));
+  await flush();
+  assert.equal(calls.filter(c => c.op === 'ws_open').length, 1);
+  assert.equal(session.rustSig, true);
+  assert.equal(session.isClosing, false);
+});
+
+test('normal 101, stale epochs and stale same-epoch watchdogs cannot switch transport', async () => {
+  const ctx = signalingHarness();
+  await ctx.connect();
+  const old = { ...ctx.sockets[0].handlers };
+  await ctx.connect();
+  ctx.deadlines[0].fn();
+  old.error({ code: 200, data: 400 });
+  ctx.sockets[1].handlers.open({}, { status: 101 });
+  assert.ok(ctx.deadlines[1].cleared);
+  ctx.deadlines[1].fn();
+  assert.equal(ctx.opens().length, 0);
+  await ctx.connect();
+  ctx.session.epoch++;
+  ctx.deadlines[2].fn();
+  ctx.sockets[2].handlers.error({ code: 200, data: 400 });
+  assert.equal(ctx.opens().length, 0);
+});
+
+test('only confirmed 400 fallback learns a bounded network and endpoint preference, using fresh credentials', async () => {
+  const ctx = signalingHarness();
+  await ctx.learn();
+  assert.doesNotMatch(ctx.session.directKey, /secret|must-not-cache|wss:|\?/);
+  assert.equal(ctx.session.signalUrl, '');
+  await ctx.connect('wss://edge.invalid/socket.io/?query=changed', 'fresh');
+  assert.equal(ctx.sockets.length, 1);
+  assert.equal(ctx.opens().at(-1).token, 'fresh');
+  assert.match(ctx.session.text, /信令直连/);
+  const deadline = ctx.deadlines.at(-1);
+  await ctx.confirm();
+  deadline.fn();
+  assert.equal(ctx.sockets.length, 1);
+  assert.equal(ctx.session.signalUrl, '');
+  assert.match(ctx.diag.render('', ''), /rust_preferred/);
+});
+
+test('a pre-upgrade HTTP 400 delivered via open also requires Engine.IO before learning', async () => {
+  const ctx = signalingHarness();
+  await ctx.connect();
+  ctx.sockets[0].handlers.open({}, { status: 400 });
+  assert.equal(ctx.opens().length, 1);
+  assert.equal(ctx.session.directKey, '');
+  await ctx.confirm();
+  assert.ok(ctx.session.directKey);
+});
+
+test('network, interface, endpoint, port, path, unknown scope or TTL invalidate direct preference', async () => {
+  for (const change of [
+    c => { c.net.netId++; }, c => { c.net.interfaceName = 'wlan1'; }, c => { c.net.bearerTypes = [0]; },
+    c => { c.net.interfaceName = ''; }, c => { c.advanceTime(1200000); }, c => { c.advanceTime(-10); },
+    () => 'wss://other.invalid/socket.io/', () => 'wss://edge.invalid:444/socket.io/', () => 'wss://edge.invalid/other',
+  ]) {
+    const ctx = signalingHarness();
+    await ctx.learn();
+    await ctx.connect(change(ctx));
+    assert.equal(ctx.sockets.length, 2);
+    assert.equal(ctx.session.directKey, '');
+  }
+  const ctx = signalingHarness();
+  await ctx.connect();
+  ctx.sockets[0].handlers.error({ code: 200, data: 400 });
+  ctx.net.netId++;
+  await ctx.confirm();
+  assert.equal(ctx.session.directKey, '');
+});
+
+test('failed preferred Rust retries primary once in the same epoch and cannot loop back to Rust', async () => {
+  for (const failure of ['error', 'closed', 'timeout']) {
+    const ctx = signalingHarness();
+    await ctx.learn();
+    await ctx.connect();
+    const run = ctx.session.epoch;
+    const directDeadline = ctx.deadlines.at(-1);
+    if (failure === 'timeout') directDeadline.fn();
+    else await ctx.poll({ status: failure, detail: 'tls' });
+    directDeadline.fn();
+    assert.equal(ctx.session.epoch, run);
+    assert.equal(ctx.sockets.length, 2);
+    assert.equal(ctx.sockets[1].tokenAtConnect, 'room-secret');
+    assert.equal(ctx.session.directKey, '');
+    ctx.sockets[1].handlers.error({ code: 200, data: '400' });
+    await ctx.session.cleanupTask;
+    assert.equal(ctx.opens().length, 2);
+    assert.equal(ctx.session.lastFailure, 'websocket_transport_error');
+  }
+});
+
+test('late preferred poll after watchdog cannot tear down a successful primary re-probe', async () => {
+  const ctx = signalingHarness();
+  await ctx.learn();
+  await ctx.connect();
+  const run = ctx.session.epoch;
+  const pending = ctx.poll({ status: 'error', detail: 'reset' });
+  ctx.deadlines.at(-1).fn();
+  const primary = ctx.sockets.at(-1);
+  primary.handlers.open({}, { status: 101 });
+  primary.handlers.message(undefined, '0{}');
+  await pending;
+  await ctx.session.chain;
+  assert.equal(ctx.session.epoch, run);
+  assert.equal(ctx.session.ws, primary);
+  assert.equal(ctx.session.wsEngineConfirmed, true);
+  assert.equal(ctx.session.directKey, '');
+  assert.doesNotMatch(ctx.diag.render('', ''), /ws_reset/);
+});
+
+test('reset after confirmation stops the socket before cancel and yields exactly one foreground recovery', async () => {
+  const ctx = signalingHarness();
+  await ctx.connect();
+  ctx.sockets[0].handlers.error({ code: 200, data: 400 });
+  await ctx.confirm();
+  const { session, diag } = ctx;
+  ctx.advanceTime(25000);
+  await session.apply({ signal: { state: 'ready', pings: 1 } }, session.epoch);
+  session.suspendMobileDesktop();
+  await ctx.poll({ status: 'error', detail: 'reset', frames: [{ type: 'error' }] });
+  await session.cleanupTask;
+  session.resumeMobileDesktop(Promise.resolve());
+  assert.ok(session.takeMobileDesktopReturn(key));
+  assert.equal(session.takeMobileDesktopReturn(key), undefined);
+  const report = diag.render('', '');
+  assert.match(report, /heartbeat gapMs=25000/);
+  assert.match(report, /fallback_failure phase=after_engineio .*detail=reset[\s\S]*stopRust source=ws_reset[\s\S]*cancel source=ws_reset[\s\S]*reconnect source=auto_recover/);
+  assert.equal(ctx.calls.filter(c => c.op === 'session_cancel').length, 1);
+});
+
 test('pre_upgrade HTTP 400 triggers Rust fallback, records diagnostics, clears credentials, and sends 41 on cancel', async () => {
   const { sockets, webSocket } = createSocketTracker();
   const timers = [];
@@ -1605,7 +1947,26 @@ test('normal 101 upgrade clears signal credentials and never runs probes or ws_*
   assert.equal(calls.some(c => c.op.startsWith('ws_')), false);
 });
 
-test('manual runSelfCheck returns no_endpoint without prior connect and runs only 4 safe probes', async () => {
+test('manual probes expire after exit and cannot cross account boundaries or leak into the route hint', async () => {
+  for (const change of ['expiry', 'logout', 'switch']) {
+    const ctx = signalingHarness();
+    await ctx.learn();
+    if (change === 'expiry') {
+      ctx.advanceTime(120000);
+      ctx.deadlines.find(d => d.ms === 120000).fn();
+    } else {
+      if (change === 'logout') ctx.view.loggedIn = false;
+      else ctx.view.wallpaperAccountKey = 'new-account';
+      ctx.session.checkMobileAccount();
+    }
+    assert.equal(ctx.session.probeToken, '');
+    assert.equal(ctx.session.probeUrl, '');
+    assert.equal(await ctx.session.runSelfCheck(), 'no_endpoint');
+    assert.doesNotMatch(ctx.session.directKey, /secret|must-not-cache|new-account|wss:|\?/);
+  }
+});
+
+test('manual runSelfCheck returns no_endpoint without prior connect and runs only 4 safe probes after failure', async () => {
   const { sockets, webSocket } = createSocketTracker({
     onConnect(socket, index) {
       if (index >= 1) {
@@ -1629,7 +1990,9 @@ test('manual runSelfCheck returns no_endpoint without prior connect and runs onl
     headers: syntheticHeaders('synthetic-probe-secret'),
   }, run);
   assert.equal(sockets.length, 1);
-
+  sockets[0].handlers.error({ code: 200, data: '503' });
+  await session.cleanupTask;
+  assert.equal(session.busy, false);
   assert.equal(await session.runSelfCheck(), 'done');
   assert.equal(sockets.length, 5);
   for (let i = 1; i <= 4; i++) {

@@ -72,6 +72,7 @@ export class TouchAction {
 
 enum GesturePhase {
   Idle,
+  Letterbox,
   Single,
   Multi,
   Suppressed
@@ -81,6 +82,7 @@ export class MobileTouch {
   private onAction: (action: TouchAction) => void;
   private onView: (view: TouchView) => void;
   private mode: TouchMode = TouchMode.Direct;
+  private allowPinch: boolean = true;
   private viewOnly: boolean = false;
   private speed: number = 1;
   private viewportW: number = 0;
@@ -107,6 +109,9 @@ export class MobileTouch {
   private multiTap: boolean = false;
   private multiDropped: boolean = false;
   private scrolling: boolean = false;
+  private pinching: boolean = false;
+  private panning: boolean = false;
+  private allowScroll: boolean = false;
   private multiLastX: number = 0;
   private multiLastY: number = 0;
   private multiStartX: number = 0;
@@ -118,7 +123,7 @@ export class MobileTouch {
   private readonly tapMs: number = 350;
   private readonly longMs: number = 550;
   private readonly slop: number = 10;
-  private readonly scrollSlop: number = 8;
+  private readonly multiSlop: number = 8;
   private readonly maxZoom: number = 4;
 
   constructor(onAction: (action: TouchAction) => void, onView: (view: TouchView) => void) {
@@ -126,10 +131,11 @@ export class MobileTouch {
     this.onView = onView;
   }
 
-  setMode(mode: TouchMode): void {
-    if (mode !== this.mode) {
+  setMode(mode: TouchMode, allowPinch: boolean = true): void {
+    if (mode !== this.mode || allowPinch !== this.allowPinch) {
       this.cancel();
       this.mode = mode;
+      this.allowPinch = allowPinch;
     }
   }
 
@@ -167,7 +173,14 @@ export class MobileTouch {
       return;
     }
     this.cancel();
-    this.applyView(zoom, panX, panY);
+    this.applyView(Math.max(1, zoom), panX, panY);
+  }
+
+  // A virtual quick-zoom key can also temporarily shrink the image to 0.5x.
+  setQuickZoom(zoom: number): void {
+    if (!Number.isFinite(zoom)) { return; }
+    this.cancel();
+    this.applyView(zoom, this.panX, this.panY);
   }
 
   resetView(): void {
@@ -180,6 +193,11 @@ export class MobileTouch {
     result.panX = this.panX;
     result.panY = this.panY;
     return result;
+  }
+
+  // A pinch at a zoom limit owns the gesture even when the view cannot move.
+  isTransforming(): boolean {
+    return this.phase === GesturePhase.Multi && (this.pinching || this.panning);
   }
 
   // Inverse of centered fit, scaled around the center then translated.
@@ -285,7 +303,8 @@ export class MobileTouch {
       this.points = this.copyPoints(points);
       if (!this.viewOnly && this.mode === TouchMode.Direct) {
         if (!this.mapPoint(this.start.x, this.start.y).inside) {
-          this.suppress(points);
+          // A first finger in a letterbox cannot click, but can join a pinch.
+          this.phase = this.allowPinch ? GesturePhase.Letterbox : GesturePhase.Suppressed;
           return;
         }
         this.emitAbsolute(this.start);
@@ -293,7 +312,8 @@ export class MobileTouch {
       this.phase = GesturePhase.Single;
       return;
     }
-    if (this.phase === GesturePhase.Single && points.length === 2 && this.findPoint(points, this.start.id) !== undefined) {
+    if ((this.phase === GesturePhase.Single || this.phase === GesturePhase.Letterbox) &&
+      points.length === 2 && this.findPoint(points, this.start.id) !== undefined) {
       this.beginMulti(points);
     } else if (this.phase === GesturePhase.Single && points.length === 1 && points[0].id === this.start.id) {
       this.points = this.copyPoints(points);
@@ -404,8 +424,14 @@ export class MobileTouch {
     this.multiA = this.copyPoint(points[0]);
     this.multiB = this.copyPoint(points[1]);
     this.multiTap = this.mode === TouchMode.Trackpad && this.tapPossible && !wasDragging;
+    this.tapPossible = false;
+    this.longPossible = false;
+    this.longReady = false;
     this.multiDropped = false;
     this.scrolling = false;
+    this.pinching = this.viewOnly;
+    this.panning = false;
+    this.allowScroll = !wasDragging && this.mode !== TouchMode.VirtualMouse;
     this.multiStartX = (points[0].x + points[1].x) / 2;
     this.multiStartY = (points[0].y + points[1].y) / 2;
     this.multiLastX = this.multiStartX;
@@ -413,7 +439,7 @@ export class MobileTouch {
     this.multiDistance = this.distance(points[0], points[1]);
     this.multiZoom = this.zoom;
     this.multiPanX = this.panX;
-    this.multiPanY = this.panY;
+    this.multiPanY = this.panY + this.presentationOffsetY;
     this.points = this.copyPoints(points);
   }
 
@@ -434,36 +460,44 @@ export class MobileTouch {
     }
     let x: number = (a.x + b.x) / 2;
     let y: number = (a.y + b.y) / 2;
-    if (this.viewOnly) {
-      if (this.multiDistance <= 0) {
+    const dx = x - this.multiLastX;
+    const dy = y - this.multiLastY;
+    const moved = Math.sqrt(dx * dx + dy * dy) >= this.multiSlop;
+    // At fit, distinguish a changing span from parallel wheel motion. Once
+    // committed, one pair never sends both viewport changes and wheel input.
+    if (!this.scrolling && (this.allowPinch || this.viewOnly)) {
+      const distance = this.distance(a, b);
+      if (Math.abs(distance - this.multiDistance) >= this.multiSlop) { this.pinching = true; }
+      if (this.multiZoom > 1 && moved) { this.panning = true; }
+      if (this.isTransforming()) {
+        this.multiTap = false;
+        const zoom = this.pinching && this.multiDistance > 0
+          ? this.clamp(this.multiZoom * distance / this.multiDistance, 1, this.maxZoom) : this.multiZoom;
+        const ratio = zoom / this.multiZoom;
+        const panX = x - this.viewportW / 2 - (this.multiStartX - this.viewportW / 2 - this.multiPanX) * ratio;
+        const panY = y - this.viewportH / 2 - this.presentationOffsetY -
+          (this.multiStartY - this.viewportH / 2 - this.multiPanY) * ratio;
+        this.applyView(zoom, panX, panY);
         return;
       }
-      let zoom: number = this.clamp(this.multiZoom * this.distance(a, b) / this.multiDistance, 1, this.maxZoom);
-      let ratio: number = zoom / this.multiZoom;
-      let panX: number = x - this.viewportW / 2 - (this.multiStartX - this.viewportW / 2 - this.multiPanX) * ratio;
-      let panY: number = y - this.viewportH / 2 - (this.multiStartY - this.viewportH / 2 - this.multiPanY) * ratio;
-      this.applyView(zoom, panX, panY);
-    } else {
-      // Both remote-control modes use two fingers for scrolling. Only the
-      // explicit view-only mode above may turn those contacts into zoom/pan.
-      let dx: number = x - this.multiLastX;
-      let dy: number = y - this.multiLastY;
-      if (!this.scrolling && Math.sqrt(dx * dx + dy * dy) < this.scrollSlop) {
-        return;
-      }
-      const scrollStarted: boolean = !this.scrolling;
-      this.scrolling = true;
-      this.multiTap = false;
-      if (dx !== 0 || dy !== 0) {
-        let action: TouchAction = new TouchAction(TouchActionKind.Scroll);
-        action.dx = dx;
-        action.dy = dy;
-        action.scrollStarted = scrollStarted;
-        this.onAction(action);
-      }
-      this.multiLastX = x;
-      this.multiLastY = y;
     }
+    if (!this.allowScroll || (!this.scrolling && !moved)) { return; }
+    const scrollStarted = !this.scrolling;
+    if (scrollStarted && this.mode === TouchMode.Direct && this.allowPinch) {
+      if (!this.mapPoint(this.multiStartX, this.multiStartY).inside) { return; }
+      this.emitAbsolute({ id: a.id, x: this.multiStartX, y: this.multiStartY });
+    }
+    this.scrolling = true;
+    this.multiTap = false;
+    if (dx !== 0 || dy !== 0) {
+      let action: TouchAction = new TouchAction(TouchActionKind.Scroll);
+      action.dx = dx;
+      action.dy = dy;
+      action.scrollStarted = scrollStarted;
+      this.onAction(action);
+    }
+    this.multiLastX = x;
+    this.multiLastY = y;
   }
 
   private markMultiMotion(points: TouchPoint[]): void {
@@ -521,13 +555,15 @@ export class MobileTouch {
   }
 
   private applyView(zoom: number, panX: number, panY: number): void {
-    let nextZoom: number = this.clamp(zoom, 1, this.maxZoom);
+    let nextZoom: number = this.clamp(zoom, 0.5, this.maxZoom);
     let maxX: number = 0;
     let maxY: number = 0;
     if (this.validGeometry()) {
       let fit: number = Math.min(this.viewportW / this.frameW, this.viewportH / this.frameH);
-      maxX = Math.max(0, (this.frameW * fit * nextZoom - this.viewportW) / 2);
-      maxY = Math.max(0, (this.frameH * fit * nextZoom - this.viewportH) / 2);
+      // Keep the original fitted rectangle covered. On portrait phones the
+      // video can still be shorter than the viewport after zooming.
+      maxX = this.frameW * fit * Math.max(0, nextZoom - 1) / 2;
+      maxY = this.frameH * fit * Math.max(0, nextZoom - 1) / 2;
     }
     let nextX: number = this.clamp(panX, -maxX, maxX);
     let nextY: number = this.clamp(panY, -maxY, maxY);

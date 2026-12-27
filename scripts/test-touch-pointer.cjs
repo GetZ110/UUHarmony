@@ -15,29 +15,33 @@ function method(start, end) {
   return desktop.slice(from, to);
 }
 
-const models = ['MobileTouch.ts', 'MobileInput.ts', 'VirtualMouse.ts', 'RemoteInteractionModel.ts', 'TrackpadGestures.ts']
+const models = ['MobileTouch.ts', 'MobileInput.ts', 'VirtualMouse.ts', 'VirtualMouseControls.ts', 'RemoteInteractionModel.ts', 'TrackpadGestures.ts']
   .map(name => read(name).replace(/^import .*\r?\n/gm, '').replace(/^export /gm, '')).join('\n');
 const trackpadWiring = desktop.slice(desktop.indexOf('  private trackpad:'), desktop.indexOf('  private offViewerDisplay:'));
 const code = stripTypeScriptTypes(models + `
   class DesktopPage {
     ${trackpadWiring}
     ${method('setTouchMode', 'chooseInputMode')}
-    ${method('physicalMouse', 'physicalAxis')}
+    ${method('physicalMouse', 'padReady')}
+    ${method('virtualFunction', 'virtualMacroEvent')}
+    ${method('restoreViewModes', 'clearLocal')}
     ${method('trackpadObservation', 'touchAction')}
     ${method('touchAction', 'cameraTouch')}
     ${method('handleTouch', 'showTouchCursor')}
-    ${method('showTouchCursor', 'handleVirtualCanvas')}
+    ${method('showTouchCursor', 'mousePanelLayout')}
   }
-  ({ DesktopPage, MobileInput, TouchMode, TouchEventKind, VirtualMouse, usesLocalPointer });
+  ({ DesktopPage, MobileInput, TouchMode, TouchEventKind, VirtualMouse, VirtualMouseControls, usesLocalPointer });
 `, { mode: 'transform' });
 const sourceType = { Mouse: 1 };
 const mouseAction = { Move: 1, Press: 2, Release: 3 };
 const touchType = { Down: 1, Move: 2, Up: 3, Cancel: 4 };
 const session = { windowsTarget: true };
+const pcHost = { supported: false };
+const clock = { ms: 100, now() { return this.ms; } };
 const {
-  DesktopPage, MobileInput, TouchMode, TouchEventKind, VirtualMouse, usesLocalPointer,
+  DesktopPage, MobileInput, TouchMode, TouchEventKind, VirtualMouse, VirtualMouseControls, usesLocalPointer,
 } = vm.runInNewContext(code, { SourceType: sourceType, MouseAction: mouseAction, TouchType: touchType,
-  MouseButton: { Left: 1, Right: 2, Middle: 3 }, pcHost: { supported: false }, session, logTrackpadObservation() {}, logTrackpadShortcut() {},
+  MouseButton: { Left: 1, Right: 2, Middle: 3 }, pcHost, session, Date: clock, logTrackpadObservation() {}, logTrackpadShortcut() {},
   setTimeout: () => 1, clearTimeout() {} });
 const point = (id, x, y) => ({ id, x, y });
 
@@ -62,6 +66,153 @@ function fixture() {
   };
   return { page, events, mobile, send };
 }
+
+function canvas(mode) {
+  const { page, events, mobile } = fixture();
+  Object.assign(page, {
+    panX: 0, panY: 0, speed: 1, viewOnly: false, refreshMobileCursor() {}, focusCanvas() {},
+    cameraTouch: () => false, cameraTouches: new Set(),
+    virtualRuntime: { owns: () => false, observeContacts() {} },
+    virtualContacts: { ready: () => true, reconcile() {} },
+    tablet: { reconcileBlocked() {} }, motionOwner: { permits: () => true, release() {} },
+    virtualMouseControls: new VirtualMouseControls(page.virtualMouse, mobile, {
+      canInput: () => true, send: page.dispatchOwned, showPointer: () => page.showTouchCursor(),
+    }),
+  });
+  page.setTouchMode(mode);
+  const send = (type, touches, changedTouches = touches, elapsed = 20) => {
+    clock.ms += elapsed;
+    page.handleTouch({ type, touches, changedTouches, stopPropagation() {} });
+  };
+  return { page, events, mobile, send };
+}
+
+const { Down, Move, Up } = touchType;
+for (const mode of [TouchMode.Direct, TouchMode.Trackpad, TouchMode.VirtualMouse]) {
+  test(mode + ' pinches around a moving midpoint without a menu, pans again, and ignores staggered lifts', () => {
+    const { page, events, mobile, send } = canvas(mode);
+    const pair = [point(1, 250, 200), point(2, 450, 200)];
+    send(Down, [pair[0]]);
+    send(Down, pair, [pair[1]]);
+    const spread = [point(2, 600, 230), point(1, 200, 230)];
+    send(Move, spread);
+    assert.deepEqual([page.zoom, page.panX, page.panY], [2, 200, 80]);
+    const anchor = page.touch.mapPoint(400, 230);
+    assert.deepEqual([anchor.x, anchor.y], [0.35, 0.4]);
+    send(Up, spread, [spread[0]]);
+    send(Move, [point(1, 100, 210)]);
+    send(Up, [point(1, 100, 210)]);
+    send(Down, pair);
+    const shifted = [point(1, 190, 250), point(2, 390, 250)];
+    send(Move, shifted);
+    send(Up, shifted);
+    assert.deepEqual([page.zoom, page.panX, page.panY], [2, 140, 130]);
+    mobile.flush();
+    assert.ok(events.every(e => e.action === 'mouse_move_absolute'));
+    assert.equal(page.pressedTouchButtons.size, 0);
+    assert.equal(page.viewOnly, false);
+    page.touch.resetView();
+    assert.deepEqual([page.zoom, page.panX, page.panY], [1, 0, 0]);
+  });
+}
+
+for (const mode of [TouchMode.Direct, TouchMode.Trackpad]) {
+  test(mode + ' releases an existing left drag exactly once before accepting a pinch', () => {
+    const { page, events, mobile, send } = canvas(mode);
+    const moved = point(1, 300, 200);
+    send(Down, [point(1, 250, 200)]);
+    send(Move, [moved], [moved], 600);
+    assert.equal(page.pressedTouchButtons.size, 1);
+    const second = point(2, 400, 200);
+    send(Down, [moved, second], [second]);
+    assert.equal(page.pressedTouchButtons.size, 0);
+    assert.deepEqual(events.at(-1), { action: 'mouse_release', button: 1 });
+    const spread = [point(1, 200, 200), point(2, 500, 200)];
+    send(Move, spread);
+    send(Up, spread);
+    mobile.flush();
+    assert.equal(page.zoom, 3);
+    assert.deepEqual(events.filter(e => e.action !== 'mouse_move_absolute'), [
+      { action: 'mouse_press', button: 1 }, { action: 'mouse_release', button: 1 },
+    ]);
+  });
+}
+
+test('portrait Mac pinch preserves both anchor axes in letterboxing, clamps zoom and maps tap and drag inversely', () => {
+  const { page, events, send } = canvas(TouchMode.Direct);
+  page.touch.setGeometry({ viewportW: 390, viewportH: 844, frameW: 2880, frameH: 1800 });
+  const margin = point(1, 195, 290);
+  send(Down, [margin]);
+  send(Up, [margin]);
+  send(Down, [margin]);
+  const other = point(2, 195, 490);
+  send(Down, [margin, other], [other]);
+  const spread = [point(1, 195, 190), point(2, 195, 590)];
+  send(Move, spread);
+  send(Up, spread);
+  assert.deepEqual([page.zoom, page.panX, page.panY], [2, 0, 32]);
+  assert.deepEqual(events, []);
+  const tap = [point(3, 117, 405.25)];
+  send(Down, tap);
+  send(Up, tap);
+  send(Down, tap);
+  const drag = [point(3, 273, 502.75)];
+  send(Move, drag, drag, 600);
+  send(Up, drag);
+  assert.deepEqual(events.map(e => e.action), ['mouse_move_absolute', 'mouse_press', 'mouse_release',
+    'mouse_move_absolute', 'mouse_press', 'mouse_move_absolute', 'mouse_release']);
+  for (const [index, coordinate] of [[0, 0.4], [3, 0.4], [5, 0.6]]) {
+    assert.ok(Math.abs(events[index].abs_x - coordinate) < 1e-12);
+    assert.ok(Math.abs(events[index].abs_y - coordinate) < 1e-12);
+  }
+  assert.deepEqual(events.filter(e => e.button).map(e => e.button), [1, 1, 1, 1]);
+  const narrow = [point(1, 190, 400), point(2, 200, 400)];
+  send(Down, narrow);
+  send(Move, spread);
+  assert.equal(page.zoom, 4);
+  send(Up, spread);
+  send(Down, spread);
+  send(Move, narrow);
+  send(Up, narrow);
+  assert.deepEqual([page.zoom, page.panX, page.panY], [1, 0, 0]);
+});
+
+test('fit-level parallel touch anchors the wheel once, and a zoomed mouse wheel maps to the video under it', () => {
+  const { page, events, mobile, send } = canvas(TouchMode.Direct);
+  send(Down, [point(1, 300, 200), point(2, 500, 200)]);
+  const parallel = [point(1, 300, 240), point(2, 500, 240)];
+  send(Move, parallel);
+  send(Up, parallel);
+  mobile.flush();
+  assert.deepEqual(events, [
+    { action: 'mouse_move_absolute', abs_x: 0.4, abs_y: 0.4 },
+    { action: 'mouse_scroll', delta_x: 0, delta_y: 120 },
+  ]);
+  page.touch.setView(2, 100, -50);
+  const calls = [];
+  page.pointer = { mouse: (...args) => calls.push(args), wheel: (...args) => calls.push(args) };
+  const wheel = { source: sourceType.Mouse, x: 400, y: 300, getPinchAxisScaleValue: () => 0,
+    getHorizontalAxisValue: () => 10, getVerticalAxisValue: () => -40 };
+  page.physicalAxis(wheel);
+  assert.deepEqual(calls.splice(0), [['move', 0, 0.4, 0.6, true], [-10, 40]]);
+  try {
+    pcHost.supported = true;
+    page.physicalAxis(wheel);
+    assert.deepEqual(calls, [[-10, 40]]);
+  } finally { pcHost.supported = false; }
+});
+
+test('virtual quick zoom and restoration share the same transform as direct input', () => {
+  const { page } = canvas(TouchMode.Direct);
+  page.displayedVirtualPlan = () => undefined;
+  page.touch.setView(2, 100, -50);
+  page.virtualFunction('quick_zoom');
+  assert.equal(page.zoom, 3);
+  const mapped = page.touch.mapPoint(300, 350);
+  assert.deepEqual([mapped.x, mapped.y], [0.4, 0.6]);
+  page.virtualFunction('quick_zoom');
+  assert.deepEqual([page.zoom, page.panX, page.panY], [2, 100, -50]);
+});
 
 test('trackpad renders the coordinates it sends and virtual mouse keeps the same position', () => {
   const { page, events, mobile, send } = fixture();

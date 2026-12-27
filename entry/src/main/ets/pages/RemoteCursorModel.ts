@@ -34,6 +34,7 @@ const FALLBACK_BASE_HEIGHT = 25;
 // visible on high-resolution desktops and never covers the phone viewport.
 const MOBILE_CURSOR_MIN_VP = 12;
 const MOBILE_CURSOR_MAX_VP = 32;
+const MAC_CURSOR_MIN_VP = 24;
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
@@ -49,6 +50,14 @@ function safeCursorVideoScale(videoScale?: number): number {
   return typeof videoScale === 'number' && Number.isFinite(videoScale) && videoScale > 0
     ? videoScale
     : 1;
+}
+
+// Mac logical cursors can be tiny after fitting a Retina frame. Apply the
+// user's size to the floor as well, keeping the final longest edge bounded.
+function cursorSizeVp(pixels: number, mouseSize: number, videoScale: number | undefined, mac: boolean): number {
+  const size = clampMobileMouseSize(mouseSize);
+  const min = mac ? MAC_CURSOR_MIN_VP * size : MOBILE_CURSOR_MIN_VP;
+  return Math.min(MOBILE_CURSOR_MAX_VP, Math.max(min, pixels * safeCursorVideoScale(videoScale) * size));
 }
 
 // HarmonyOS @ohos.multimodalInput.pointer PointerStyle enum values.
@@ -108,7 +117,8 @@ export function mobileCursorLayout(
   shape: CursorShapeData | undefined,
   mouseSize: number,
   activeScreenId?: number,
-  videoScale?: number
+  videoScale?: number,
+  macTarget?: boolean
 ): MobileCursorLayout | undefined {
   if (!isValidCursorShape(shape) || !shape.pngBase64 || !cursorMatchesScreen(shape, activeScreenId)) {
     return undefined;
@@ -116,35 +126,32 @@ export function mobileCursorLayout(
   if (!Number.isInteger(shape.width) || !Number.isInteger(shape.height) || shape.width <= 0 || shape.height <= 0 || shape.width > 256 || shape.height > 256) {
     return undefined;
   }
-  // Remote cursor bitmaps are reported in Windows/video pixels. Render them at
-  // the same proportion as the video (vp per pixel) instead of treating every
-  // bitmap pixel as a vp, which made 32x32 cursors huge on phone viewports.
-  const factor = safeCursorVideoScale(videoScale) * clampMobileMouseSize(mouseSize);
-  // Mac shape geometry is in points. Convert both axes to video pixels
-  // before applying the existing viewport fit and visibility clamps.
+  // Only Mac reports video pixels per point. Native code drops both axes
+  // for malformed scales, so use the session target even without metadata.
   const x = shape.scaleX ?? 0;
   const y = shape.scaleY ?? 0;
   const validScale = Number.isFinite(x) && Number.isFinite(y) && x >= 1 / 16 && x <= 16 && y >= 1 / 16 && y <= 16;
   const sx = validScale ? x : 1;
   const sy = validScale ? y : 1;
+  const mac = macTarget ?? validScale;
   const maxDim = Math.max(shape.width * sx, shape.height * sy);
-  const boxVp = Math.max(MOBILE_CURSOR_MIN_VP, Math.min(MOBILE_CURSOR_MAX_VP, maxDim * factor));
-  const scale = boxVp / maxDim;
+  const scale = cursorSizeVp(maxDim, mouseSize, videoScale, mac) / maxDim;
+  const widthVp = mac ? shape.width * sx * scale : round1(shape.width * sx * scale);
+  const heightVp = mac ? shape.height * sy * scale : round1(shape.height * sy * scale);
   const hotX = Math.max(0, Math.min(shape.width - 1, Number.isFinite(shape.hotX) ? shape.hotX : 0));
   const hotY = Math.max(0, Math.min(shape.height - 1, Number.isFinite(shape.hotY) ? shape.hotY : 0));
   return {
-    widthVp: round1(shape.width * sx * scale),
-    heightVp: round1(shape.height * sy * scale),
-    hotXvp: round1(hotX * sx * scale),
-    hotYvp: round1(hotY * sy * scale),
+    widthVp, heightVp,
+    hotXvp: mac ? widthVp * hotX / shape.width : round1(hotX * sx * scale),
+    hotYvp: mac ? heightVp * hotY / shape.height : round1(hotY * sy * scale),
     dataUri: 'data:image/png;base64,' + shape.pngBase64,
   };
 }
 
-export function mobileFallbackCursor(mouseSize: number, videoScale?: number): MobileFallbackCursor {
-  const factor = safeCursorVideoScale(videoScale) * clampMobileMouseSize(mouseSize);
-  const boxVp = Math.max(MOBILE_CURSOR_MIN_VP, Math.min(MOBILE_CURSOR_MAX_VP, FALLBACK_REFERENCE_BOX * factor));
-  const scale = boxVp / FALLBACK_REFERENCE_BOX;
+export function mobileFallbackCursor(mouseSize: number, videoScale?: number, macTarget: boolean = false): MobileFallbackCursor {
+  // The fallback path's tip is (0, 0). Use its actual height for the Mac floor.
+  const reference = macTarget ? FALLBACK_BASE_HEIGHT : FALLBACK_REFERENCE_BOX;
+  const scale = cursorSizeVp(reference, mouseSize, videoScale, macTarget) / reference;
   return {
     widthVp: round1(FALLBACK_BASE_WIDTH * scale),
     heightVp: round1(FALLBACK_BASE_HEIGHT * scale),

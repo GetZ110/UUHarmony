@@ -18,6 +18,7 @@ interface DiagEvent {
   phase: string;
   sdkCode: number;
   detail?: string;
+  gapMs?: number;
 }
 
 export interface JoinRequestProfile {
@@ -29,6 +30,13 @@ export interface JoinRequestProfile {
 
 const MAX_EVENTS: number = 80;
 const MAX_REPORT_CHARS: number = 16 * 1024;
+const SESSION_EVENTS: string[] = ['onBackground', 'onForeground', 'surface_destroy', 'surface_ready',
+  'surface_rebind', 'surface_frame', 'heartbeat', 'stopRust', 'cancel', 'reconnect'];
+const SESSION_SOURCES: string[] = ['none', 'user_exit', 'surface_destroy', 'surface_rebind_failed', 'account_switch',
+  'logout', 'auto_recover', 'manual_retry', 'codec_fallback', 'application_background', 'application_destroyed',
+  'window_stage_destroyed', 'remote_page_closed', 'ws_reset', 'websocket_transport_error', 'remote_socket_closed',
+  'remote_socket_lost', 'signal_timeout', 'signal_closed', 'peer_failed', 'control_channel_closed', 'peer_poll_failure',
+  'handshake_deadline', 'join_transport_failure', 'primary_retry', 'transport_change', 'text_limit', 'binary_limit'];
 const REASONS: string[] = ['controller_version_too_low', 'empty_or_missing', 'unrecognized'];
 const WS_DETAILS: string[] = ['http', 'tls', 'timeout', 'refused', 'reset', 'eof', 'io',
   'protocol', 'url', 'limit', 'invalid', 'send_failed', 'send_timeout', 'closed', 'none'];
@@ -117,6 +125,29 @@ export class ConnectionDiagnostics {
   private events: DiagEvent[] = [];
   private began: number = Date.now();
 
+  // Do not pass arbitrary native error strings or identifiers into the event ring.
+  addSession(epoch: number, event: string, source: string = 'none', gapMs: number = 0): void {
+    this.push({
+      at: Date.now(), tag: 'session', event: SESSION_EVENTS.includes(event) ? event : 'unknown',
+      epoch: Number.isInteger(epoch) && epoch >= 0 && epoch <= 999999 ? epoch : 0,
+      kind: '', platform: '', platformWire: '', version: '', build: '', phase: '',
+      httpStatus: 0, apiCode: -1, sdkCode: 0,
+      reason: SESSION_SOURCES.includes(source) ? source : 'other',
+      gapMs: Number.isSafeInteger(gapMs) && gapMs >= 0 && gapMs <= 86400000 ? gapMs : 0
+    });
+  }
+
+  // Process-local cache scope only. Never emit netId, an endpoint or interface details here.
+  networkScope(): string {
+    try {
+      const net = connection.getDefaultNetSync();
+      const types = connection.getNetCapabilitiesSync(net).bearerTypes;
+      const iface = connection.getConnectionPropertiesSync(net).interfaceName;
+      if (!types.length || !iface || net.netId <= 0) { return ''; }
+      return net.netId + '/' + types.slice().sort().join('+') + '/' + iface;
+    } catch (_) { return ''; }
+  }
+
   addJoin(kind: string, headers: Record<string, string>, httpStatus: number, apiCode: number,
     reason: string, attempt: number): void {
     const profile: JoinRequestProfile = joinRequestProfile(headers);
@@ -145,7 +176,8 @@ export class ConnectionDiagnostics {
       tag: 'ws',
       event: event === 'requested' || event === 'upgrade' || event === 'engineio_confirmed' ||
         event === 'first_packet' || event === 'failure' || event === 'closed' ||
-        event === 'connect_false' || event === 'connect_reject' ||
+        event === 'connect_false' || event === 'connect_reject' || event === 'primary_timeout' ||
+        event === 'rust_preferred' || event === 'primary_retry' ||
         event === 'fallback_requested' || event === 'fallback_upgrade' ||
         event === 'fallback_failure' || event === 'fallback_closed' ? event : 'unknown',
       epoch: Number.isInteger(epoch) && epoch >= 0 && epoch <= 999999 ? epoch : 0,
@@ -248,6 +280,10 @@ export class ConnectionDiagnostics {
           ' http=' + e.httpStatus + ' code=' + e.apiCode + ' reason=' + e.reason);
       } else if (e.tag === 'version') {
         lines.push('[' + at + '] version override=' + e.event);
+      } else if (e.tag === 'session') {
+        lines.push('[' + at + '] session epoch=' + e.epoch + ' event=' + e.event +
+          (e.reason === 'none' ? '' : ' source=' + e.reason) +
+          (e.event === 'heartbeat' ? ' gapMs=' + e.gapMs : ''));
       } else if (e.tag === 'probe') {
         lines.push('[' + at + '] ws_probe profile=' + e.kind + ' result=' + e.event +
           ' sdk=' + e.sdkCode + ' http=' + e.httpStatus +

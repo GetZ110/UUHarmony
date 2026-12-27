@@ -60,7 +60,7 @@ import { VirtualMouseControls, VirtualMousePanelLayout, virtualMousePanelLayout 
 import { VirtualMousePanel, traceVirtualMouseMiddle } from './VirtualMousePanel';
 import { TrackpadEnd, TrackpadGestures, TrackpadObservation, TrackpadWheel, windowsTrackpadShortcut } from './TrackpadGestures';
 import { logTrackpadObservation, logTrackpadShortcut } from './TrackpadDiagnostics';
-import { MobileTouch, TouchPoint, TouchMode, TouchEventKind, TouchAction, TouchActionKind, TouchView } from './MobileTouch';
+import { MobileTouch, TouchPoint, TouchPosition, TouchMode, TouchEventKind, TouchAction, TouchActionKind, TouchView } from './MobileTouch';
 
 interface TerminalReply {phase?:string;output?:string;sent?:boolean;error?:string;}
 interface SuperScreenFollow {generation:number;seq:number;inventory:number;until:number;enter:boolean;selectedBefore?:number;}
@@ -167,7 +167,7 @@ struct RemoteDesktop {
   private pressedTouchButtons:Map<string,number>=new Map();
   @State private virtualMacroStatus:string='';
   @State private virtualLocked:string[]=[];
-  private quickZoomBase:number=1;
+  private quickZoomBase:TouchView=new TouchView();
   @State private autoHideControls:boolean=false;
   private remoteCursorHidden:boolean|undefined=undefined;
   private resetting:boolean=false;
@@ -294,7 +294,13 @@ struct RemoteDesktop {
     if(ready){this.virtualRuntime.resume();}else{this.virtualRuntime.resetLocal();}
   }
   private virtualFunction(action:string):void {
-    if(action==='quick_zoom'){const factor=this.displayedVirtualPlan()?.controls.find((item:VirtualControl)=>item.sourceType==='function_key'&&item.actions.includes('f:quick_zoom'))?.extra.zoomFactor||1.5;if(this.quickZoomActive){this.zoom=this.quickZoomBase;this.quickZoomActive=false;}else{this.quickZoomBase=this.zoom;this.zoom=Math.max(0.5,Math.min(4,this.zoom*factor));this.quickZoomActive=true;}this.refreshMobileCursor();}
+    if(action==='quick_zoom'){
+      if(this.quickZoomActive){this.restoreQuickZoom();return;}
+      const factor=this.displayedVirtualPlan()?.controls.find((item:VirtualControl)=>item.sourceType==='function_key'&&item.actions.includes('f:quick_zoom'))?.extra.zoomFactor||1.5;
+      this.quickZoomBase=this.touch.getView();
+      this.quickZoomActive=true;
+      this.touch.setQuickZoom(this.quickZoomBase.zoom*factor);
+    }
     else if(action==='right_mouse_mode'){this.rightMouseMode=!this.rightMouseMode;}
     else if(action==='keyboard_switch'){this.safeReset();this.openKeyboard('virtual');}
   }
@@ -532,6 +538,16 @@ struct RemoteDesktop {
     }
     windowPolicy.applyRemote(false);
   }
+  private onSurfaceReady():void {
+    if(this.exitPending){return;}
+    const next=this.surfaceController.getXComponentSurfaceId();
+    if(!next){return;}
+    this.surfaceId=next;
+    session.setSurface(next);
+    // A live mobile room rebinds its decoder. Only an ended room needs a join.
+    if(!session.busy&&!this.maybeResumeMobileDesktop()){this.beginOnSurface();}
+    this.syncScreenOn();
+  }
   private onSurfaceDestroyed():void {
     const surface=this.surfaceId;this.surfaceId='';
     if(this.exitPending||!surface){return;}
@@ -573,12 +589,13 @@ struct RemoteDesktop {
   }
   private refreshMobileCursor():void {
     const videoScale=this.mobileVideoScale();
-    this.mobileFallbackView=mobileFallbackCursor(this.mouseSize,videoScale);
+    const mobileMac=!pcHost.supported&&session.macTarget;
+    this.mobileFallbackView=mobileFallbackCursor(this.mouseSize,videoScale,mobileMac);
     if(pcHost.supported||session.cursorCaptureEnabled||!this.remoteCursorShape||this.remoteCursorShape.hash===this.remoteCursorImageFailed){
       if(this.mobileCursorView!==undefined){this.mobileCursorView=undefined;}
       return;
     }
-    this.mobileCursorView=mobileCursorLayout(this.remoteCursorShape,this.mouseSize,this.centerView.display?.selectedScreen??undefined,videoScale);
+    this.mobileCursorView=mobileCursorLayout(this.remoteCursorShape,this.mouseSize,this.centerView.display?.selectedScreen??undefined,videoScale,mobileMac);
   }
   private syncRemoteCursor(force:boolean=false):void {
     if(!pcHost.supported){this.refreshMobileCursor();return;}
@@ -747,7 +764,7 @@ struct RemoteDesktop {
   }
   private setTouchMode(mode:TouchMode):void {
     this.mode=mode;
-    this.touch.setMode(mode);
+    this.touch.setMode(mode,!pcHost.supported);
     if(usesLocalPointer(mode)){this.showTouchCursor();}
   }
   private chooseInputMode(mode:TouchMode):void {
@@ -1011,22 +1028,32 @@ struct RemoteDesktop {
   private physicalMouse(event:MouseEvent):void {
     event.stopPropagation();if(event.source!==SourceType.Mouse||this.mode===TouchMode.Tablet){return;}if(event.action===MouseAction.Move&&!this.motionOwner.permits('pointer')){return;}
     if(event.action===MouseAction.Press){this.focusCanvas();if(this.virtualKeysOn){this.motionOwner.acquire('pointer');}}this.hardwareGates();
-    this.touch.presentationOffsetY=this.keyboard?this.videoTransform().y-this.panY:0;
-    const point=this.touch.mapPoint(event.x,event.y);
+    const point=this.physicalPoint(event.x,event.y);
     if(event.action===MouseAction.Press&&point.inside&&!this.keyboard&&this.inputAvailable()){
       this.lastClickY=point.y;this.lastClickAt=Date.now();
     }
     if(pcHost.supported&&event.action===MouseAction.Move&&point.inside&&!this.pcCanvasHovered){this.pcCanvasHovered=true;this.syncRemoteCursor(true);}
+    const button=event.button===MouseButton.Left?1:event.button===MouseButton.Right?2:event.button===MouseButton.Middle?4:0;
+    this.pointer.mouse(event.action===MouseAction.Press?'down':event.action===MouseAction.Release?'up':'move',button,point.x,point.y,point.inside);if(event.action===MouseAction.Release&&this.pointer.pressedCount()===0){this.motionOwner.release('pointer');}
+  }
+  private physicalPoint(x:number,y:number):TouchPosition {
+    this.touch.presentationOffsetY=this.keyboard?this.videoTransform().y-this.panY:0;
+    const point=this.touch.mapPoint(x,y);
     if(usesLocalPointer(this.mode)&&point.inside&&this.inputAvailable()){
       this.touchCursorActive=false;
       this.virtualMouse.x=point.x;
       this.virtualMouse.y=point.y;
     }
-    const button=event.button===MouseButton.Left?1:event.button===MouseButton.Right?2:event.button===MouseButton.Middle?4:0;
-    this.pointer.mouse(event.action===MouseAction.Press?'down':event.action===MouseAction.Release?'up':'move',button,point.x,point.y,point.inside);if(event.action===MouseAction.Release&&this.pointer.pressedCount()===0){this.motionOwner.release('pointer');}
+    return point;
   }
   private physicalAxis(event:AxisEvent):void {
     if(event.source!==SourceType.Mouse||this.mode===TouchMode.Tablet||event.getPinchAxisScaleValue()>0){return;}this.hardwareGates();
+    if(!pcHost.supported){
+      if(!this.motionOwner.permits('pointer')){return;}
+      const point=this.physicalPoint(event.x,event.y);
+      if(!point.inside){return;}
+      this.pointer.mouse('move',0,point.x,point.y,true);
+    }
     this.pointer.wheel(-event.getHorizontalAxisValue(),-event.getVerticalAxisValue());
   }
   private padReady():boolean {
@@ -1748,8 +1775,14 @@ struct RemoteDesktop {
     this.getUIContext().getRouter().back();
   }
   private restoreViewModes():void {
-    if(this.quickZoomActive){this.zoom=this.quickZoomBase;this.quickZoomActive=false;}
+    this.restoreQuickZoom();
     this.rightMouseMode=false;
+  }
+  private restoreQuickZoom():void {
+    if(!this.quickZoomActive){return;}
+    this.quickZoomActive=false;
+    const base=this.quickZoomBase;
+    this.touch.setView(base.zoom,base.panX,base.panY);
   }
   private clearLocal(reason:TrackpadEnd=TrackpadEnd.Reset,preserveViewModes:boolean=false):void {
     if(this.resetting){return;}
@@ -1853,7 +1886,12 @@ struct RemoteDesktop {
     if(useTrackpad){this.trackpad.handle(kind,active,changed,now,enabled);return;}
     if(!enabled||(kind!==TouchEventKind.Move&&changed.length===0)){return;}
     if(this.mode===TouchMode.Tablet&&!this.viewOnly){this.handleTablet(kind,active,changed);return;}
-    if(this.mode===TouchMode.VirtualMouse&&!this.viewOnly){this.handleVirtualCanvas(kind,changed,now);return;}
+    if(this.mode===TouchMode.VirtualMouse&&!this.viewOnly){
+      // VirtualMouseControls cancels its pointer/tap when a second finger
+      // lands. Only feed pairs and their lifts into the viewport recognizer.
+      this.handleVirtualCanvas(kind,changed,now);
+      if(pcHost.supported||(active.length<2&&kind!==TouchEventKind.Up)){return;}
+    }
     this.touch.handle(kind,kind===TouchEventKind.Up?changed:active,active,now);
   }
   private sendTabletEvent(event:TabletEvent|undefined):void {if(!this.exitPending&&event!==undefined&&!session.sendTablet(event)){this.safeReset();}}
@@ -2116,7 +2154,7 @@ struct RemoteDesktop {
         XComponent({id:'remoteDesktop',type:XComponentType.SURFACE,controller:this.surfaceController})
           .width(this.fitWidth()).height(this.fitHeight()).onAreaChange((_old:Area,area:Area)=>{if(this.exitPending){return;}const ui=this.getUIContext();session.setViewport(ui.vp2px(Number(area.width)),ui.vp2px(Number(area.height)));})
           .scale({x:this.videoTransform().scale,y:this.videoTransform().scale}).translate({x:this.videoTransform().x,y:this.videoTransform().y})
-          .onLoad(()=>{if(this.exitPending){return;}this.surfaceId=this.surfaceController.getXComponentSurfaceId();session.setSurface(this.surfaceId);if(!this.maybeResumeMobileDesktop()){this.beginOnSurface();}})
+          .onLoad(()=>this.onSurfaceReady())
           .onDestroy(()=>this.onSurfaceDestroyed())
         if(pcHost.supported){
           TextInput({text:this.pasteProxyText}).id('pcPasteProxy').width(1).height(1).opacity(0.01).hitTestBehavior(HitTestMode.None).enableKeyboardOnFocus(false).copyOption(CopyOptions.None).caretColor(Color.Transparent).backgroundColor(Color.Transparent).fontColor(Color.Transparent).focusable(true).defaultFocus(true)

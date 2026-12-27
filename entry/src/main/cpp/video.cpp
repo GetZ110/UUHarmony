@@ -156,8 +156,11 @@ struct Request {
     const uint32_t renderSlot, generation;
     const bool legacyMode;
     // A reservation is published before work is queued. Only the registry mutex
-    // mutates startConsumed/surfaceId, and surfaceId is immutable once consumed.
+    // mutates startConsumed/surfaceId. A live legacy decoder can change windows
+    // on its own worker. surfaceId always identifies the latest requested lease.
     bool startConsumed = false;
+    std::atomic_uint64_t surfaceRevision{0}, presentedRevision{0};
+    uint64_t boundRevision = 0; // decoder thread only
     int requestedCodec = 0; // 0 auto, 1 AVC, 2 HEVC; immutable after start.
     std::atomic_int codecType{0}; // Published only after successful decoder start.
     std::atomic_bool running{true}, cancel{false}, finish{false}, nativeBlocked{false};
@@ -516,13 +519,14 @@ void BeginEpoch(const RequestPtr &r, uint64_t epoch)
 }
 bool Observed(const RequestPtr &r, uint64_t epoch, uint32_t width, uint32_t height)
 {
-    return r && r->rendered.load() > 0 && r->renderedEpoch.load(std::memory_order_acquire) == epoch && r->videoEpoch.load() == epoch &&
+    return r && r->presentedRevision.load() == r->surfaceRevision.load() && r->rendered.load() > 0 &&
+        r->renderedEpoch.load(std::memory_order_acquire) == epoch && r->videoEpoch.load() == epoch &&
         r->renderedWidth.load() > 0 && r->renderedHeight.load() > 0 &&
         (!width || (r->renderedWidth.load() == static_cast<int>(width) && r->renderedHeight.load() == static_cast<int>(height)));
 }
 bool ObservedSize(const RequestPtr &r, uint64_t epoch, uint32_t *width, uint32_t *height)
 {
-    if (!r || !width || !height || r->rendered.load() == 0 ||
+    if (!r || !width || !height || r->rendered.load() == 0 || r->presentedRevision.load() != r->surfaceRevision.load() ||
         r->renderedEpoch.load(std::memory_order_acquire) != epoch || r->videoEpoch.load() != epoch) return false;
     const int w = r->renderedWidth.load(), h = r->renderedHeight.load();
     if (w <= 0 || h <= 0 || r->renderedEpoch.load(std::memory_order_acquire) != epoch || r->videoEpoch.load() != epoch) return false;
@@ -658,6 +662,43 @@ extern "C" void s5_video_stop_all(bool hard)
     { std::lock_guard<std::mutex> lock(gRegistryMutex); requests = gSlots; }
     for (const auto &r : requests) RequestStop(r, hard);
 }
+// Never call into the codec on the UI thread or while holding the registry.
+// Keep consuming output while detached, so RTP, decoder state and display
+// epochs survive the mobile XComponent being recreated.
+void UpdateWindow(Request &r)
+{
+    // Odd revisions are detached. Only an attach can advance to an even revision.
+    const auto requested = r.surfaceRevision.load();
+    if ((requested & 1) || requested == r.boundRevision || r.Stopping()) return;
+    uint64_t revision, sid;
+    {
+        std::lock_guard<std::mutex> lock(gRegistryMutex);
+        revision = r.surfaceRevision.load();
+        sid = r.surfaceId;
+    }
+    if (!sid) return;
+    OHNativeWindow *next = nullptr;
+    const int created = OH_NativeWindow_CreateNativeWindowFromSurfaceId(sid, &next);
+    if (created || !next) {
+        if (next) OH_NativeWindow_DestroyNativeWindow(next);
+        if (!r.Stopping() && revision == r.surfaceRevision.load()) r.Fail(created ? created : -5, "RebindWindow");
+        return;
+    }
+    OH_NativeWindow_NativeWindowSetScalingModeV2(next, OH_SCALING_MODE_SCALE_FIT_V2);
+    if (r.Stopping() || revision != r.surfaceRevision.load()) {
+        OH_NativeWindow_DestroyNativeWindow(next);
+        return;
+    }
+    const auto result = OH_VideoDecoder_SetSurface(r.codec, next);
+    if (result != AV_ERR_OK) {
+        OH_NativeWindow_DestroyNativeWindow(next);
+        if (!r.Stopping() && revision == r.surfaceRevision.load()) r.Fail(result, "RebindSurface", true);
+        return;
+    }
+    OH_NativeWindow_DestroyNativeWindow(r.window);
+    r.window = next;
+    r.boundRevision = revision;
+}
 void Decode(Request &r)
 {
     auto measure = [](Clock::time_point start, std::atomic_uint64_t &latest, std::atomic_uint64_t &peak) {
@@ -669,6 +710,8 @@ void Decode(Request &r)
     uint64_t intervalSubmitCallbackMax = 0, intervalCallbackWorkerMax = 0, intervalRenderCallMax = 0;
     while (!r.error.load() && !r.cancel.load() && !r.eosOutput) {
         if (s5video::DrainExpired(NowMs(), r.stopAt.load())) { r.Phase("drain_timeout"); break; }
+        UpdateWindow(r);
+        if (r.error.load()) break;
         Buffer b{}; bool processedOutput = false;
         while (!r.error.load() && !r.cancel.load() && Pop(r, true, b)) {
             processedOutput = true;
@@ -693,10 +736,14 @@ void Decode(Request &r)
             intervalSubmitCallbackMax = std::max(intervalSubmitCallbackMax, elapsedMs(outputAt - pending.submitted));
             intervalCallbackWorkerMax = std::max(intervalCallbackWorkerMax, elapsedMs(workerAt - outputAt));
             measure(pending.submitted, r.decoderMs, r.decoderMaxMs);
-            if (outputEpoch != r.videoEpoch.load()) { r.Check(OH_VideoDecoder_FreeOutputBuffer(r.codec, b.index), "FreePreviousDisplay"); continue; }
+            if (outputEpoch != r.videoEpoch.load() || r.boundRevision != r.surfaceRevision.load()) {
+                r.Check(OH_VideoDecoder_FreeOutputBuffer(r.codec, b.index), "FreePreviousDisplay"); continue;
+            }
             if (!ApplyOrientation(r, pending.orientation)) { OH_VideoDecoder_FreeOutputBuffer(r.codec, b.index); break; }
             const auto renderAt = Clock::now();
-            if (!r.Check(OH_VideoDecoder_RenderOutputBuffer(r.codec, b.index), "RenderOutputBuffer")) break;
+            const auto renderCode = OH_VideoDecoder_RenderOutputBuffer(r.codec, b.index);
+            if (r.boundRevision != r.surfaceRevision.load()) continue;
+            if (!r.Check(renderCode, "RenderOutputBuffer")) break;
             intervalRenderCallMax = std::max(intervalRenderCallMax, elapsedMs(Clock::now() - renderAt));
             ++intervalCompleted; lastOutputMs = NowMs();
             measure(outputAt, r.outputToRenderMs, r.outputToRenderMaxMs);
@@ -708,6 +755,7 @@ void Decode(Request &r)
                 r.renderedWidth.store(s5video::DisplayWidth(r.width.load(), r.height.load(), pending.orientation));
                 r.renderedHeight.store(s5video::DisplayHeight(r.width.load(), r.height.load(), pending.orientation));
                 r.renderedOrientation.store(pending.orientation); r.renderedEpoch.store(outputEpoch, std::memory_order_release);
+                r.presentedRevision.store(r.boundRevision);
             }
             if (r.rendered.load() == 1) { Log("FIRST_RENDER decoded=%u rendered=1", r.decoded.load()); r.Phase("rendering"); }
         }
@@ -990,7 +1038,8 @@ napi_value SizeSupport(napi_env env, napi_callback_info info)
 std::string MetricsText(const RequestPtr &r)
 {
     return "{\"nowMs\":" + std::to_string(NowMs()) + ",\"lastFrameMs\":" + std::to_string(r ? r->sampleMs.load() : 0) +
-        ",\"decoded\":" + std::to_string(r ? r->decoded.load() : 0) + ",\"rendered\":" + std::to_string(r ? r->rendered.load() : 0) +
+        ",\"decoded\":" + std::to_string(r ? r->decoded.load() : 0) + ",\"rendered\":" +
+        std::to_string(r && r->presentedRevision.load() == r->surfaceRevision.load() ? r->rendered.load() : 0) +
         ",\"videoEpoch\":" + std::to_string(r ? r->videoEpoch.load(std::memory_order_acquire) : 0) +
         ",\"renderedEpoch\":" + std::to_string(r ? r->renderedEpoch.load(std::memory_order_acquire) : 0) +
         ",\"received\":" + std::to_string(r ? r->au.load() : 0) +
@@ -1038,6 +1087,30 @@ void RequestStop(const RequestPtr &r, bool hard)
 napi_value Undefined(napi_env env) { napi_value v; napi_get_undefined(env, &v); return v; }
 napi_value Stop(napi_env env, napi_callback_info) { RequestStop(Legacy(), false); return Undefined(env); }
 napi_value HardStop(napi_env env, napi_callback_info) { RequestStop(Legacy(), true); return Undefined(env); }
+napi_value UpdateVideoSurface(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2, length = 0; napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    uint32_t generation = 0; uint64_t sid = 0;
+    bool accepted = false;
+    if (argc == 2 && Uint32(env, argv[0], generation) &&
+        napi_get_value_string_utf8(env, argv[1], nullptr, 0, &length) == napi_ok &&
+        (!length || (length <= 20 && Surface(env, argv[1], sid)))) {
+        std::lock_guard<std::mutex> lock(gRegistryMutex);
+        const auto &r = gSlots[0];
+        const bool leased = sid && std::any_of(gSlots.begin(), gSlots.end(), [&](const RequestPtr &other) {
+            return other && other != r && other->surfaceId == sid && (other->running.load() || other->nativeBlocked.load());
+        });
+        if (r && !leased && r->legacyMode && r->generation == generation && r->accepting.load() &&
+            !r->Stopping() && !r->error.load() && ((sid == 0) != (r->surfaceId == 0))) {
+            r->surfaceId = sid;
+            ++r->surfaceRevision;
+            r->cv.notify_all();
+            accepted = true;
+        }
+    }
+    napi_value result; napi_get_boolean(env, accepted, &result); return result;
+}
 bool ReadIdentity(napi_env env, napi_callback_info info, uint32_t &slot, uint32_t &gen)
 {
     size_t argc = 2; napi_value argv[2]; napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
@@ -1092,6 +1165,7 @@ void S4VideoExports(napi_env env, napi_value exports)
         {"videoSizeSupport", nullptr, SizeSupport, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"videoMetrics", nullptr, Metrics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startVideo", nullptr, Play, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"updateVideoSurface", nullptr, UpdateVideoSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"videoStatus", nullptr, Status, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopVideo", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"hardStopVideo", nullptr, HardStop, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -93,6 +93,8 @@ export interface VideoState {
 }
 // Promise completes after native worker cleanup, not when decoder becomes ready.
 export const startVideo: (surfaceId: string, codec?: number, width?: number, height?: number, pcTargetFps?: number) => Promise<string>;
+// Empty ID detaches a legacy renderer. True means queued, not yet presented.
+export const updateVideoSurface: (generation: number, surfaceId: string) => boolean;
 export const videoStatus: () => string;
 // Graceful EOS drain is bounded to 1000ms, then cleanup on the worker thread.
 export const stopVideo: () => void;

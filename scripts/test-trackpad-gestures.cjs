@@ -423,6 +423,52 @@ test('a gate reset during the first scroll anchor leaves no wheel queued', () =>
   assert.deepEqual(f.end().map(o => [o.end, o.action]), [['input_gate', 'scroll']]);
 });
 
+test('a pinch wins over wheel motion and cannot become a Windows swipe after another finger lands', () => {
+  const f = wireFixture();
+  const [a, b, c] = contacts(3);
+  f.down([a, b]);
+  const spread = [a, { ...b, x: b.x + 24 }];
+  f.move(spread);
+  assert.equal(f.views.at(-1).zoom, 2);
+  f.move(offset(spread, 0, 50));
+  const trio = offset(spread.concat(c), 0, 50);
+  f.down(trio, [trio[2]]);
+  const end = offset(trio, -100, 0);
+  f.move(end);
+  f.up(end);
+  runWheelTimers();
+  assert.deepEqual(f.packets, []);
+  assert.deepEqual(f.end().map(o => [o.action, o.candidate]), [['viewport', 'none']]);
+});
+
+test('an inward pinch at the 1x limit still owns the gesture and suppresses a right tap', () => {
+  const f = wireFixture();
+  const [a, b] = contacts(2);
+  f.down([a, b]);
+  const narrowed = [{ ...a, x: a.x + 6 }, { ...b, x: b.x - 6 }];
+  f.move(narrowed);
+  f.up(narrowed);
+  assert.equal(f.trackpad.touch.getView().zoom, 1);
+  assert.deepEqual(f.end().map(o => o.action), ['viewport']);
+  assert.deepEqual(f.actions, []);
+  assert.deepEqual(f.packets, []);
+});
+
+test('small span jitter preserves a zoomed right tap and a cancelled pinch leaves no pending wheel', () => {
+  const f = wireFixture();
+  const [a, b] = contacts(2);
+  f.down([a, b]);
+  f.move([a, { ...b, x: b.x + 24 }]);
+  f.handle(Cancel, []);
+  f.down([a, b]);
+  f.move([a, { ...b, x: b.x + 2 }]);
+  f.up([a, b]);
+  runWheelTimers();
+  assert.equal(f.trackpad.touch.getView().zoom, 2);
+  assert.deepEqual(f.output(), [['press', 'right'], ['release', 'right']]);
+  assert.deepEqual(f.packets, []);
+});
+
 test('local view-only pinch still zooms without entering the remote gesture recognizer', () => {
   const f = fixture();
   const pair = contacts(2);

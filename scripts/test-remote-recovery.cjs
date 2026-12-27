@@ -471,6 +471,64 @@ test('Mac release and media teardown revoke clipboard before cloud leave',async(
   assert.match(peer,/p\.mac_target && p\.room_generation==generation[\s\S]*?p\.ending=true/);
 });
 
+
+test('Mac multi-screen and resolution stay scoped while super screen, DPI, multi-video and independent settings remain blocked', () => {
+  const rustSource = name => fs.readFileSync(path.join(__dirname, '../rust/src', name), 'utf8');
+  const sessionSource = rustSource('session.rs');
+  const peer = rustSource('peer.rs');
+  const center = rustSource('center.rs');
+  const desktopPage = source('RemoteDesktop.ets');
+  const panel = source('RemoteOperationsPanel.ets');
+  const sessionClient = source('SessionClient.ets');
+  assert.match(sessionSource, /Some\("peer_advanced"\) => matches!\(v\["event"\]\["action"\]\.as_str\(\),Some\("status"\|"switch_screen"\|"set_display_mode"\)\)/);
+  assert.doesNotMatch(sessionSource, /Some\("peer_advanced"\)[^\n]*super_screen/);
+  assert.match(sessionSource, /if mac && \(data_only \|\| v\["multiVideo"\]==true\) \{return err\("mac_desktop_only"\)\}/);
+  assert.match(sessionSource, /if force_join && \(!force_confirmed \|\| data_only\) \{ return err\("explicit_takeover_confirmation_required"\) \}/);
+  assert.match(sessionSource, /for kind in \["reboot","shutdown","resolution","host_mute","quality","fps","chroma"\]/);
+  assert.match(sessionSource, /Some\("auto_lock"\|"lock_now"\) => role==MacRole::Desktop/);
+  assert.match(sessionSource, /assistance_multi_video_unsupported/);
+  assert.match(peer, /lock_setting_role_forbidden/);
+  assert.match(peer, /flush_fallback_switch\(p\)\.await/);
+  assert.match(peer, /state\.settings\.cancel\(revision\)/);
+  assert.match(peer, /wait_cancellable\(revision,Duration::from_secs\(2\),p\.channels\[0\]\.send/);
+  assert.match(sessionClient, /cancelNativeSettings\(this\.peerGeneration,\+\+this\.settingRevision\)/);
+  assert.match(peer, /mac_logical_size_required/);
+  assert.match(sessionSource, /Some\("privacy"\) => matches!\(v\["event"\]\["value"\]\.as_u64\(\),Some\(1\|2\)\)/);
+  assert.match(peer, /if p\.mac_target\{return error\("mac_super_screen_disabled"\)\}/);
+  assert.match(peer, /mac_dpi_unsupported/);
+  assert.match(peer, /published_resolution_tier/);
+  assert.match(peer, /fallback_failed_switch/);
+  assert.match(center, /if self\.mac_target&&dpi_scale\.is_some\(\)\{return Err\("mac_dpi_unsupported"\)\}/);
+  assert.match(center, /\(16,f16\),\(17,f17\)/);
+  assert.match(panel, /macScreenRows/);
+  assert.match(panel, /if\(!this\.macTarget\)\{this\.displayEntry\('缩放'/);
+  assert.match(panel, /if\(!this\.macTarget\)\{\s*this\.superScreenSection\(\)/);
+  assert.match(desktopPage, /if\(session\.macTarget\)\{return 'Mac 暂不支持超级屏。';\}/);
+  assert.match(desktopPage, /private chooseDpi\(screen:ScreenRow,option:DpiOption\):void\{\s*if\(session\.macTarget\|\|!this\.displayModeAvailable\(\)\)\{return;\}/);
+  assert.match(sessionClient, /p\.display\.changeKind!=='fallback'/);
+});
+
+test('Mac and assistance never inherit Windows cursor capture preference', async () => {
+  const calls=[];
+  const {session}=setup(c=>{
+    if(c.op==='select_device')return {selectionValid:true,macTarget:true,harmonyHost:false};
+    if(c.op==='join'){calls.push(c);return {request:{id:calls.length,url:'https://synthetic.invalid/join',headers:{},body:'{}'},cursorTarget:'mac'};}
+    if(c.op==='join_response')return {joinPassed:true,roomJoined:true,cursorTarget:'mac'};
+  },{http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({request:async()=>({responseCode:200,result:'{}'}),destroy(){}})}});
+  const videoPreferences={loadWindowsCursorCapture:()=>true,loadTargetFps:()=>0,loadDeviceCodec:()=>-1,saveTargetFps:async()=>{},saveDeviceCodec:async()=>{}};
+  Object.assign(session,{busy:false,cursorTargetOs:'mac',cursorCaptureFlag:true,cursorRevision:7,videoPreferences,prepareVideo:async()=>true,apply:async()=>{},startTimer(){},clearInterval(){}});
+  await session.joinConfirmed(key);
+  assert.equal(calls[0].captureWindowsCursor,false);
+  assert.equal(session.cursorCaptureEnabled,false);
+  assert.equal(session.cursorRevision,0);
+  // Assistance clears Mac/Windows cursor state before any join response is known.
+  session.cursorCaptureFlag=true;session.cursorRevision=9;session.busy=false;session.closing=false;
+  assert.equal(session.prepareAssistance('partner','code'),true);
+  assert.equal(session.cursorCaptureEnabled,false);
+  assert.equal(session.cursorRevision,0);
+  assert.equal(session.cursorShape,undefined);
+});
+
 test('Mac selection disables Windows helpers before video setup and does not leak into the next session', async () => {
   const {session,calls}=setup(command=>command.op==='select_device'
     ? {selectionValid:true,macTarget:command.deviceKey===key,harmonyHost:false} : undefined);
@@ -1705,4 +1763,233 @@ test('sealing a multi-screen room synchronously stops each live native generatio
   await assert.rejects(queued, /primary_renderer_prepare_failed/);
   await assert.rejects(multi.open(1, 1, 'new'), /room_closed/);
   await multi.dispose();
+});
+
+test('Mac normal join 2002 never auto-force-joins and only explicit forceJoin sends forceJoinConfirmed', async () => {
+  const bodies = [];
+  let respondCode = 2002;
+  const { session } = setup(c => {
+    if (c.op === 'select_device') return { selectionValid: true, macTarget: true, harmonyHost: false };
+    if (c.op === 'join') {
+      bodies.push([c.forceJoin === true, c.forceJoinConfirmed === true]);
+      return { request: { id: bodies.length, url: 'https://synthetic.invalid/join', headers: {}, body: c.forceJoin ? '{"force_join":true}' : '{"force_join":false}' }, cursorTarget: 'mac' };
+    }
+    if (c.op === 'join_response') {
+      return respondCode === 2002
+        ? { roomJoined: false, joinPassed: false, joinHttp: 200, joinCode: 2002, error: 'remote_session_busy' }
+        : { roomJoined: true, joinPassed: true, joinHttp: 200, joinCode: 0, cursorTarget: 'mac' };
+    }
+    if (c.op === 'session_cancel') return {};
+  }, {
+    http: { RequestMethod: { POST: 1 }, HttpDataType: { STRING: 1 }, createHttp: () => ({
+      request: async () => ({ responseCode: 200, result: '{}' }), destroy() {} }) },
+  });
+  Object.assign(session, { busy: false, foreground: true, selected: key, cursorTargetOs: 'mac', prepareVideo: async () => true });
+
+  // Normal Mac connect hits 2002: exactly one non-forced join, no silent force escalation.
+  await session.joinConfirmed(key);
+  assert.deepEqual(bodies, [[false, false]]);
+  assert.match(session.text, /Mac 正在被其他设备控制.*设备详情确认接管/);
+  assert.doesNotMatch(session.text, /连接失败：/);
+
+  // H.264 retry path never carries forceJoin even if caller asks.
+  session.busy = false; session.selected = key; session.cursorTargetOs = 'mac'; session.hevcJoin2002Retries = 2;
+  await session.joinConfirmed(key, true, true);
+  assert.deepEqual(bodies, [[false, false], [false, false]]);
+
+  // Explicit user-confirmed takeover sends forceJoinConfirmed once and does not loop on 2002.
+  session.busy = false; session.selected = key; session.cursorTargetOs = 'mac';
+  await session.joinConfirmed(key, false, true);
+  assert.deepEqual(bodies, [[false, false], [false, false], [true, true]]);
+  assert.match(session.text, /Mac 接管未完成（2002）/);
+  assert.doesNotMatch(session.text, /连接失败：/);
+
+  // Non-2002 rejection of explicit Mac force_join also gives a clear non-fatal Chinese message.
+  respondCode = 2007;
+  bodies.length = 0;
+  const origResponse = session.command.bind(session);
+  session.command = async command => {
+    const r = await origResponse(command);
+    if (command.op === 'join_response') return { roomJoined: false, joinPassed: false, joinHttp: 400, joinCode: 2007, error: 'join_room_rejected_2007' };
+    return r;
+  };
+  session.busy = false; session.selected = key; session.cursorTargetOs = 'mac';
+  await session.joinConfirmed(key, false, true);
+  assert.match(session.text, /Mac 接管被拒绝或未完成（服务代码 2007），可直接重试普通连接/);
+  assert.doesNotMatch(session.text, /连接失败：/);
+
+  // Subsequent ordinary Mac join still runs non-forced.
+  respondCode = 0;
+  session.command = origResponse;
+  session.busy = false; session.selected = key; session.cursorTargetOs = 'mac';
+  await session.joinConfirmed(key);
+  assert.deepEqual(bodies.at(-1), [false, false]);
+  assert.equal(session.busy, true);
+  clearInterval(session.timer); session.timer = -1; session.busy = false; session.epoch++;
+});
+
+test('Mac assistance platform 4 joins with macTarget and leaves only its verified route', async () => {
+  for (const flagPresent of [true, false]) {
+    const events = [];
+    const sentUrls = [];
+    let leaveAttempts = 0;
+    const leaveUrl = 'https://api.nrd.nie.163.com/api/v1/room/clear/remote-publisher/verified-local-route';
+    const { session, view } = setup(c => {
+      if (c.op === 'assist_join') return {
+        assistanceTarget: 'assistance:opaque-mac', cursorTarget: 'mac',
+        request: { id: 7, url: 'https://synthetic.invalid/assist', headers: {}, body: '{}' },
+      };
+      if (c.op === 'join_response') return { roomJoined: true, joinPassed: true, cursorTarget: 'mac' };
+      if (c.op === 'session_cancel') {
+        events.push('cancel');
+        return {
+          roomJoined: true, leaveGeneration: 77,
+          ...(flagPresent ? { assistanceLeave: true } : {}),
+          leaveRequest: { url: leaveUrl, headers: {}, body: '', participantBinding: 'registered_device' },
+        };
+      }
+      if (c.op === 'finish_leave') {
+        if (!c.retry) { events.push('ack'); return { leaveConfirmed: true }; }
+        events.push('retry-route');
+        return { leaveRequest: { url: leaveUrl, headers: {}, body: '', participantBinding: 'registered_device' } };
+      }
+    }, {
+      http: { RequestMethod: { POST: 1 }, HttpDataType: { STRING: 1 }, createHttp: () => {
+        return { async request(url) {
+          sentUrls.push(url);
+          if (url === leaveUrl && ++leaveAttempts === 1) return { responseCode: 503, result: '{}' };
+          return { responseCode: 200, result: '{"code":0}' };
+        }, destroy() {} };
+      } },
+    });
+    Object.assign(session, { busy: false, foreground: true, selected: '', prepareVideo: async () => true, refreshEndedRoom: async () => {} });
+    view.devices = [{ key: 'a'.repeat(64), participants: ['someone'] }];
+    assert.equal(session.prepareAssistance('mac-partner', 'code123'), true);
+    await session.joinAssistance();
+    assert.equal(session.macTarget, true);
+    assert.equal(session.cursorTargetOs, 'mac');
+    assert.equal(session.selected, 'assistance');
+    assert.equal(session.assistanceTarget, 'assistance:opaque-mac');
+
+    let ownedRefreshes = 0;
+    session.refreshParticipant = async () => { ownedRefreshes++; return false; };
+    // Simulate an in-flight owned-list refresh that returns nothing useful: must not overwrite assistance routing.
+    await session.cancel('user_disconnect');
+    assert.equal(ownedRefreshes, 0, 'assistance leave never relies on my_binded_devices refresh');
+    assert.equal(cloudCleanByWholeDevice(sentUrls), false);
+    const leavePosts = sentUrls.filter(url => !url.startsWith('https://synthetic.invalid/assist'));
+    assert.ok(leavePosts.length > 0 && leavePosts.every(url => url === leaveUrl), 'only the verified participant clear URL is posted: '+JSON.stringify(sentUrls));
+    assert.equal(session.cloudCleanupUnconfirmed, false);
+    assert.equal(session.pendingLeaveGeneration, undefined);
+    assert.ok(events.includes('ack'));
+    clearInterval(session.timer); session.timer = -1;
+  }
+});
+
+function cloudCleanByWholeDevice(urls) {
+  return urls.some(url => url.includes('/room/clear/by_device/'));
+}
+
+test('assistance leave without a verified participant never guesses a route or clears the whole machine', async () => {
+  const posted = [];
+  const { session, view } = setup(c => {
+    if (c.op === 'session_cancel') return {
+      roomJoined: true, leaveGeneration: 88, assistanceLeave: true,
+      leaveRequest: { url: 'https://synthetic.invalid/should-not-send', headers: {}, body: '', participantBinding: 'unobserved' },
+    };
+    if (c.op === 'finish_leave') {
+      if (!c.retry) return { leaveConfirmed: true };
+      return { leaveUnconfirmed: true };
+    }
+  }, {
+    http: { RequestMethod: { POST: 1 }, HttpDataType: { STRING: 1 }, createHttp: () => ({
+      async request(url) { posted.push(url); return { responseCode: 200, result: '{"code":0}' }; },
+      destroy() {},
+    }) },
+  });
+  Object.assign(session, { busy: true, roomJoined: true, selected: 'assistance', assistanceTarget: 'assistance:mac', refreshEndedRoom: async () => {} });
+  view.devices = [];
+  await session.cancel('user_disconnect');
+  clearInterval(session.timer); session.timer = -1;
+  assert.deepEqual(posted, []);
+  assert.equal(session.cloudCleanupUnconfirmed, true);
+  assert.match(session.text, /云端清理未确认/);
+
+  // If native retry has no participant route, finishLeave surfaces pending and never posts by_device clear.
+  const calls = [];
+  const retrySession = setup(c => {
+    if (c.op === 'session_cancel') return { roomJoined: true, leaveGeneration: 89, assistanceLeave: true };
+    if (c.op === 'finish_leave') { calls.push(c); return { leaveUnconfirmed: true }; }
+  }, {
+    http: { RequestMethod: { POST: 1 }, HttpDataType: { STRING: 1 }, createHttp: () => ({
+      async request(url) { posted.push(url); return { responseCode: 200, result: '{"code":0}' }; },
+      destroy() {},
+    }) },
+  });
+  Object.assign(retrySession.session, { busy: true, roomJoined: true, selected: 'assistance', assistanceTarget: 'assistance:mac', refreshEndedRoom: async () => {} });
+  await retrySession.session.cancel('user_disconnect');
+  assert.deepEqual(posted, []);
+  assert.deepEqual(calls, []);
+  assert.equal(retrySession.session.cloudCleanupUnconfirmed, true);
+  clearInterval(retrySession.session.timer); retrySession.session.timer = -1;
+});
+
+test('Windows 2002 busy and owned room participant refresh behavior remain unchanged', async () => {
+  const { session } = setup(c => {
+    if (c.op === 'select_device') return { selectionValid: true, macTarget: false, harmonyHost: false };
+    if (c.op === 'join') return { request: { id: 1, url: 'https://synthetic.invalid/join', headers: {}, body: '{"force_join":false}' } };
+    if (c.op === 'join_response') return { joinCode: 2002, error: 'remote_session_busy' };
+    if (c.op === 'session_cancel') return {};
+  }, {
+    http: { RequestMethod: { POST: 1 }, HttpDataType: { STRING: 1 }, createHttp: () => ({
+      request: async () => ({ responseCode: 200, result: '{}' }), destroy() {} }) },
+  });
+  Object.assign(session, { busy: false, selected: key, cursorTargetOs: '', harmonyTargetKey: '', prepareVideo: async () => true });
+  await session.joinConfirmed(key);
+  assert.equal(session.joinBusy, true);
+  assert.equal(session.joinBusyDeviceKey, key);
+  assert.equal(session.lastFailure, '目标设备正在被其他设备控制（2002）');
+
+  // Ordinary owned room without verifiedOnly still refreshes participant route on retry.
+  let refreshes = 0;
+  const owned = setup(c => {
+    if (c.op === 'session_cancel') return {
+      roomJoined: true, leaveGeneration: 91,
+      leaveRequest: { url: 'https://synthetic.invalid/owned', headers: {}, body: '', participantBinding: 'unobserved' },
+    };
+    if (c.op === 'finish_leave') return c.retry
+      ? { leaveRequest: { url: 'https://synthetic.invalid/owned-route', headers: {}, body: '', participantBinding: 'registered_device' } }
+      : { leaveConfirmed: true };
+  }, {
+    http: { RequestMethod: { POST: 1 }, HttpDataType: { STRING: 1 }, createHttp: () => ({
+      request: async () => ({ responseCode: 200, result: '{"code":0}' }), destroy() {} }) },
+  });
+  Object.assign(owned.session, { busy: true, roomJoined: true, selected: key, refreshEndedRoom: async () => {},
+    refreshParticipant: async () => { refreshes++; return true; } });
+  await owned.session.cancel('user_disconnect');
+  assert.ok(refreshes >= 1, 'owned room still refreshes participants before retry');
+  assert.equal(owned.session.cloudCleanupUnconfirmed, false);
+  clearInterval(owned.session.timer); owned.session.timer = -1;
+  clearInterval(session.timer); session.timer = -1;
+});
+
+test('release cancels queued security requests synchronously and subsequent sends use the new revision',async()=>{
+  const signals=[];
+  const {session,calls}=setup(c=>c.op==='peer_setting'?{sent:true}:undefined,{
+    cancelNativeSettings:(room,revision)=>signals.push([room,revision]),
+    center:{view:{autoLockSupported:true}}
+  });
+  let resume;
+  Object.assign(session,{cursorTargetOs:'mac',peer:true,peerGeneration:73,chain:new Promise(resolve=>{resume=resolve;})});
+  const pending=session.setting({kind:'auto_lock',enabled:true,confirmed:true});
+  session.releaseInputs();
+  assert.deepEqual(signals,[[73,1]]);
+  resume();
+  assert.equal(JSON.parse(await pending).error,'setting_cancelled');
+  await session.chain;
+  assert.equal(calls.filter(c=>c.op==='peer_setting').length,0);
+  await session.setting({kind:'auto_lock',enabled:true,confirmed:true});
+  const setting=calls.find(c=>c.op==='peer_setting');
+  assert.equal(setting.settingRevision,1);
+  assert.equal(setting.roomGeneration,73);
 });

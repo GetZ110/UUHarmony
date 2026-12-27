@@ -3,7 +3,7 @@ use super::*;
 use crate::port_mapping::{BoundMapping, Config as PortMappingConfig, CAPTURE_TYPE as PORT_MAPPING};
 use crate::signal::SignalCore;
 #[derive(Default)]
-struct Lab { room_generation:u64, peer_config:Option<Value>, retry_leave:Option<(u64,RoomLeave)>, mac_target:bool, mac_watch:bool, client_type:Option<u32>,multi_video:bool,primary_generation:u32,preferred_fps:Option<u64>,cursor_capture:Option<bool>,decoder_envelope:Option<(u32,u32,u32,u32,u32)>,capture_type:u32, signal:SignalCore, desktop:crate::unlock_binding::BoundDesktop, targets:Vec<Value>, selected:Option<String>, offline:bool, offer_delay:u64, assist_fallback:bool, assist_v2:bool, leave:Option<RoomLeave>, port_mapping:Option<BoundMapping>, borrowed_mapping:bool, mapping_stopping:bool }
+struct Lab { assistance:bool, takeover_token:Option<String>, room_generation:u64, peer_config:Option<Value>, retry_leave:Option<(u64,RoomLeave)>, mac_target:bool, mac_watch:bool, client_type:Option<u32>,multi_video:bool,primary_generation:u32,preferred_fps:Option<u64>,cursor_capture:Option<bool>,decoder_envelope:Option<(u32,u32,u32,u32,u32)>,capture_type:u32, signal:SignalCore, desktop:crate::unlock_binding::BoundDesktop, targets:Vec<Value>, selected:Option<String>, offline:bool, offer_delay:u64, assist_fallback:bool, assist_v2:bool, leave:Option<RoomLeave>, port_mapping:Option<BoundMapping>, borrowed_mapping:bool, mapping_stopping:bool }
 impl Lab {
  fn joined(&self)->bool { self.room_generation!=0 || self.signal.active() }
  fn accept_room(&mut self) {
@@ -109,7 +109,15 @@ fn desktop_allowed(dev:&Value, own:&str, previous_mobile:&str)->bool {
 fn room_mac(selected_mac:bool, publisher:&Value, assistance:bool)->Result<bool,&'static str>{
     // The room is authoritative. Never silently change a confirmed device's
     // input protocol or reuse tool permissions on a mismatched publisher.
-    if assistance { return if publisher.as_i64()==Some(1) {Ok(false)} else {Err("publisher_platform_mismatch")}; }
+    if assistance {
+        // Verification-code assistance only supports explicit Windows/macOS publishers.
+        // Missing or unknown platforms are never guessed from the invitation code.
+        return match publisher.as_i64() {
+            Some(1) => Ok(false),
+            Some(4) => Ok(true),
+            _ => Err("publisher_platform_mismatch"),
+        };
+    }
     if publisher.is_null() { return Ok(selected_mac); }
     match publisher.as_i64() {
         Some(4) if selected_mac => Ok(true),
@@ -117,16 +125,28 @@ fn room_mac(selected_mac:bool, publisher:&Value, assistance:bool)->Result<bool,&
         _ => Err("publisher_platform_mismatch"),
     }
 }
-pub(crate) fn mac_operation(v:&Value,watch:bool)->bool {
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(crate) enum MacRole { Desktop, Watch, Assist }
+pub(crate) fn mac_role(watch:bool,assist:bool)->MacRole { if watch {MacRole::Watch} else if assist {MacRole::Assist} else {MacRole::Desktop} }
+pub(crate) fn mac_operation_role(v:&Value,role:MacRole)->bool {
+    let watching=role==MacRole::Watch;
     match v["op"].as_str() {
         Some("peer_poll"|"peer_receive"|"peer_close"|"peer_end_media"|"peer_video_request"
             |"peer_input"|"peer_input_batch"|"peer_release_all"|"peer_metrics") => true,
-        Some("peer_clipboard") => !watch || matches!(v["event"]["action"].as_str(),Some("disable"|"status")),
-        Some("peer_setting") => v["event"]["kind"]=="watch",
-        Some("peer_advanced") => v["event"]["action"]=="status",
+        Some("peer_clipboard") => !watching || matches!(v["event"]["action"].as_str(),Some("disable"|"status")),
+        Some("peer_setting") => match v["event"]["kind"].as_str() {
+            // Independent role allowlist: lock/auto-lock 10/19 are owned-desktop only.
+            Some("watch") => true,
+            Some("auto_lock"|"lock_now") => role==MacRole::Desktop,
+            // Mac only supports the privacy screensaver (2) and off (1); screen-off stays blocked.
+            Some("privacy") => matches!(v["event"]["value"].as_u64(),Some(1|2)),
+            _ => false,
+        },
+        Some("peer_advanced") => matches!(v["event"]["action"].as_str(),Some("status"|"switch_screen"|"set_display_mode")),
         _ => false,
     }
 }
+pub(crate) fn mac_operation(v:&Value,watch:bool)->bool { mac_operation_role(v,mac_role(watch,false)) }
 fn harmony_host(dev:&Value)->bool {
     dev["platform"] == 1 && dev["os"].as_str().is_some_and(is_harmony_os)
 }
@@ -208,6 +228,9 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
     match op {
       "peer_start" => {
         let handle=account_lab(c.slot);let mut l=handle.lock().unwrap();
+        // Publisher metadata may be missing, so leave routing cannot define the session role.
+        let assist=l.assistance;
+        if assist && (v["multiVideo"]==true || l.multi_video) {return err("assistance_multi_video_unsupported")}
         if !c.logged() || !l.authorize_peer(&v) {return err("unverified_peer_generation")}
         if l.mac_target && (["filesOnly","catalogOnly","lockOnly","terminalOnly","multiVideo"].iter().any(|k|v[*k]==true)
             || l.capture_type!=1 || !l.signal.active()) {return err("mac_desktop_only")}
@@ -232,6 +255,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         request["multiVideo"]=json!(l.multi_video);
         request["macTarget"]=json!(l.mac_target);
         request["macWatch"]=json!(l.mac_target && l.mac_watch);
+        request["assist"]=json!(assist);
         #[cfg(target_env="ohos")]
         if l.multi_video {
           extern "C" {fn s5_video_slot_max_instances(slot:u32,generation:u32)->u32;}
@@ -320,6 +344,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    let Some(device)=l.targets.iter().find(|d|d["key"]==key&&desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))else{return err("select_own_online_windows_required")};
    let harmony=harmony_host(device);
    let mac=crate::devices::mac_desktop(device);
+   l.takeover_token=v["participantToken"].as_str().map(str::to_owned);
    l.selected=Some(key.into());json!({"selectedKey":key,"selectionValid":true,"harmonyHost":harmony,"macTarget":mac})
   },
   "assist_join"=>{
@@ -330,10 +355,11 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    let Some(code)=v["connectCode"].as_str().filter(|s|!s.trim().is_empty()&&s.len()<=1024&&!s.chars().any(char::is_control))else{return err("invalid_assistance_code")};
    let legacy=v["legacy"]==true;
    if legacy&&!l.assist_fallback{return err("assistance_fallback_not_authorized")}
+   if v["multiVideo"]==true {return err("assistance_multi_video_unsupported")}
    let client_type=match session_client_type(c){Ok(t)=>t,Err(e)=>return err(e)};
-   let decoder=match decoder_envelope(&v,v["multiVideo"]==true){Ok(d)=>Some(d),Err(e)=>return err(e)};
-   l.cursor_capture=None;l.mac_target=false;l.mac_watch=false;
-   l.client_type=Some(client_type);l.leave=None;l.desktop=Default::default();l.multi_video=v["multiVideo"]==true;l.preferred_fps=None;l.decoder_envelope=decoder;l.capture_type=1;l.assist_fallback=false;l.assist_v2=!legacy;l.selected=None;l.offer_delay=v["offerDelayMs"].as_u64().unwrap_or(0).min(3000);
+   let decoder=match decoder_envelope(&v,false){Ok(d)=>Some(d),Err(e)=>return err(e)};
+   l.assistance=true;l.cursor_capture=None;l.mac_target=false;l.mac_watch=false;
+   l.client_type=Some(client_type);l.leave=None;l.desktop=Default::default();l.multi_video=false;l.preferred_fps=None;l.decoder_envelope=decoder;l.capture_type=1;l.assist_fallback=false;l.assist_v2=!legacy;l.selected=None;l.offer_delay=v["offerDelayMs"].as_u64().unwrap_or(0).min(3000);
    let path=if legacy{"/api/v1/room/join/share/by_code"}else{"/api/v2/room/join/share/by_code"};
    let mut r=c.request("assist_join",path,Some(json!({"connect_id":id,"connect_code":code})));
    // Only an opaque comparison key survives clearing the invitation credentials.
@@ -360,8 +386,16 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    if v["deviceKey"].as_str()!=Some(key){return err("selection_confirmation_mismatch")}
    let Some(dev)=l.targets.iter().find(|d|d["key"]==key&&desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))else{return err("device_no_longer_online")};
    let mac=crate::devices::mac_desktop(dev);
-   if mac && (data_only || v["multiVideo"]==true || force_join) {return err("mac_desktop_only")}
+   if mac && (data_only || v["multiVideo"]==true) {return err("mac_desktop_only")}
    let client_type=match session_client_type(c){Ok(t)=>t,Err(e)=>return err(e)};
+   // A refresh can land while the renderer is being prepared. Check the projected
+   // participant identity at the last local point before creating the join POST.
+   if force_join && (mac || l.takeover_token.is_some()) {
+    let token=c.devices.iter().find(|row|row["key"]==key).and_then(|row|row["participantToken"].as_str());
+    if !c.devices_fresh() || token.is_none_or(str::is_empty) || token!=l.takeover_token.as_deref() {
+     return err("control_session_changed")
+    }
+   }
    let multi=v["multiVideo"]==true&&!data_only;
    let decoder=if !data_only{match decoder_envelope(&v,multi){Ok(d)=>Some(d),Err(e)=>return err(e)}}else{None};
    let port_mapping = if let Some(options) = mapping {
@@ -376,7 +410,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    l.desktop=if !mac && v["watch"]==false && !data_only {
      crate::unlock_binding::BoundDesktop::for_device(c,key)
    }else{Default::default()};
-   l.mac_target=mac;l.mac_watch=mac && v["watch"]==true;
+   l.assistance=false;l.mac_target=mac;l.mac_watch=mac && v["watch"]==true;
    l.cursor_capture=cursor_capture;
    l.leave=Some(leave);
    l.capture_type=if port_mapping.is_some(){PORT_MAPPING}else if v["filesOnly"]==true||v["lockOnly"]==true{5}else if v["catalogOnly"]==true{7}else if v["terminalOnly"]==true{8}else{1};
@@ -783,6 +817,21 @@ pub fn cleanup(){
   assert_ne!(dispatch(&mut c,json!({"op":"join_response","id":fallback["request"]["id"],"httpStatus":404}))["assistFallback"],true);
   let last=dispatch(&mut c,request);dispatch(&mut c,json!({"op":"session_cancel"}));assert_eq!(dispatch(&mut c,json!({"op":"join_response","id":last["request"]["id"],"httpStatus":200}))["error"],"stale_join_response");*lab().lock().unwrap()=Lab::default();
  }
+ #[test] fn assistance_rejects_multi_video_before_join_or_peer_start(){let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+  let mut c=Core::default();c.accept_device_profile(&json!({"name":"synthetic","deviceType":"pc"}));c.id.client_id="synthetic-install".into();c.id.device_id="synthetic-viewer".into();c.account=Account{token:"synthetic-token".into(),csrf:"synthetic-csrf".into(),user_id:"synthetic-user".into()};*lab().lock().unwrap()=Lab::default();
+  let mut request=json!({"op":"assist_join","confirmed":true,"connectId":"partner","connectCode":"sample","viewerWidth":1280,"viewerHeight":720,"viewerRefresh":60});request["multiVideo"]=json!(true);request["renderSlot"]=json!(0);request["videoGeneration"]=json!(1);
+  let rejected=dispatch(&mut c,request);assert_eq!(rejected["error"],"assistance_multi_video_unsupported");assert!(rejected.get("request").is_none());assert!(c.pending.is_none());assert!(!lab().lock().unwrap().joined());
+  let issued=dispatch(&mut c,json!({"op":"assist_join","confirmed":true,"connectId":"partner","connectCode":"sample","viewerWidth":1280,"viewerHeight":720,"viewerRefresh":60}));
+  let room=json!({"token":"fixture","signaling_list":["wss://synthetic.invalid"],"report_token":"fixture","report_url":"https://synthetic.invalid","publisher_platform":4,"publisher_device_id":"remote","participants_info":[{"device_id":"other","client_id":"unrelated"},{"device_id":"synthetic-viewer","client_id":"local-route"}]});
+  let joined=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,"body":json!({"code":0,"data":room}).to_string()}));assert_eq!(joined["joinPassed"],true);
+  {let handle=lab();let mut l=handle.lock().unwrap();l.peer_config=Some(json!({"synthetic":true}));}
+  // Even an accepted room with no usable leave route is still assistance.
+  lab().lock().unwrap().leave=None;
+  let mut peer=json!({"op":"peer_start","roomGeneration":lab().lock().unwrap().room_generation,"config":json!({"synthetic":true}),"multiVideo":true});
+  let denied=dispatch(&mut c,peer.clone());assert_eq!(denied["error"],"assistance_multi_video_unsupported");
+  assert_eq!(lab().lock().unwrap().peer_config,Some(json!({"synthetic":true})));peer["multiVideo"]=json!(false);let started=dispatch(&mut c,peer);assert!(started.get("error").is_none(),"{started}");assert!(lab().lock().unwrap().peer_config.is_none());
+  *lab().lock().unwrap()=Lab::default();
+ }
 }
 
 #[cfg(test)] mod repeated_connection_tests {
@@ -817,8 +866,8 @@ pub fn cleanup(){
     let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
     *lab().lock().unwrap()=Lab::default();
     let mut c=core();
-    for platform in [None,Some(Value::Null),Some(json!("4")),Some(json!(4)),Some(json!("1")),Some(json!(99)),Some(json!(1))]{
-      let ok=platform==Some(json!(1));
+    for platform in [None,Some(Value::Null),Some(json!("4")),Some(json!(4)),Some(json!("1")),Some(json!(99)),Some(json!(2)),Some(json!(1))]{
+      let ok=platform==Some(json!(1))||platform==Some(json!(4));
       let issued=dispatch(&mut c,assist());
       let out=reply(&mut c,&issued,platform);
       assert_eq!(out["roomJoined"],true);
@@ -855,31 +904,59 @@ pub fn cleanup(){
     let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
     *lab().lock().unwrap()=Lab::default();
     let mut c=core();
-    for case in ["missing_device","missing_route","blank_route","shared_route","duplicate","valid"] {
-      let issued=dispatch(&mut c,assist());
-      let out=edited_reply(&mut c,&issued,Some(json!(if case=="valid"{1}else{4})),|room|{
-        match case {
-         "missing_device"=>room["publisher_device_id"]=Value::Null,
-         "missing_route"=>room["participants_info"]=json!([]),
-         "blank_route"=>room["participants_info"][1]["client_id"]=json!(" "),
-         "shared_route"=>room["participants_info"][0]["client_id"]=json!("local-route"),
-         "duplicate"=>room["participants_info"]=json!([room["participants_info"][1],room["participants_info"][1]]),
-         _=>{}
+    for publisher in [1,4] {
+      for case in ["missing_device","missing_route","blank_route","shared_route","duplicate","valid"] {
+        let issued=dispatch(&mut c,assist());
+        let out=edited_reply(&mut c,&issued,Some(json!(publisher)),|room|{
+          match case {
+           "missing_device"=>room["publisher_device_id"]=Value::Null,
+           "missing_route"=>room["participants_info"]=json!([]),
+           "blank_route"=>room["participants_info"][1]["client_id"]=json!(" "),
+           "shared_route"=>room["participants_info"][0]["client_id"]=json!("local-route"),
+           "duplicate"=>room["participants_info"]=json!([room["participants_info"][1],room["participants_info"][1]]),
+           _=>{}
+          }
+        });
+        assert_eq!(out["roomJoined"],true);
+        assert_eq!(out["joinPassed"],true);
+        assert_eq!(lab().lock().unwrap().mac_target,publisher==4);
+        let room_generation=lab().lock().unwrap().room_generation;
+        assert_eq!(dispatch(&mut c,json!({"op":"peer_start","roomGeneration":room_generation,"config":{}}))["error"],"unverified_peer_generation");
+        // 自有列表刷新既不能覆盖协助退房路由，也不能把协助会话变成 Mac 自有列表设备。
+        refresh(&mut c);
+        {
+          let guard=lab();let lab_ref=guard.lock().unwrap();
+          if case=="missing_device" {
+            assert!(lab_ref.leave.is_none());
+          } else {
+            let leave_ref=lab_ref.leave.as_ref().unwrap();
+            assert!(leave_ref.source==LeaveSource::Assistance);
+            assert_eq!(leave_ref.device,"remote");
+            let expected_participant=if case=="valid"{Some("local-route")}else{None};
+            assert_eq!(leave_ref.participant.as_deref(),expected_participant);
+          }
+          assert_eq!(lab_ref.mac_target,publisher==4);
         }
-      });
-      assert_eq!(out["roomJoined"],true);
-      refresh(&mut c);
-      let ended=dispatch(&mut c,json!({"op":"session_cancel","allowLeaveRetry":true}));
-      assert_eq!(ended["roomJoined"],true);
-      if case!="valid"{
-        assert!(ended["leaveRequest"].is_null()&&ended["leaveGeneration"].is_null());
-        continue;
-      }
-      assert_eq!(ended["assistanceLeave"],true);
-      refresh(&mut c);
-      let retry=dispatch(&mut c,json!({"op":"finish_leave","retry":true,"leaveGeneration":ended["leaveGeneration"]}));
-      for result in [ended,retry]{
-        assert_eq!(result["leaveRequest"]["url"],format!("{BASE}/api/v1/room/clear/remote/local-route"));
+        let pm=dispatch(&mut c,json!({"op":"port_mapping_start","confirmed":true,"deviceKey":""}));
+        assert!(pm["error"].is_string()&&pm["request"].is_null());
+        for role in ["filesOnly","catalogOnly","lockOnly","terminalOnly","multiVideo"] {
+          let other=json!({"op":"join","deviceKey":"a".repeat(64),"confirmed":true,role:true});
+          assert_eq!(dispatch(&mut c,other)["error"],"session_already_active");
+        }
+        assert_eq!(dispatch(&mut c,json!({"op":"join","deviceKey":"a".repeat(64),"confirmed":true,"forceJoin":true,"forceJoinConfirmed":true}))["error"],"session_already_active");
+        let ended=dispatch(&mut c,json!({"op":"session_cancel","allowLeaveRetry":true}));
+        assert_eq!(ended["roomJoined"],true);
+        if case!="valid"{
+          assert!(ended["leaveRequest"].is_null()&&ended["leaveGeneration"].is_null());
+          continue;
+        }
+        assert_eq!(ended["assistanceLeave"],true);
+        refresh(&mut c);
+        let retry=dispatch(&mut c,json!({"op":"finish_leave","retry":true,"leaveGeneration":ended["leaveGeneration"]}));
+        for result in [ended,retry]{
+          assert_eq!(result["leaveRequest"]["url"],format!("{BASE}/api/v1/room/clear/remote/local-route"));
+          assert_ne!(result["leaveRequest"]["url"],format!("{BASE}/api/v1/room/clear/by_device/remote"));
+        }
       }
     }
     *lab().lock().unwrap()=Lab::default();
@@ -1037,6 +1114,71 @@ pub fn cleanup(){
  }
 
  #[test]
+ fn mac_force_join_never_implicit_and_keeps_2002_single_screen_boundaries() {
+  let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+  *lab().lock().unwrap()=Lab::default();
+  let mut c=core();
+  let dev=json!({"device_id":"synthetic-mac","platform":4,"status":"CONNECTED","participants_info":[{"client_id":"controller","device_id":"controller-device","user_join_type":1}]});
+  c.pending=Some((9900,"devices".into()));
+  dispatch(&mut c,json!({"op":"response","id":9900,"httpStatus":200,
+    "body":json!({"code":0,"data":{"my_binded_devices":[dev]}}).to_string()}));
+  let key=crate::devices::key(&c,&dev).unwrap();
+  select(&mut c,&key);
+  // Missing forceJoinConfirmed never issues a force_join request for Mac.
+  assert_eq!(dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"forceJoin":true}))["error"],
+    "explicit_takeover_confirmation_required");
+  assert!(c.pending.is_none());
+  for role in ["filesOnly","catalogOnly","lockOnly","terminalOnly"] {
+   let tool=json!({"op":"join","deviceKey":key,"confirmed":true,"forceJoin":true,"forceJoinConfirmed":true,role:true});
+   assert_eq!(dispatch(&mut c,tool)["error"],"explicit_takeover_confirmation_required");
+   assert!(c.pending.is_none());
+  }
+  let multi=json!({"op":"join","deviceKey":key,"confirmed":true,"forceJoin":true,"forceJoinConfirmed":true,"multiVideo":true});
+  assert_eq!(dispatch(&mut c,multi)["error"],"mac_desktop_only");
+  assert!(c.pending.is_none());
+  // A normal Mac join always sends force_join:false and 2002 never escalates it.
+  let normal=join(&mut c,&key);
+  assert_eq!(normal["request"]["body"],"{\"force_join\":false}");
+  let busy=dispatch(&mut c,json!({"op":"join_response","id":normal["request"]["id"],"httpStatus":200,
+    "body":json!({"code":2002}).to_string()}));
+  assert_eq!(busy["joinCode"],2002);
+  assert!(!busy["joinPassed"].as_bool().unwrap_or(false));
+  dispatch(&mut c,json!({"op":"session_cancel"}));
+  select(&mut c,&key);
+  let retry=join(&mut c,&key);
+  assert_eq!(retry["request"]["body"],"{\"force_join\":false}");
+  dispatch(&mut c,json!({"op":"session_cancel"}));
+  // Missing or stale confirmations must not displace a new participant.
+  let request=json!({"op":"join","deviceKey":key,"confirmed":true,"forceJoin":true,"forceJoinConfirmed":true});
+  for stale in [Value::Null,json!("old")] {
+   dispatch(&mut c,json!({"op":"select_device","deviceKey":key,"participantToken":stale}));
+   assert_eq!(dispatch(&mut c,request.clone())["error"],"control_session_changed");assert!(c.pending.is_none());
+  }
+  let token=crate::devices::participant_token(&c,&dev).unwrap();
+  dispatch(&mut c,json!({"op":"select_device","deviceKey":key,"participantToken":token}));
+  let forced=dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"forceJoin":true,"forceJoinConfirmed":true}));
+  assert_eq!(forced["request"]["body"],"{\"force_join\":true}");
+  assert_eq!(forced["cursorTarget"],"mac");
+  let room=json!({"code":0,"data":{"publisher_platform":4,"token":"fixture",
+    "signaling_list":["wss://synthetic.invalid"],"report_token":"fixture","report_url":"https://synthetic.invalid",
+    "participants_info":[{"device_id":"synthetic-viewer","client_id":"local-route"}]}});
+  let joined=dispatch(&mut c,json!({"op":"join_response","id":forced["request"]["id"],"httpStatus":200,"body":room.to_string()}));
+  assert_eq!(joined["joinPassed"],true);
+  assert!(lab().lock().unwrap().mac_target);
+  assert_eq!(joined["cursorTarget"],"mac");
+  assert_eq!(dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"forceJoin":true,"forceJoinConfirmed":true}))["error"],"session_already_active");
+  let ended=dispatch(&mut c,json!({"op":"session_cancel","allowLeaveRetry":true}));
+  assert_eq!(ended["assistanceLeave"],json!(false));
+  // Owned Mac uses its own installation route when unobserved by my_binded_devices.
+  assert_eq!(ended["leaveRequest"]["url"],format!("{BASE}/api/v1/room/clear/synthetic-mac/synthetic-install"));
+  // After leaving, a subsequent normal join is still non-force.
+  select(&mut c,&key);
+  assert_eq!(join(&mut c,&key)["request"]["body"],"{\"force_join\":false}");
+  dispatch(&mut c,json!({"op":"session_cancel"}));
+  *lab().lock().unwrap()=Lab::default();
+ }
+
+ #[test]
  fn refresh_cannot_retarget_a_confirmed_keyboard_protocol() {
   let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
   *lab().lock().unwrap()=Lab::default();
@@ -1073,18 +1215,39 @@ pub fn cleanup(){
   assert_eq!(room_mac(false,&json!(1),false),Ok(false));
   assert_eq!(room_mac(false,&Value::Null,false),Ok(false));
   assert!(room_mac(false,&json!(4),false).is_err());
-  assert!(room_mac(false,&json!(4),true).is_err());
+  assert_eq!(room_mac(false,&json!(4),true),Ok(true));
   for invalid in [json!("4"),json!(true),json!(2),json!(99)] {
    assert!(room_mac(true,&invalid,false).is_err());
+   assert!(room_mac(false,&invalid,true).is_err());
   }
+  assert!(room_mac(true,&Value::Null,false).is_ok()); // 自有设备缺 publisher_platform 沿用已选设备
+  assert!(room_mac(true,&Value::Null,true).is_err());
   for op in ["peer_catalog","peer_port_mapping_attach","peer_terminal","peer_files_prepare","peer_files_read","peer_multi","peer_microphone"] {
    assert!(!mac_operation(&json!({"op":op}),false));
   }
-  for kind in ["privacy","auto_lock","lock_now","reboot","shutdown","resolution"] {
-   assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false));
+  for kind in ["reboot","shutdown","resolution","host_mute","quality","fps","chroma"] {
+   assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false),"{kind}");
   }
-  for action in ["super_screen","switch_screen","set_display_mode"] {
-   assert!(!mac_operation(&json!({"op":"peer_advanced","event":{"action":action}}),false));
+  assert!(mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy","value":2}}),false));
+  assert!(mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy","value":1}}),false));
+  assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy","value":3}}),false));
+  assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":"privacy"}}),false));
+  for kind in ["auto_lock","lock_now"] {
+   assert!(mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false),"kind {kind}");
+   for role in [MacRole::Watch,MacRole::Assist] {
+    assert!(!mac_operation_role(&json!({"op":"peer_setting","event":{"kind":kind}}),role),"role lock {kind}");
+   }
+  }
+  for role in [MacRole::Watch,MacRole::Assist] {
+   assert!(mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"privacy","value":2}}),role));
+   assert!(mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"watch"}}),role));
+  }
+  let watch_assist=mac_role(true,true);
+  assert!(!mac_operation_role(&json!({"op":"peer_clipboard","event":{"action":"send"}}),watch_assist));
+  assert!(!mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"lock_now"}}),watch_assist));
+  assert!(!mac_operation(&json!({"op":"peer_advanced","event":{"action":"super_screen"}}),false));
+  for action in ["status","switch_screen","set_display_mode"] {
+   assert!(mac_operation(&json!({"op":"peer_advanced","event":{"action":action}}),false));
   }
   for op in ["peer_input","peer_input_batch","peer_release_all","peer_clipboard","peer_close"] {
    assert!(mac_operation(&json!({"op":op}),false));

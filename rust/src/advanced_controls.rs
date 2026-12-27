@@ -9,10 +9,13 @@ fn fields(d:&[u8])->Result<Vec<crate::protocol::WireField<'_>>,&'static str>{if 
 fn num(d:&[u8],n:u32)->Option<u64>{fields(d).ok()?.into_iter().find_map(|f|match f.value{WireValue::Varint(v)if f.number==n=>Some(v),_=>None})}
 fn blob(d:&[u8],n:u32)->Option<&[u8]>{fields(d).ok()?.into_iter().find_map(|f|match f.value{WireValue::Bytes(v)if f.number==n=>Some(v),_=>None})}
 fn rect(d:&[u8])->Option<Value>{let lw=num(d,3).or_else(||num(d,5))?;let lh=num(d,4).or_else(||num(d,6))?;let w=num(d,5).filter(|v|*v>0).unwrap_or(lw);let h=num(d,6).filter(|v|*v>0).unwrap_or(lh);if [lw,lh,w,h].iter().any(|v|*v==0||*v>32768){return None}Some(json!({"width":w,"height":h,"logicalWidth":lw,"logicalHeight":lh,"left":num(d,1).unwrap_or(0)as i64,"top":num(d,2).unwrap_or(0)as i64}))}
+// Advertised resolution tiers must carry all four original wire dimensions.
+// Never synthesize logical dimensions from pixels (or the reverse).
+fn resolution_rect(d:&[u8])->Option<Value>{let dim=|n:u32|num(d,n).filter(|v|(1..=32768).contains(v));let lw=dim(3)?;let lh=dim(4)?;let w=dim(5)?;let h=dim(6)?;Some(json!({"width":w,"height":h,"logicalWidth":lw,"logicalHeight":lh,"left":num(d,1).unwrap_or(0)as i64,"top":num(d,2).unwrap_or(0)as i64}))}
 // Read-only Screen metadata (Message 7). These helpers never reject a valid packet;
 // unknown or malformed optional fields simply yield null/empty output.
 fn fixed64(d:&[u8],n:u32)->Option<f64>{fields(d).ok()?.into_iter().find_map(|f|match f.value{WireValue::Fixed64(v)if f.number==n=>Some(f64::from_le_bytes(v)),_=>None})}
-fn screen_resolutions(d:&[u8])->Vec<Value>{let mut out=vec![];if let Ok(fs)=fields(d){for f in fs{if let(3,WireValue::Bytes(b))=(f.number,f.value){if out.len()>=256{break}if let Some(r)=rect(b){out.push(r)}}}}out}
+fn screen_resolutions(d:&[u8],mac:bool)->Vec<Value>{let mut out=vec![];if let Ok(fs)=fields(d){for f in fs{if let(3,WireValue::Bytes(b))=(f.number,f.value){if out.len()>=256{break}if let Some(r)=if mac{resolution_rect(b)}else{rect(b)}{out.push(r)}}}}out}
 fn parse_screen_type(d:&[u8])->Option<u64>{num(d,5).filter(|v|*v<=2)}
 fn parse_builtin_type(d:&[u8])->Option<u64>{num(d,13).filter(|v|*v<=2)}
 fn screen_dpr(d:&[u8])->Option<f64>{fixed64(d,8).filter(|v|v.is_finite()&&*v>0.0&&*v<=16.0)}
@@ -20,8 +23,12 @@ fn dpi_entry(v:u64)->Option<i64>{let x=v as u32 as i32;(1..=10000).contains(&x).
 fn parse_dpi_scale(d:&[u8])->Option<Value>{let fs=fields(d).ok()?;let mut current=None;let mut recommended=None;let mut dpis:Vec<i64>=vec![];for f in fs{match(f.number,f.value){(1,WireValue::Varint(v))=>current=dpi_entry(v),(2,WireValue::Varint(v))=>recommended=dpi_entry(v),(3,WireValue::Varint(v))=>{if dpis.len()<64{if let Some(x)=dpi_entry(v){dpis.push(x)}}},(3,WireValue::Bytes(b))=>{let mut off=0;while off<b.len()&&dpis.len()<64{match crate::protocol::varint(b,&mut off){Ok(v)=>{if let Some(x)=dpi_entry(v){dpis.push(x)}},Err(_)=>break}}},_=>{}}}Some(json!({"currentDpi":current,"recommendedDpi":recommended,"dpis":dpis}))}
 struct Change{scale_seq:Option<u64>,registration_seq:Option<u64>,registration_ack:Option<bool>,id:u64,kind:&'static str,generation:u64,capture_generation:u64,sent:bool,reported:bool,frame:bool,matched:bool,target:Option<(u64,u64)>,began:Instant,error:Option<&'static str>}
 struct PrivacyTransition { mode:u64, old:u64, screens:Vec<u64>, began:Instant }
-#[derive(Default)]pub struct AdvancedControls{privacy_transition:Option<PrivacyTransition>,screens:Vec<Value>,current:Option<u64>,capture:Option<u64>,inventory_received:bool,generation:u64,capture_generation:u64,rejected:u64,epoch:u64,sequence:u64,change:Option<Change>,report_error:Option<Value>,capture_config_response:Option<Value>,message_fields:std::collections::BTreeMap<u32,u64>}
+#[derive(Debug,PartialEq)]
+pub struct FallbackSwitch{pub id:u64,pub seq:u64,pub epoch:u64,pub packet:Vec<u8>}
+#[derive(Default)]pub struct AdvancedControls{privacy_transition:Option<PrivacyTransition>,screens:Vec<Value>,current:Option<u64>,capture:Option<u64>,inventory_received:bool,generation:u64,capture_generation:u64,rejected:u64,epoch:u64,sequence:u64,change:Option<Change>,report_error:Option<Value>,capture_config_response:Option<Value>,message_fields:std::collections::BTreeMap<u32,u64>,mac_target:bool,screen_fallback:Option<Value>,fallback_attempted:bool}
+fn physical_screen(s:&Value)->bool{s["screenType"].as_u64()==Some(0)}
 impl AdvancedControls{
+ pub fn set_mac_target(&mut self,mac:bool){self.mac_target=mac;}
  pub fn watch_privacy(&mut self,mode:u64,previous:Option<u64>){
   self.privacy_transition=None;
   if mode!=3 && previous!=Some(3){return}
@@ -47,19 +54,42 @@ impl AdvancedControls{
  }
  pub fn observe(&mut self,d:&[u8]){if let Ok(fields)=fields(d){for f in fields{if (3..=28).contains(&f.number){*self.message_fields.entry(f.number).or_default()+=1;}}}if self.parse(d).is_err(){self.rejected+=1;}self.reconcile_report();}
  fn parse(&mut self,d:&[u8])->Result<(),&'static str>{for f in fields(d)?{let WireValue::Bytes(p)=f.value else{continue};match f.number{
-  7=>{let mut screens=vec![];let mut ids=std::collections::BTreeSet::new();for f in fields(p)?{if let(1,WireValue::Bytes(s))=(f.number,f.value){if screens.len()>=MAX_SCREENS{return Err("screen_inventory_limit")};let id=num(s,1).unwrap_or(0);if id>i32::MAX as u64||!ids.insert(id){return Err("screen_id_invalid_or_duplicate")};let name=blob(s,10).map(std::str::from_utf8).transpose().map_err(|_|"screen_name_utf8")?.unwrap_or("");if name.len()>512||name.chars().any(char::is_control){return Err("screen_name_limit")};
-   // init_resolution is the connection snapshot, not the first advertised mode.
-   let initial=self.screens.iter().find(|s|s["id"]==id).and_then(|s|s.get("initial")).filter(|s|s.is_object()).cloned().or_else(||blob(s,6).and_then(rect));let current=blob(s,4).and_then(rect);let geometry=initial.clone().or_else(||current.clone()).ok_or("screen_geometry_missing")?;let track=num(s,12).unwrap_or(0)as i64;if !(-1..MAX_SCREENS as i64).contains(&track){return Err("screen_track_invalid")};
-    let resolutions=screen_resolutions(s);let screen_type=parse_screen_type(s);let dpr=screen_dpr(s);let dpi=blob(s,9).and_then(parse_dpi_scale);let builtin=parse_builtin_type(s);
-    screens.push(json!({"id":id,"name":name,"primary":num(s,7).unwrap_or(0)==1,"native":geometry,"initial":initial,"currentResolution":current,"fps":num(s,2),"resolutionType":num(s,11).filter(|v|*v<=4),"profileDimensionsReported":blob(s,4).is_some_and(|r|[3,4,5,6].iter().all(|f|num(r,*f).is_some_and(|v|(1..=32768).contains(&v)))),"videoTrackIndex":track,"resolutions":resolutions,"screenType":screen_type,"dpr":dpr,"dpiScale":dpi,"builtinScreenType":builtin}));}}
-   if screens.is_empty(){return Err("screen_inventory_empty")};let current=num(p,2).unwrap_or(0);if !ids.contains(&current){return Err("screen_current_not_in_inventory")};self.screens=screens;self.current=Some(current);self.inventory_received=true;self.generation+=1;if self.capture.is_some_and(|id|!ids.contains(&id)){self.capture=None;}
+  7=>{if let Err(err)=self.parse_screens(p){
+    if self.mac_target {
+     self.screens.clear();self.current=None;self.capture=None;self.inventory_received=false;
+     self.screen_fallback=None;self.generation+=1;
+     if let Some(c)=self.change.as_mut(){c.reported=false;c.frame=false;c.matched=false;c.error=Some("screen_removed");}
+    }
+    return Err(err);
+   }
   },12=>{fields(p)?;self.report_error=Some(json!({"action":num(p,1),"errorCode":num(p,2).map(|v|v as u32 as i32),"typeValue":num(p,4).map(|v|v as u32 as i32)}));},19=>{fields(p)?;self.capture_config_response=Some(json!({"requestSeq":num(p,1).map(|v|v as i64),"configFlag":num(p,2).map(|v|v as i64),"errorCode":num(p,3).map(|v|v as u32 as i32)}));},8=>{fields(p)?;if num(p,1).unwrap_or(0)==0{let id=num(p,2).unwrap_or(0);if self.screens.iter().any(|s|s["id"]==id){self.capture=Some(id);self.capture_generation+=1;}}},22=>{if let Some(c)=self.change.as_mut(){if c.registration_seq.is_some()&&blob(p,1).and_then(|h|num(h,1))==c.registration_seq{if let Some(r)=blob(p,11){fields(r)?;c.registration_ack=Some(num(r,1).unwrap_or(0)==0);}}}},_=>{}
  }}Ok(())}
- fn reconcile_report(&mut self){let Some(c)=self.change.as_mut()else{return};if !c.sent{return;}let Some(s)=self.screens.iter().find(|s|s["id"]==c.id)else{c.reported=false;c.error=Some("screen_removed");return};if c.kind!="switch"{return;}if c.registration_ack==Some(false){c.reported=false;c.error=Some("video_track_registration_rejected");return;}let fresh_capture=self.capture_generation>c.capture_generation&&self.capture==Some(c.id);let unique=self.screens.iter().filter(|s|s["videoTrackIndex"]==0).count()==1;let fresh_mapping=self.generation>c.generation&&(self.current==Some(c.id)||unique);if s["videoTrackIndex"]==0&&(fresh_capture||fresh_mapping){c.reported=true;}else if(fresh_capture||fresh_mapping)&&s["videoTrackIndex"].as_i64().is_some_and(|i|i>0){c.error=Some("screen_track_not_negotiated");}}
+ fn parse_screens(&mut self,p:&[u8])->Result<(),&'static str>{let mut screens=vec![];let mut ids=std::collections::BTreeSet::new();for f in fields(p)?{if let(1,WireValue::Bytes(s))=(f.number,f.value){if screens.len()>=MAX_SCREENS{return Err("screen_inventory_limit")};let id=num(s,1).unwrap_or(0);if id>i32::MAX as u64||!ids.insert(id){return Err("screen_id_invalid_or_duplicate")};let name=blob(s,10).map(std::str::from_utf8).transpose().map_err(|_|"screen_name_utf8")?.unwrap_or("");if name.len()>512||name.chars().any(char::is_control){return Err("screen_name_limit")};
+   // init_resolution is the connection snapshot, not the first advertised mode.
+   let initial=self.screens.iter().find(|s|s["id"]==id).and_then(|s|s.get("initial")).filter(|s|s.is_object()).cloned().or_else(||blob(s,6).and_then(rect));let current=blob(s,4).and_then(rect);let geometry=initial.clone().or_else(||current.clone()).ok_or("screen_geometry_missing")?;let track=num(s,12).unwrap_or(0)as i64;if !(-1..MAX_SCREENS as i64).contains(&track){return Err("screen_track_invalid")};
+    let resolutions=screen_resolutions(s,self.mac_target);let screen_type=parse_screen_type(s);let dpr=screen_dpr(s);let dpi=blob(s,9).and_then(parse_dpi_scale);let builtin=parse_builtin_type(s);
+    screens.push(json!({"id":id,"name":name,"primary":num(s,7).unwrap_or(0)==1,"native":geometry,"initial":initial,"currentResolution":current,"fps":num(s,2),"resolutionType":num(s,11).filter(|v|*v<=4),"profileDimensionsReported":blob(s,4).is_some_and(|r|[3,4,5,6].iter().all(|f|num(r,*f).is_some_and(|v|(1..=32768).contains(&v)))),"videoTrackIndex":track,"resolutions":resolutions,"screenType":screen_type,"dpr":dpr,"dpiScale":dpi,"builtinScreenType":builtin}));}}
+   if self.mac_target{screens.retain(physical_screen);}if screens.is_empty(){return Err("screen_inventory_empty")};let ids:std::collections::BTreeSet<u64>=screens.iter().filter_map(|s|s["id"].as_u64()).collect();let current=num(p,2).unwrap_or(0);if !ids.contains(&current){return Err("screen_current_not_in_inventory")};self.screens=screens;self.current=Some(current);self.inventory_received=true;self.generation+=1;if self.capture.is_some_and(|id|!ids.contains(&id)){self.capture=None;}Ok(())}
+ fn reconcile_report(&mut self){let Some(c)=self.change.as_mut()else{return};if !c.sent{return;}let Some(s)=self.screens.iter().find(|s|s["id"]==c.id)else{c.reported=false;c.error=Some("screen_removed");return};if c.kind!="switch"{return;}if c.registration_ack==Some(false){c.reported=false;c.frame=false;c.error=Some("video_track_registration_rejected");return;}let fresh_capture=self.capture_generation>c.capture_generation&&self.capture==Some(c.id);let unique=self.screens.iter().filter(|s|s["videoTrackIndex"]==0).count()==1;if self.mac_target {
+   // Mapping can change again during a hotplug. Never reuse a frame from
+   // before a conflicting report, even when a later report reuses the ID.
+   if c.error==Some("screen_removed"){return;}
+   let mapped=unique && s["videoTrackIndex"]==0;
+   if c.reported && (!mapped || (self.capture_generation>c.capture_generation && self.capture!=Some(c.id))) {
+    c.reported=false;c.frame=false;c.matched=false;c.error=Some("screen_removed");return;
+   }
+   if mapped && self.generation>c.generation && (self.capture_generation==c.capture_generation || fresh_capture) {
+    c.reported=true;
+   }else if self.generation>c.generation && s["videoTrackIndex"].as_i64().is_some_and(|i|i>0) {
+    c.error=Some("screen_track_not_negotiated");
+   }
+   return;
+  }
+  let fresh_mapping=self.generation>c.generation&&(self.current==Some(c.id)||unique);if s["videoTrackIndex"]==0&&(fresh_capture||fresh_mapping){c.reported=true;}else if(fresh_capture||fresh_mapping)&&s["videoTrackIndex"].as_i64().is_some_and(|i|i>0){c.error=Some("screen_track_not_negotiated");}}
  // Super-screen membership comes from the official Screen inventory (screenType 2),
  // never from a local toggle, so a quit request cannot leave stale panel state.
  pub fn super_screen_active(&self)->bool{self.screens.iter().any(|s|s["screenType"]==2)}
- pub fn active_id(&self)->Option<u64>{if let Some(c)=&self.change{return if c.kind=="switch"{c.reported.then_some(c.id)}else{Some(c.id)}}self.capture.or(self.current)}
+ pub fn active_id(&self)->Option<u64>{if let Some(c)=&self.change{if self.mac_target&&!self.screens.iter().any(|s|s["id"]==c.id){return None;}return if c.kind=="switch"{c.reported.then_some(c.id)}else{Some(c.id)}}self.capture.or(self.current)}
  pub fn resolution_target(&self,native:bool)->Result<(u64,Value),&'static str>{let id=self.active_id().ok_or("screen_report_required")?;let s=self.screens.iter().find(|s|s["id"]==id).ok_or("screen_removed")?;let size=s.get(if native{"initial"}else{"currentResolution"}).filter(|s|s.is_object()).ok_or(if native{"screen_initial_size_unknown"}else{"screen_current_size_unknown"})?;Ok((id,size.clone()))}
  pub fn epoch(&self)->u64{self.epoch}
  // A verified replacement reader keeps the selected screen and request state,
@@ -72,7 +102,7 @@ impl AdvancedControls{
  pub fn begin_initial_restoration(&mut self,id:u64){self.begin(id,"preserve",None);}
 
  pub fn accepts_media(&self)->bool{self.change.as_ref().is_none_or(|c|c.kind!="switch"||(c.sent&&c.reported))}
- pub fn input_blocked(&self)->bool{self.change.as_ref().is_some_and(|c|!c.sent||!c.reported||!c.frame)}
+ pub fn input_blocked(&self)->bool{(self.mac_target&&self.generation>0&&!self.inventory_received)||self.change.as_ref().is_some_and(|c|!c.sent||!c.reported||!c.frame)}
  fn begin(&mut self,id:u64,kind:&'static str,target:Option<(u64,u64)>){if kind!="transport"{self.privacy_transition=None;}self.epoch+=1;self.change=Some(Change{scale_seq:None,registration_seq:None,registration_ack:None,id,kind,generation:self.generation,capture_generation:self.capture_generation,sent:false,reported:kind!="switch",frame:false,matched:false,target,began:Instant::now(),error:None});}
  pub fn begin_resolution(&mut self,id:u64,w:u64,h:u64){self.begin(id,"resolution",Some((w,h)));}
  pub fn begin_stream_scale(&mut self,id:u64,w:u64,h:u64){self.begin(id,"stream_scale",Some((w,h)));}
@@ -80,12 +110,50 @@ impl AdvancedControls{
  pub fn set_stream_scale_seq(&mut self,seq:u64){if let Some(c)=self.change.as_mut(){c.scale_seq=Some(seq)}}
  pub fn stream_scale_seq(&self)->Option<u64>{self.change.as_ref().and_then(|c|c.scale_seq)}
  pub fn is_stream_scale(&self)->bool{self.change.as_ref().is_some_and(|c|c.kind=="stream_scale")}
- pub fn prepare_switch(&mut self,v:&Value)->Result<(u64,Vec<u8>),&'static str>{if v["confirmed"]!=true{return Err("explicit_screen_selection_required")};let id=v["id"].as_u64().filter(|id|*id<=i32::MAX as u64).ok_or("invalid_screen_id")?;if !self.screens.iter().any(|s|s["id"]==id){return Err("screen_not_in_inventory")};self.begin(id,"switch",None);self.sequence+=1;let seq=4_000_000+self.sequence;if let Some(c)=self.change.as_mut(){c.registration_seq=Some(seq+100_000);}let mut action=vec![];crate::wire::int(1,8,&mut action);crate::wire::bytes(2,json!({"screen_id":id}).to_string().as_bytes(),&mut action);Ok((seq,crate::wire::envelope(seq,3,&action)))}
+ fn arm_switch(&mut self,id:u64)->(u64,Vec<u8>){self.begin(id,"switch",None);self.sequence+=1;let seq=4_000_000+self.sequence;if let Some(c)=self.change.as_mut(){c.registration_seq=Some(seq+100_000);}let mut action=vec![];crate::wire::int(1,8,&mut action);crate::wire::bytes(2,json!({"screen_id":id}).to_string().as_bytes(),&mut action);(seq,crate::wire::envelope(seq,3,&action))}
+ pub fn prepare_switch(&mut self,v:&Value)->Result<(u64,Vec<u8>),&'static str>{if v["confirmed"]!=true{return Err("explicit_screen_selection_required")};let id=v["id"].as_u64().filter(|id|*id<=i32::MAX as u64).ok_or("invalid_screen_id")?;if !self.screens.iter().any(|s|s["id"]==id){return Err("screen_not_in_inventory")};if self.mac_target&&!self.screens.iter().any(|s|s["id"]==id&&physical_screen(s)){return Err("mac_screen_unsupported")};self.screen_fallback=None;self.fallback_attempted=false;Ok(self.arm_switch(id))}
+ pub fn active_switch_seq(&self)->Option<u64>{self.change.as_ref().filter(|c|c.kind=="switch").and_then(|c|c.registration_seq).and_then(|seq|seq.checked_sub(100_000))}
+ // Capture the generation immediately before action 8. Reports from the
+ // previous source during stop / track registration cannot confirm a switch.
+ pub fn start_switch_send(&mut self,seq:u64,epoch:u64)->bool{
+  if self.epoch!=epoch||self.active_switch_seq()!=Some(seq){return false;}
+  let Some(c)=self.change.as_mut()else{return false};
+  if c.sent||c.error.is_some()||c.registration_ack==Some(false)||!self.screens.iter().any(|s|s["id"]==c.id){return false;}
+  c.generation=self.generation;c.capture_generation=self.capture_generation;
+  true
+ }
+ pub fn fallback_failed_switch(&mut self)->Option<FallbackSwitch>{
+  if self.fallback_attempted{return None}
+  let (requested,error)={let c=self.change.as_ref()?;if c.kind!="switch"{return None}let error=c.error?;let terminal=match error{
+   "screen_switch_report_or_frame_timeout"|"video_track_registration_rejected"|"screen_removed"|"display_send_incomplete"=>true,
+   "screen_track_not_negotiated"=>c.began.elapsed()>=Duration::from_secs(2),
+   _=>false,
+  };if !terminal{return None}(c.id,error)};
+  let mut primary=self.screens.iter().filter(|s|s["primary"]==true&&physical_screen(s));
+  let fallback=primary.next()?["id"].as_u64()?;
+  if primary.next().is_some(){return None;}
+  self.fallback_attempted=true;
+  let(seq,packet)=self.arm_switch(fallback);
+  let epoch=self.epoch;
+  self.screen_fallback=Some(json!({"screenId":fallback,"requestedScreen":requested,"reason":error}));
+  Some(FallbackSwitch{id:fallback,seq,epoch,packet})
+ }
+ pub fn published_resolution_tier(&self,id:u64,width:Option<u64>,height:Option<u64>,logical_width:Option<u64>,logical_height:Option<u64>)->Result<Value,&'static str>{
+  let (Some(width),Some(height),Some(logical_width),Some(logical_height))=(width,height,logical_width,logical_height) else {return Err("resolution_not_published")};
+  if ![width,height,logical_width,logical_height].iter().all(|v|(1..=32768).contains(v)){return Err("resolution_not_published")}
+  let screen=self.screens.iter().find(|s|s["id"]==id).ok_or("screen_not_in_inventory")?;
+  if self.mac_target&&!physical_screen(screen){return Err("mac_screen_unsupported")}
+  let rows=screen["resolutions"].as_array().ok_or("resolution_not_published")?;
+  let dim=|r:&Value,key:&str|r[key].as_u64().filter(|n|(1..=32768).contains(n));
+  rows.iter().find(|r|{
+   dim(r,"width")==Some(width)&&dim(r,"height")==Some(height)&&dim(r,"logicalWidth")==Some(logical_width)&&dim(r,"logicalHeight")==Some(logical_height)
+  }).cloned().ok_or("resolution_not_published")
+ }
  pub fn direct_switch_no_registration(&mut self){if let Some(c)=self.change.as_mut(){c.registration_seq=None;c.registration_ack=None;}}
  pub fn mark_sent(&mut self,sent:bool){if let Some(c)=&mut self.change{c.sent=sent;if !sent{c.error=Some("display_send_incomplete");}}self.reconcile_report();}
  pub fn target_size(&self)->Option<(u64,u64)>{self.change.as_ref().and_then(|c|c.target)}
  pub fn observe_frame(&mut self,new_frame:bool,size_matches:bool){if let Some(c)=&mut self.change{if c.sent&&c.reported&&new_frame{c.frame=true;c.matched=size_matches;if c.kind=="switch"||c.kind=="stream_scale"||size_matches{c.error=None;}}let pending=!c.frame||(c.kind!="stream_scale"&&!c.matched);if c.began.elapsed()>=Duration::from_secs(12)&&pending&&c.error.is_none(){c.error=Some(if c.kind=="switch"||c.kind=="stream_scale"{"screen_switch_report_or_frame_timeout"}else{"resolution_not_observed"});}}}
- pub fn snapshot(&self)->Value{let c=self.change.as_ref();json!({"screens":self.screens,"inventoryReceived":self.inventory_received,"inventoryGeneration":self.generation,"currentReported":self.current,"captureReported":self.capture,"selectedScreen":self.active_id(),"switchCommandSupported":self.inventory_received,"switchCommandSent":c.is_some_and(|c|c.kind=="switch"&&c.sent),"requestedScreen":c.map(|c|c.id),"changeKind":c.map(|c|c.kind),"displayEpoch":self.epoch,"remoteSwitchConfirmed":c.filter(|c|c.kind=="switch").map(|c|c.reported),"videoFrameObserved":c.is_some_and(|c|c.frame),"resolutionMatched":c.is_some_and(|c|c.matched),"streamFrameCompatible":c.is_some_and(|c|c.kind=="stream_scale"&&c.frame),"displayPending":c.is_some_and(|c|(!c.frame||(c.kind!="stream_scale"&&!c.matched))&&c.error.is_none()),"inputBlocked":self.input_blocked(),"displayError":c.and_then(|c|c.error),"superScreenActive":self.super_screen_active(),"trackRegistrationAck":c.and_then(|c|c.registration_ack),"screenBlocker":"","touchMappingVerified":false,"privacy":{"supported":false,"requested":null,"reportedMode":null,"actualState":null,"error":null,"blocker":"Windows privacy controls remain unverified and disabled."},"reportError":self.report_error,"captureConfigResponse":self.capture_config_response,"messageFieldCounts":self.message_fields,"rejectedMessages":self.rejected})}
+ pub fn snapshot(&self)->Value{let c=self.change.as_ref();json!({"screens":self.screens,"inventoryReceived":self.inventory_received,"inventoryGeneration":self.generation,"currentReported":self.current,"captureReported":self.capture,"selectedScreen":self.active_id(),"switchCommandSupported":self.inventory_received,"switchCommandSent":c.is_some_and(|c|c.kind=="switch"&&c.sent),"requestedScreen":c.map(|c|c.id),"changeKind":c.map(|c|c.kind),"displayEpoch":self.epoch,"remoteSwitchConfirmed":c.filter(|c|c.kind=="switch").map(|c|c.reported),"videoFrameObserved":c.is_some_and(|c|c.frame),"resolutionMatched":c.is_some_and(|c|c.matched),"streamFrameCompatible":c.is_some_and(|c|c.kind=="stream_scale"&&c.frame),"displayPending":c.is_some_and(|c|(!c.frame||(c.kind!="stream_scale"&&!c.matched))&&c.error.is_none()),"inputBlocked":self.input_blocked(),"displayError":c.and_then(|c|c.error),"superScreenActive":self.super_screen_active(),"trackRegistrationAck":c.and_then(|c|c.registration_ack),"screenFallback":self.screen_fallback,"screenBlocker":"","touchMappingVerified":false,"privacy":{"supported":false,"requested":null,"reportedMode":null,"actualState":null,"error":null,"blocker":"Windows privacy controls remain unverified and disabled."},"reportError":self.report_error,"captureConfigResponse":self.capture_config_response,"messageFieldCounts":self.message_fields,"rejectedMessages":self.rejected})}
  pub fn command(&self,v:&Value)->Value{match v["action"].as_str(){Some("status")=>self.snapshot(),Some("privacy")=>json!({"error":"windows_privacy_protocol_unverified","sent":false,"remoteAck":null}),_=>json!({"error":"invalid_advanced_control_action","sent":false})}}
 }
 #[cfg(test)]mod tests{
@@ -108,7 +176,7 @@ impl AdvancedControls{
  #[test]fn display_native_portrait_stable_ids(){let mut a=AdvancedControls::default();inv(&mut a,0,&[(0,2560,1600,0),(7,1600,2560,-1)]);assert_eq!(a.resolution_target(true).unwrap().1["width"],2560);let(_,p)=a.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();assert_eq!(num(blob(&p,3).unwrap(),1),Some(8));assert_eq!(serde_json::from_slice::<Value>(blob(blob(&p,3).unwrap(),2).unwrap()).unwrap()["screen_id"],7);a.mark_sent(true);assert!(!a.accepts_media());a.observe_frame(true,true);assert!(a.input_blocked());inv(&mut a,7,&[(7,1600,2560,0),(0,2560,1600,-1)]);assert!(a.accepts_media());assert!(a.input_blocked());a.observe_frame(true,true);assert!(!a.input_blocked());assert_eq!(a.resolution_target(true).unwrap().1["height"],2560);}
  #[test]fn replacement_transport_requires_new_epoch_frame_without_changing_screen(){let mut a=AdvancedControls::default();inv(&mut a,7,&[(7,1600,2560,0)]);let first=a.epoch();assert_eq!(a.active_id(),Some(7));let next=a.transport_restart();assert!(next>first);assert_eq!(a.active_id(),Some(7));assert!(a.input_blocked());a.observe_frame(true,true);assert!(!a.input_blocked());}
  #[test]fn display_unknown_and_stale_reports(){let mut a=AdvancedControls::default();inv(&mut a,0,&[(0,2560,1440,0),(4,1600,2560,-1)]);assert!(a.prepare_switch(&json!({"id":1,"confirmed":true})).is_err());a.prepare_switch(&json!({"id":4,"confirmed":true})).unwrap();a.mark_sent(true);inv(&mut a,0,&[(0,2560,1440,0),(4,1600,2560,-1)]);assert!(!a.accepts_media());a.change.as_mut().unwrap().began=Instant::now()-Duration::from_secs(13);a.observe_frame(false,false);assert!(a.snapshot()["displayError"].is_string());}
- #[test]fn display_initial_and_malformed_inventory(){let mut a=AdvancedControls::default();inv(&mut a,0,&[(0,2560,1600,0)]);inv(&mut a,0,&[(0,1280,800,0)]);assert_eq!(a.resolution_target(true).unwrap().1["width"],2560);inv(&mut a,0,&[(0,1920,1080,0),(0,1920,1080,0)]);assert_eq!(a.snapshot()["screens"].as_array().unwrap().len(),1);assert_eq!(a.snapshot()["rejectedMessages"],1);assert_eq!(a.command(&json!({"action":"privacy"}))["sent"],false);}
+ #[test]fn display_initial_and_malformed_inventory(){let mut a=AdvancedControls::default();inv(&mut a,0,&[(0,2560,1600,0)]);inv(&mut a,0,&[(0,1280,800,0)]);assert_eq!(a.resolution_target(true).unwrap().1["width"],2560);inv(&mut a,0,&[(0,1920,1080,0),(0,1920,1080,0)]);let snap=a.snapshot();assert_eq!(snap["screens"].as_array().unwrap().len(),1);assert_eq!(snap["selectedScreen"],0);assert_eq!(snap["inventoryReceived"],true);assert_eq!(snap["rejectedMessages"],1);assert_eq!(a.command(&json!({"action":"privacy"}))["sent"],false);}
  #[test]fn display_requested_size_is_not_output(){let mut a=AdvancedControls::default();inv(&mut a,0,&[(0,2560,1600,0)]);a.begin_resolution(0,2560,1600);a.mark_sent(true);assert!(a.input_blocked());a.observe_frame(true,false);assert!(!a.input_blocked());assert_eq!(a.snapshot()["resolutionMatched"],false);}
  #[test]fn resolution_type_is_per_reported_screen_and_unknown_is_null(){
   let mut a=AdvancedControls::default();let mut first=screen(7,1600,2560,0);crate::wire::int(11,3,&mut first);
@@ -196,4 +264,134 @@ impl AdvancedControls{
   assert!(row["dpiScale"].is_object());assert!(row["dpiScale"]["currentDpi"].is_null());assert!(row["dpiScale"]["dpis"].as_array().unwrap().is_empty());
   assert_eq!(a.snapshot()["rejectedMessages"],0);
  }
+
+ fn rect_bytes(lw:u64,lh:u64,pw:u64,ph:u64)->Vec<u8>{let mut r=vec![];crate::wire::int(3,lw,&mut r);crate::wire::int(4,lh,&mut r);crate::wire::int(5,pw,&mut r);crate::wire::int(6,ph,&mut r);r}
+ fn screen_with(id:u64,track:i64,ty:Option<u64>,modes:&[(u64,u64,u64,u64)])->Vec<u8>{
+  let mut s=vec![];crate::wire::int(1,id,&mut s);
+  let first=modes.first().copied().unwrap_or((1920,1080,1920,1080));
+  let rect=rect_bytes(first.0,first.1,first.2,first.3);
+  crate::wire::bytes(6,&rect,&mut s);crate::wire::bytes(4,&rect,&mut s);
+  for &(lw,lh,pw,ph) in modes {crate::wire::bytes(3,&rect_bytes(lw,lh,pw,ph),&mut s);}
+  if let Some(ty)=ty{crate::wire::int(5,ty,&mut s);}
+  crate::wire::int(12,track as u64,&mut s);
+  if id==0 {crate::wire::int(7,1,&mut s);}
+  s
+ }
+ fn observe_screens(a:&mut AdvancedControls,rows:&[Vec<u8>],current:u64){let mut p=vec![];for row in rows{crate::wire::bytes(1,row,&mut p);}crate::wire::int(2,current,&mut p);a.observe(&crate::wire::envelope(1,7,&p));}
+ #[test]fn mac_inventory_keeps_only_reported_physical_screens_and_blocks_virtual_super(){
+  let rows=[screen_with(0,0,Some(0),&[(800,1280,1600,2560)]),screen_with(4,-1,Some(1),&[(1920,1080,1920,1080)]),screen_with(7,-1,Some(2),&[(2560,1600,2560,1600)]),screen_with(9,-1,None,&[(1280,720,1280,720)])];
+  let mut mac=AdvancedControls::default();mac.set_mac_target(true);observe_screens(&mut mac,&rows,0);
+  let snap=mac.snapshot();let ids:Vec<u64>=snap["screens"].as_array().unwrap().iter().filter_map(|s|s["id"].as_u64()).collect();
+  assert_eq!(ids,vec![0]);assert_eq!(snap["superScreenActive"],false);assert_eq!(snap["rejectedMessages"],0);
+  assert_eq!(mac.prepare_switch(&json!({"id":4,"confirmed":true})).err(),Some("screen_not_in_inventory"));
+  assert_eq!(mac.prepare_switch(&json!({"id":7,"confirmed":true})).err(),Some("screen_not_in_inventory"));
+  assert_eq!(mac.prepare_switch(&json!({"id":9,"confirmed":true})).err(),Some("screen_not_in_inventory"));
+  let mut win=AdvancedControls::default();observe_screens(&mut win,&rows,0);
+  assert_eq!(win.snapshot()["screens"].as_array().unwrap().len(),4);
+  let mut virtual_current=AdvancedControls::default();virtual_current.set_mac_target(true);
+  let mut p=vec![];for row in &rows{crate::wire::bytes(1,row,&mut p);}crate::wire::int(2,4,&mut p);
+  virtual_current.observe(&crate::wire::envelope(1,7,&p));
+  assert_eq!(virtual_current.snapshot()["rejectedMessages"],1);
+ }
+ #[test]fn mac_switch_uses_reported_screen_id_and_falls_back_to_primary_on_failure(){
+  let rows=[screen_with(0,0,Some(0),&[(800,1280,1600,2560)]),screen_with(7,-1,Some(0),&[(960,540,1920,1080)])];
+  let mut a=AdvancedControls::default();a.set_mac_target(true);observe_screens(&mut a,&rows,0);
+  let(seq,packet)=a.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();
+  assert_eq!(num(blob(&packet,3).unwrap(),1),Some(8));
+  assert_eq!(serde_json::from_slice::<Value>(blob(blob(&packet,3).unwrap(),2).unwrap()).unwrap()["screen_id"],7);
+  a.mark_sent(true);
+  observe_screens(&mut a,&[screen_with(0,-1,Some(0),&[(800,1280,1600,2560)]),screen_with(7,0,Some(0),&[(960,540,1920,1080)])],7);
+  assert_eq!(a.snapshot()["selectedScreen"],7);
+  // A switch that never reports/frames times out and explicitly switches back to primary once.
+  let mut b=AdvancedControls::default();b.set_mac_target(true);observe_screens(&mut b,&rows,0);
+  let(_,_)=b.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();
+  b.mark_sent(true);
+  let before=b.epoch();
+  b.change.as_mut().unwrap().began=Instant::now()-Duration::from_secs(13);
+  b.observe_frame(false,false);
+  let fb=b.fallback_failed_switch().unwrap();
+  assert_eq!(fb.id,0);assert!(fb.epoch>before);assert_eq!(b.active_switch_seq(),Some(fb.seq));
+  assert_eq!(serde_json::from_slice::<Value>(blob(blob(&fb.packet,3).unwrap(),2).unwrap()).unwrap()["screen_id"],0);
+  let snap=b.snapshot();
+  assert_eq!(snap["selectedScreen"],Value::Null);assert_eq!(snap["inputBlocked"],true);assert!(snap["displayError"].is_null());
+  assert_eq!(snap["changeKind"],"switch");assert_eq!(snap["requestedScreen"],0);assert_eq!(snap["displayPending"],true);
+  assert_eq!(snap["screenFallback"]["screenId"],0);assert_eq!(snap["screenFallback"]["requestedScreen"],7);assert_eq!(snap["screenFallback"]["reason"],"screen_switch_report_or_frame_timeout");
+  assert_eq!(b.fallback_failed_switch(),None);
+  b.mark_sent(true);
+  observe_screens(&mut b,&[screen_with(0,0,Some(0),&[(800,1280,1600,2560)]),screen_with(7,-1,Some(0),&[(960,540,1920,1080)])],0);
+  assert_eq!(b.snapshot()["selectedScreen"],0);assert_eq!(b.snapshot()["inputBlocked"],true);
+  b.observe_frame(true,true);
+  let recovered=b.snapshot();assert_eq!(recovered["inputBlocked"],false);assert_eq!(recovered["displayPending"],false);assert_eq!(recovered["changeKind"],"switch");
+  let _=b.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();
+  assert!(b.snapshot()["screenFallback"].is_null());
+  // A send failure is terminal and arms the same explicit fallback once instead of hanging.
+  let mut c=AdvancedControls::default();c.set_mac_target(true);observe_screens(&mut c,&rows,0);
+  let(_,_)=c.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();
+  c.mark_sent(false);
+  let fb=c.fallback_failed_switch().unwrap();assert_eq!(fb.id,0);assert_eq!(c.snapshot()["changeKind"],"switch");assert_eq!(c.snapshot()["inputBlocked"],true);
+  c.mark_sent(false);assert_eq!(c.fallback_failed_switch(),None);assert_eq!(c.snapshot()["displayError"],"display_send_incomplete");
+  let _=seq;
+ }
+ #[test]fn mac_fallback_requires_unique_new_mapping_and_rejects_stale_epoch(){
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  let rows=[screen_with(0,0,Some(0),&[]),screen_with(7,-1,Some(0),&[])];
+  observe_screens(&mut a,&rows,0);
+  a.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();a.mark_sent(false);
+  let fb=a.fallback_failed_switch().unwrap();
+  observe_screens(&mut a,&rows,0);
+  assert!(a.start_switch_send(fb.seq,fb.epoch));a.mark_sent(true);
+  a.observe_frame(true,true);assert!(a.input_blocked());assert!(!a.accepts_media());
+  observe_screens(&mut a,&[rows[0].clone(),screen_with(7,0,Some(0),&[])],0);
+  assert!(!a.accepts_media());
+  observe_screens(&mut a,&rows,0);assert!(a.input_blocked());
+  a.observe_frame(true,true);assert!(!a.input_blocked());
+  observe_screens(&mut a,&[screen_with(0,-1,Some(0),&[]),screen_with(7,0,Some(0),&[])],7);
+  assert!(a.input_blocked());assert_eq!(a.active_id(),None);assert!(a.fallback_failed_switch().is_none());
+  a.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();
+  assert!(!a.start_switch_send(fb.seq,fb.epoch));
+ }
+ #[test]fn mac_bad_inventory_revokes_capture_and_non_switch_selection(){
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  observe_screens(&mut a,&[screen_with(7,0,Some(0),&[])],7);
+  a.capture=Some(7);a.transport_restart();a.observe_frame(true,true);
+  observe_screens(&mut a,&[screen_with(7,0,Some(99),&[])],7);
+  assert!(a.screens.is_empty()&&a.current.is_none()&&a.capture.is_none());
+  assert!(a.active_id().is_none()&&a.input_blocked());
+  let row=screen_with(7,0,Some(0),&[]);
+  observe_screens(&mut a,&[row.clone()],7);
+  a.prepare_switch(&json!({"id":7,"confirmed":true})).unwrap();a.mark_sent(false);
+  assert!(a.fallback_failed_switch().is_none(),"no reported primary");
+  let mut win=AdvancedControls::default();let mut partial=vec![];
+  crate::wire::int(5,1280,&mut partial);crate::wire::int(6,720,&mut partial);
+  let mut row=row;crate::wire::bytes(3,&partial,&mut row);observe_screens(&mut win,&[row],7);
+  assert_eq!(win.screens[0]["resolutions"][0]["width"],1280);
+ }
+ #[test]fn mac_single_screen_keeps_control_and_unknown_switch_is_rejected_without_state_change(){
+  let rows=[screen_with(0,0,Some(0),&[(800,1280,1600,2560)])];
+  let mut a=AdvancedControls::default();a.set_mac_target(true);observe_screens(&mut a,&rows,0);
+  let snap=a.snapshot();assert_eq!(snap["screens"].as_array().unwrap().len(),1);assert_eq!(snap["selectedScreen"],0);assert_eq!(snap["inputBlocked"],false);
+  assert_eq!(a.prepare_switch(&json!({"id":7,"confirmed":true})).err(),Some("screen_not_in_inventory"));
+  assert_eq!(a.snapshot()["selectedScreen"],0);assert_eq!(a.fallback_failed_switch(),None);
+ }
+ #[test]fn mac_published_resolution_tier_uses_only_reported_logical_and_pixel_dimensions(){
+  let rows=[screen_with(0,0,Some(0),&[(800,1280,1600,2560),(640,360,1280,720)]),screen_with(4,-1,Some(1),&[(1920,1080,1920,1080)])];
+  let mut a=AdvancedControls::default();a.set_mac_target(true);observe_screens(&mut a,&rows,0);
+  let tier=a.published_resolution_tier(0,Some(1600),Some(2560),Some(800),Some(1280)).unwrap();
+  assert_eq!((tier["logicalWidth"].as_u64(),tier["logicalHeight"].as_u64(),tier["width"].as_u64(),tier["height"].as_u64()),(Some(800),Some(1280),Some(1600),Some(2560)));
+  assert_eq!(a.published_resolution_tier(0,Some(1600),Some(2560),None,None).err(),Some("resolution_not_published"));
+  assert_eq!(a.published_resolution_tier(0,Some(1600),Some(2560),Some(800),None).err(),Some("resolution_not_published"));
+  assert_eq!(a.published_resolution_tier(0,Some(1600),Some(2560),Some(1024),Some(768)).err(),Some("resolution_not_published"));
+  assert_eq!(a.published_resolution_tier(0,Some(1440),Some(900),Some(720),Some(450)).err(),Some("resolution_not_published"));
+  assert_eq!(a.published_resolution_tier(4,Some(1920),Some(1080),Some(1920),Some(1080)).err(),Some("screen_not_in_inventory"));
+  let mut win=AdvancedControls::default();observe_screens(&mut win,&rows,0);
+  assert_eq!(win.published_resolution_tier(4,Some(1920),Some(1080),Some(1920),Some(1080)).unwrap()["width"],1920);
+  // A tier missing any of the four wire dimensions is never synthesized from another field.
+  let mut row=vec![];crate::wire::int(3,800,&mut row);crate::wire::int(4,1280,&mut row);crate::wire::int(5,1600,&mut row);
+  let geom=rect_bytes(800,1280,1600,2560);let mut s=vec![];crate::wire::int(1,0,&mut s);crate::wire::bytes(6,&geom,&mut s);crate::wire::bytes(4,&geom,&mut s);crate::wire::bytes(3,&row,&mut s);crate::wire::int(5,0,&mut s);crate::wire::int(12,0,&mut s);
+  let mut p=vec![];crate::wire::bytes(1,&s,&mut p);crate::wire::int(2,0,&mut p);
+  let mut miss=AdvancedControls::default();miss.set_mac_target(true);miss.observe(&crate::wire::envelope(1,7,&p));
+  let miss_snap=miss.snapshot();assert_eq!(miss_snap["screens"][0]["resolutions"].as_array().unwrap().len(),0);
+  assert_eq!(miss.published_resolution_tier(0,Some(1600),Some(2560),Some(800),Some(1280)).err(),Some("resolution_not_published"));
+ }
+
 }

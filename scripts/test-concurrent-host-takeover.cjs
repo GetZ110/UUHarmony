@@ -189,6 +189,20 @@ test('UI and session wiring enforce explicit desktop takeover and remove outgoin
   assert.ok(!devices.includes('!this.sharing&&!this.navigating'), 'Devices ready must not block on sharing');
   assert.ok(devices.includes("id('takeoverDeviceControl')"));
   assert.ok(devices.includes("id('disconnectDeviceControl')"));
+  // Mac exposes only confirmed takeover (no whole-device disconnect-all), and revalidates active state.
+  assert.ok(devices.includes('private takeoverTarget(key:string):DeviceCard|undefined'));
+  assert.ok(devices.includes("card.controlState==='active'"));
+  assert.ok(devices.includes('this.requestTakeover(card)'));
+  assert.ok(devices.includes("title:'接管此设备？'"));
+  assert.ok(devices.includes("this.enter(card.key,card.name,'',true)"));
+  assert.ok(devices.includes('private pendingTakeover:TakeoverBinding|undefined'));
+  assert.ok(devices.includes('createTakeoverBinding(this.accountKey(client.activeSlot()),card)'));
+  assert.ok(devices.includes('takeoverBindingMatches(expectedTakeover,expectedAccount,target)'));
+  assert.ok(devices.includes('设备平台、账号或控制参与者已变化，请重新确认接管。'));
+  assert.ok(!devices.includes('if(card?.macProtocol){return undefined;}\n    return card.key===key&&!card.current&&!this.stale&&card.controlState'));
+  assert.ok(sessionClient.includes('if(this.macTarget){') && sessionClient.includes('// 2002 绝不自动 force_join'));
+  assert.ok(sessionClient.includes('Mac 接管未完成（2002）'));
+  assert.ok(sessionClient.includes('await this.joinConfirmed(deviceKey,true,false)'), 'H.264 retry never escalates 2002 to forceJoin');
 
   assert.ok(!assistance.includes('pcHost.blocksOutgoing'));
   assert.ok(assistance.includes('sameAssistDeviceId(this.partnerId,pcHost.view.deviceId)'));

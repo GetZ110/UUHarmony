@@ -20,7 +20,7 @@ import { accounts } from './AccountRegistry';
 import { accountMeta } from './AccountMeta';
 import { setLoginSlot, accountLoginBlocked, reloginActiveBlocked } from './AccountIntent';
 import { AccountGroup, accountDisplayLabel, myAccountDisplayLabel, groupCards, isFolded, toggleFold } from './MultiAccountModel';
-import { DeviceCard, deviceCards, visibleDeviceCards, listIsStale, selectionMatches } from './DeviceListModel';
+import { DeviceCard, TakeoverBinding, createTakeoverBinding, takeoverBindingMatches, deviceCards, visibleDeviceCards, listIsStale, selectionMatches } from './DeviceListModel';
 import { UiColor, UiFont, UiSpace, UiSegmentControl, UiOpacity, UiSecondaryButton, UiNotice, UiPageHeader } from './UiFoundation';
 import { showUiThemeDialog } from './UiThemeDialog';
 import { session } from './SessionClient';
@@ -75,6 +75,7 @@ struct Devices {
   @State private navigating: boolean = false;
   @State private confirming: boolean = false;
   @State private controlDisconnecting:boolean=false;
+  private pendingTakeover:TakeoverBinding|undefined=undefined;
   @State private sessionBlocked:boolean=false;
   @State private sessionClosing:boolean=false;
   private offSession:()=>void=()=>{};
@@ -204,12 +205,13 @@ struct Devices {
     }
   }
   private refresh():void{this.autoRefresh(true);}
-  private async freshTarget(key:string,name:string):Promise<DeviceCard|undefined>{
+  private accountKey(slot:number):string{const view=client.viewSlot(slot);return view.accountIdentity||view.wallpaperAccountKey||'';}
+  private async freshTarget(key:string,name:string,takeover:boolean=false):Promise<DeviceCard|undefined>{
     const run=this.actionEpoch;
-    const confirmed=await client.refreshDevices();
+    const confirmed=takeover?await client.refreshDevices(true,true):await client.refreshDevices();
     if(!this.visible||run!==this.actionEpoch){return undefined;}
     this.view=client.view;this.rebuild();
-    if(!confirmed&&(!this.view.loggedIn||!(this.view.devicesUpdatedAtMs>0))){this.message='暂时无法获取设备，请稍后再试。';return undefined;}
+    if(!confirmed&&(takeover||!this.view.loggedIn||!(this.view.devicesUpdatedAtMs>0))){this.message='暂时无法获取设备，请稍后再试。';return undefined;}
     const target=this.cards.find((card:DeviceCard)=>card.key===key&&card.name===name);
     if(!target||!target.connectable){this.message=target?.presence==='offline'?'设备已离线，未建立连接。':'设备状态已变化，未建立连接。';return undefined;}
     return target;
@@ -266,6 +268,14 @@ struct Devices {
     if(!card||card.key!==key||card.controlState==='idle'||card.controlState==='locally-ended'){return '';}
     return this.stale&&this.refreshBusy?'正在更新设备状态…':this.stale&&this.refreshQueued?'等待更新设备状态…':card.controlLabel;
   }
+  private takeoverTarget(key:string):DeviceCard|undefined {
+    const card=this.selected();
+    if(card?.macProtocol){
+      // Mac 仅提供用户显式确认的 force_join 接管，不提供整机断开全部控制。
+      return card.key===key&&!card.current&&!this.stale&&card.controlState==='active'&&!!card.participantToken?card:undefined;
+    }
+    return this.controlDisconnectTarget(key);
+  }
   private controlDisconnectTarget(key:string):DeviceCard|undefined {
     const card=this.selected();
     if(card?.macProtocol){return undefined;}
@@ -293,8 +303,10 @@ struct Devices {
   private requestTakeover(card:DeviceCard):void{
     if(!this.visible||this.confirming||this.controlDisconnecting||!this.ready(card)||!selectionMatches(this.cards,card.key,card.name)){return;}
     this.confirming=true;
-    const cancel=():void=>{this.confirming=false;};
-    showUiThemeDialog(this.getUIContext(),{title:'接管此设备？',message:card.name+'\n'+card.controlLabel+'\n接管将断开目标设备当前的远程控制，并立即进入远程桌面。',cancel:cancel,buttons:[{tone:'cancel',value:'取消',action:cancel},{tone:'danger',value:'接管设备',action:()=>{this.confirming=false;this.enter(card.key,card.name,'',true);}}]});
+    this.pendingTakeover=createTakeoverBinding(this.accountKey(client.activeSlot()),card);
+    const proof=this.pendingTakeover;const epoch=this.actionEpoch;
+    const cancel=():void=>{this.confirming=false;this.pendingTakeover=undefined;};
+    showUiThemeDialog(this.getUIContext(),{title:'接管此设备？',message:card.name+'\n'+card.controlLabel+'\n接管将断开目标设备当前的远程控制，并立即进入远程桌面。',cancel:cancel,buttons:[{tone:'cancel',value:'取消',action:cancel},{tone:'danger',value:'接管设备',action:()=>{if(this.pendingTakeover!==proof||epoch!==this.actionEpoch||!this.confirming){return;}this.confirming=false;this.enter(card.key,card.name,'',true);}}]});
   }
   @Builder private detailControlStatus(key:string){
     if(this.detailControlText(key)){
@@ -309,18 +321,22 @@ struct Devices {
           }
         }.id('deviceControlStatus').layoutWeight(1).alignItems(HorizontalAlign.Start)
           .accessibilityGroup(true).accessibilityText(this.detailControlText(key))
-        if(this.controlDisconnectTarget(key)){
+        if(this.takeoverTarget(key)||this.controlDisconnectTarget(key)){
           Row({space:8}){
-            Button('接管设备').id('takeoverDeviceControl').accessibilityText('接管设备并进入远程桌面').fontSize(UiFont.caption)
-              .height(44).padding({left:UiSpace.gapSm,right:UiSpace.gapSm})
-              .fontColor(UiColor.primary).backgroundColor(UiColor.primarySoft)
-              .enabled(this.ready(this.controlDisconnectTarget(key)!)&&!this.controlDisconnecting)
-              .onClick(()=>{const card=this.controlDisconnectTarget(key);if(card){this.requestTakeover(card);}})
-            Button(this.controlDisconnecting?'处理中…':'断开控制').id('disconnectDeviceControl').accessibilityText(this.controlDisconnecting?'正在断开控制':'断开该设备的全部控制').fontSize(UiFont.caption)
-              .height(44).padding({left:UiSpace.gapSm,right:UiSpace.gapSm})
-              .fontColor(UiColor.error).backgroundColor(UiColor.errorSoft)
-              .enabled(!this.controlDisconnecting&&!this.confirming&&!session.busy&&!session.isClosing)
-              .onClick(()=>this.requestControlDisconnect(key))
+            if(this.takeoverTarget(key)){
+              Button('接管设备').id('takeoverDeviceControl').accessibilityText('接管设备并进入远程桌面').fontSize(UiFont.caption)
+                .height(44).padding({left:UiSpace.gapSm,right:UiSpace.gapSm})
+                .fontColor(UiColor.primary).backgroundColor(UiColor.primarySoft)
+                .enabled(this.ready(this.takeoverTarget(key)!)&&!this.controlDisconnecting)
+                .onClick(()=>{const card=this.takeoverTarget(key);if(card){this.requestTakeover(card);}})
+            }
+            if(this.controlDisconnectTarget(key)){
+              Button(this.controlDisconnecting?'处理中…':'断开控制').id('disconnectDeviceControl').accessibilityText(this.controlDisconnecting?'正在断开控制':'断开该设备的全部控制').fontSize(UiFont.caption)
+                .height(44).padding({left:UiSpace.gapSm,right:UiSpace.gapSm})
+                .fontColor(UiColor.error).backgroundColor(UiColor.errorSoft)
+                .enabled(!this.controlDisconnecting&&!this.confirming&&!session.busy&&!session.isClosing)
+                .onClick(()=>this.requestControlDisconnect(key))
+            }
           }.alignItems(VerticalAlign.Center)
         }
       }.width('100%').alignItems(VerticalAlign.Center)
@@ -351,20 +367,31 @@ struct Devices {
       this.message = '设备状态已变化，未建立连接。'; return;
     }
     const action=this.actionEpoch,generation=session.generation,slot=client.activeSlot();
+    const expectedAccount=this.accountKey(slot);
+    const expectedTakeover=forceJoin?this.pendingTakeover:undefined;
+    this.pendingTakeover=undefined;
     const current=():boolean=>action===this.actionEpoch&&this.visible&&generation===session.generation&&slot===client.activeSlot()&&!session.busy&&!session.isClosing;
     this.navigating = true;
     this.message = '';
     session.startTiming();
-    const target=await this.freshTarget(key,label);if(action!==this.actionEpoch||!this.visible){return;}if(!target){this.navigating=false;return;}
-    if(target.macProtocol&&initialTool!==''&&initialTool!=='watch'){this.message='Mac 仅支持桌面控制和观看。';this.navigating=false;return;}
+    const target=await this.freshTarget(key,label,forceJoin);if(action!==this.actionEpoch||!this.visible){return;}if(!target){this.navigating=false;return;}
+    if(forceJoin&&(slot!==client.activeSlot()||this.accountKey(slot)!==expectedAccount||!takeoverBindingMatches(expectedTakeover,expectedAccount,target))){
+      this.message='设备平台、账号或控制参与者已变化，请重新确认接管。';this.navigating=false;return;
+    }
+    if(forceJoin&&target.macProtocol&&(initialTool!==''&&initialTool!=='watch'||target.controlState!=='active'||this.stale)){
+      this.message=target.controlState==='active'?'Mac 仅支持桌面接管。':'Mac 控制状态未确认被占用，未发起接管。';
+      this.navigating=false;return;
+    }
+    if(target.macProtocol&&initialTool!==''&&initialTool!=='watch'){this.message='Mac 仅支持桌面控制、观看与能力内的会话安全设置。';this.navigating=false;return;}
     session.markTiming('target');
-    const selected=await session.select(key,label,current);if(action!==this.actionEpoch||!this.visible){return;}
+    const selected=await session.select(key,label,current,expectedTakeover?{macTarget:expectedTakeover.platform==='mac',harmonyHost:expectedTakeover.platform==='harmony'}:undefined,expectedTakeover?.participant);if(action!==this.actionEpoch||!this.visible){return;}
     if (!selected||!current()) {
       this.message = '设备状态已变化，未建立连接。'; this.navigating = false; return;
     }
     this.view = client.view;
     this.rebuild();
-    if (!this.visible || !selectionMatches(this.cards, key, label)) {
+    const verified=this.cards.find((card:DeviceCard)=>card.key===key);
+    if (!this.visible || !selectionMatches(this.cards, key, label) || (forceJoin&&(!verified||!takeoverBindingMatches(expectedTakeover,this.accountKey(slot),verified)))) {
       this.message = '设备状态已变化，未建立连接。'; this.navigating = false; return;
     }
     session.markTiming('route');
@@ -440,7 +467,7 @@ struct Devices {
   private moreIcon(tool:string):Resource{return tool==='files'?$r('app.media.device_files'):tool==='watch'?$r('app.media.device_eye'):$r('app.media.device_grid');}
   private clearNotice():void{if(this.lockNoticeTimer>=0){clearTimeout(this.lockNoticeTimer);this.lockNoticeTimer=-1;}this.message='';}
   private showResult(result:string):void{this.clearNotice();const notice=lockResultNotice(result);if(notice){this.message=notice;const key=this.selectedKey;this.lockNoticeTimer=setTimeout(()=>{if(this.selectedKey===key){this.message='';}this.lockNoticeTimer=-1;},3500);}else{this.message=result;}}
-  private action(card:DeviceCard,tool:string):void{this.clearNotice();if(card.macProtocol&&tool!=='watch'){this.message='Mac 仅支持桌面控制和观看。';return;}if(tool==='terminal'&&card.windowsProtocol){this.openTerminalHub(card);}else if(tool==='port_mapping'){this.openPortMapping(card);}else if(tool==='more'){this.more(card);}else if(tool==='files'){this.openFiles(card);}else if(tool==='watch'){this.connect(card,'watch');}else if(tool==='lock_now'){this.requestDetailSession(card,true);}else if(tool!=='wake'){this.connect(card,tool);}}
+  private action(card:DeviceCard,tool:string):void{this.clearNotice();if(card.macProtocol&&tool!=='watch'){this.message='Mac 仅支持桌面控制、观看与能力内的会话安全设置。';return;}if(tool==='terminal'&&card.windowsProtocol){this.openTerminalHub(card);}else if(tool==='port_mapping'){this.openPortMapping(card);}else if(tool==='more'){this.more(card);}else if(tool==='files'){this.openFiles(card);}else if(tool==='watch'){this.connect(card,'watch');}else if(tool==='lock_now'){this.requestDetailSession(card,true);}else if(tool!=='wake'){this.connect(card,tool);}}
   private async openPortMapping(card:DeviceCard):Promise<void>{
     if(!this.visible||!pcHost.supported||!this.ready(card)||!card.windowsProtocol){return;}
     this.navigating=true;
@@ -712,7 +739,7 @@ struct Devices {
           .accessibilityDescription(deviceWallpapers.label(card.key,client.activeSlot())).width('100%').height('auto').padding(0).backgroundColor(Color.Transparent).enabled(this.ready(card)).onClick(()=>this.connect(card))
         }
         if(card.macProtocol){
-          UiNotice({text:'Mac 支持单屏控制和观看，文件、终端及 Windows 专属工具暂未开放。'})
+          UiNotice({text:'Mac 支持桌面控制、观看、多屏切换、已公布的分辨率档位，以及能力内的隐私屏保与断开自动锁屏（立即锁屏待实测）。文件、终端、重启、关机等暂未开放。'})
         }else{
           this.actionRow(card,$r('app.media.device_files'),'文件传输','','files')
         }

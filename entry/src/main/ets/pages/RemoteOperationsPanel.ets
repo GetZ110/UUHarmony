@@ -1,8 +1,8 @@
 import { DisplayOption, RemoteDisplayControls } from './RemoteDisplayControls';
 import {
   activeScreen, dpiOptions, dpiScaleText, DisplayModeOption, DisplayState, DpiOption,
-  hasDisplayDpiOptions, hasDisplayResolutionOptions, resolutionModeOptions, screenMetaText,
-  ScreenRow, ScreenSize, superScreenActive, superScreenStatus
+  hasDisplayDpiOptions, hasDisplayResolutionOptions, resolutionModeOptions, resolutionTierKey, screenMetaText,
+  macScreenRows, ScreenRow, ScreenSize, superScreenActive, superScreenStatus
 } from './DisplayModel';
 import { UiColor, UiFont, UiOptionRow, UiOpacity, UiPageHeader, UiSpace, UiToggleRow, uiPalette } from './UiFoundation';
 import { RemoteSystemAction } from './RemoteSystemAction';
@@ -96,6 +96,7 @@ export struct RemoteOperationsPanel {
   @State private browsedInputGroup:InputModeGroup|undefined=undefined;
   onOrientation:(value:number)=>void=()=>{};
   @Prop @Watch('securityChanged') securityReady:boolean=false;
+  @Prop lockAllowed:boolean=false;
   @Prop autoLockSupported:boolean=false;
   @Prop autoLockText:string='电脑状态未知';
   @Prop secureStateText:string='电脑锁定状态未知';
@@ -246,7 +247,7 @@ export struct RemoteOperationsPanel {
   }
   private openPrivacy(): void {
     this.privacyChoices = [];
-    this.privacyWallpaperHint = '正在读取电脑的隐私壁纸…';
+    this.privacyWallpaperHint = this.macTarget ? 'Mac 端屏保图片选择待实测后开放。' : '正在读取电脑的隐私壁纸…';
     this.open('privacy');
   }
   private async usePrivacyWallpaper(choice:PrivacyChoice):Promise<void>{
@@ -255,7 +256,7 @@ export struct RemoteOperationsPanel {
     finally{if(revision===this.privacyRevision){this.privacyLoading=false;}}
   }
   aboutToAppear():void {
-    if(this.macTarget&&!['display','external','mouse','hardware','more','net'].includes(this.initialPage)){this.route='ops';return;}
+    if(this.macTarget&&!['display','security','privacy','external','mouse','hardware','more','net'].includes(this.initialPage)){this.route='ops';return;}
     if (this.initialPage === 'privacy') { this.openPrivacy(); }
     else { this.route = this.initialPage; }
   }
@@ -279,16 +280,23 @@ export struct RemoteOperationsPanel {
     if(this.route==='resolution'){return '分辨率';}
     if(this.route==='dpi'){return '缩放';}
     if(this.route==='key_mapping'){return '按键映射';}
-    return this.route==='port_mapping'?'端口映射':this.route==='privacy'?(this.harmonyDesktop?'隐私屏保':'防窥模式与壁纸'):this.route==='display'?'显示':this.route==='security'?'安全':this.route==='external'?'外设':this.route==='more'?'更多':this.route==='shortcuts'?'系统快捷操作':this.route==='power'?'设备控制':this.route==='hardware'?'外接键盘':this.route==='mouse'?'鼠标':this.route==='net'?'网络状态':'操作';
+    return this.route==='port_mapping'?'端口映射':this.route==='privacy'?(this.harmonyDesktop||this.macTarget?'隐私屏保':'防窥模式与壁纸'):this.route==='display'?'显示':this.route==='security'?'安全':this.route==='external'?'外设':this.route==='more'?'更多':this.route==='shortcuts'?'系统快捷操作':this.route==='power'?'设备控制':this.route==='hardware'?'外接键盘':this.route==='mouse'?'鼠标':this.route==='net'?'网络状态':'操作';
   }
   private screenKey(screen:ScreenRow):string {
     const cur=screen.currentResolution;
     const dpi=screen.dpiScale;
-    return screen.id+'|'+(screen.name||'')+'|'+(cur?cur.width+'x'+cur.height:screen.native.width+'x'+screen.native.height)+'|'+(screen.resolutionType??-1)+'|'+(dpi?.currentDpi??-1)+'|'+(dpi?.recommendedDpi??-1)+'|'+(screen.screenType??-1)+'|'+(this.display?.selectedScreen===screen.id?'1':'0');
+    const tiers=this.macTarget?(screen.resolutions||[]).map((size:ScreenSize)=>resolutionTierKey(screen,size)).join(','):'';
+    return resolutionTierKey(screen,cur||screen.native)+'|'+tiers+'|'+(screen.name||'')+'|'+(screen.resolutionType??-1)+'|'+(dpi?.currentDpi??-1)+'|'+(dpi?.recommendedDpi??-1)+'|'+(screen.screenType??-1)+'|'+(this.display?.selectedScreen===screen.id?'1':'0');
+  }
+  private displayRows():ScreenRow[] {
+    const rows=this.display?.screens||[];
+    return this.macTarget?macScreenRows(rows):rows;
   }
   private currentScreenRows():ScreenRow[] {
+    const rows=this.displayRows();
     const screen=activeScreen(this.display);
-    return screen?[screen]:[];
+    if(screen&&rows.some((item:ScreenRow)=>item.id===screen.id)){return [screen];}
+    return this.macTarget&&rows.length===1?[rows[0]]:[];
   }
   private resolutionValue(screen:ScreenRow):string {
     if(screen.resolutionType===2){return '跟随当前显示屏';}
@@ -302,7 +310,7 @@ export struct RemoteOperationsPanel {
     return text.length>0?text:'未报告';
   }
   private resolutionHint(screen:ScreenRow):string {
-    return hasDisplayResolutionOptions(screen)?'':'电脑未报告可切换的分辨率。';
+    return hasDisplayResolutionOptions(screen)?'':(this.macTarget?'电脑未报告可用的分辨率档位，将保持当前分辨率。':'电脑未报告可切换的分辨率。');
   }
   private dpiHint(screen:ScreenRow):string {
     return hasDisplayDpiOptions(screen)?'':'电脑未报告可用的缩放选项。';
@@ -381,11 +389,11 @@ export struct RemoteOperationsPanel {
       key==='securityPrivacy'?this.privacyText:
       key==='saveDesktopThumbnail'?this.thumbnailHint:
       key==='privacyWallpaperRefresh'?(this.privacyLoading?'正在读取…':(this.harmonyDesktop?'读取 UU 的 15 款隐私屏保':'读取 UU 保存的预设和自定义壁纸')):
-      key==='openPrivacy'?(this.privacyCurrent===1?'已关闭':this.privacyCurrent===2?(this.harmonyDesktop?'隐私屏保':'隐私壁纸'):this.privacyCurrent===3?(this.harmonyDesktop?'隐私屏保':'关闭物理屏幕'):'等待电脑状态'):description;
+      key==='openPrivacy'?(this.privacyCurrent===1?'已关闭':this.privacyCurrent===2?((this.harmonyDesktop||this.macTarget)?'隐私屏保':'隐私壁纸'):this.privacyCurrent===3?(this.macTarget?'Mac 不支持关闭物理屏':this.harmonyDesktop?'隐私屏保':'关闭物理屏幕'):'等待电脑状态'):description;
   }
   private privacyLabel(): string {
-    return this.privacyCurrent === 1 ? '已关闭' : this.privacyCurrent === 2 ? (this.harmonyDesktop?'隐私屏保':'隐私壁纸') :
-      this.privacyCurrent === 3 ? (this.harmonyDesktop ? '隐私屏保' : '关闭物理显示器') : '等待电脑状态';
+    return this.privacyCurrent === 1 ? '已关闭' : this.privacyCurrent === 2 ? ((this.harmonyDesktop||this.macTarget)?'隐私屏保':'隐私壁纸') :
+      this.privacyCurrent === 3 ? (this.macTarget?'Mac 不支持关闭物理屏':this.harmonyDesktop ? '隐私屏保' : '关闭物理显示器') : '等待电脑状态';
   }
   private actionTitleColor(key: string): ResourceColor {
     if (this.dangerAction(key)) { return UiColor.error; }
@@ -426,12 +434,12 @@ export struct RemoteOperationsPanel {
       .backgroundColor(this.dangerAction(key) ? UiColor.errorSoft : this.actionSelected(key) ? UiColor.primary : UiColor.neutralSoft)
       .accessibilityText(this.actionTitle(key,title)).accessibilityDescription(this.actionDetail(key,description))
       .accessibilitySelected(this.actionSelected(key))
-      .enabled(key.startsWith('privacyWallpaper_')?this.securityReady&&!this.privacyLoading&&this.privacySupport>0:key==='privacyWallpaperRefresh'?this.securityReady&&!this.privacyLoading:key==='saveDesktopThumbnail'?this.ready&&!this.thumbnailPending:key==='windowsUnlockEnroll'?this.securityReady&&this.unlockAvailable&&!this.unlockBusy:key==='windowsUnlockDelete'||key==='windowsUnlockToggle'?this.securityReady&&!this.unlockBusy:key==='autoLockToggle'?this.securityReady&&this.autoLockSupported:key==='hostMuteToggle'?this.ready:key==='microphoneToggle'?this.micActive||(this.ready&&!this.watch):key==='viewportToggle'?this.ready&&!this.watch:key==='openMonitors'||key==='openFiles'||key==='openClipboard'||key==='openSound'?this.ready:key==='openQuality'?this.ready&&!this.multiMode:key==='lockNow'||key==='rebootNow'||key==='shutdownNow'?this.securityReady&&!this.systemActionPending:key==='openTerminal'?this.ready:key==='shortcutDesktop'||key==='shortcutWindows'?this.inputControlsAllowed():available).onClick(callback)
+      .enabled(key.startsWith('privacyWallpaper_')?this.securityReady&&!this.privacyLoading&&this.privacySupport>0:key==='privacyWallpaperRefresh'?this.securityReady&&!this.privacyLoading:key==='saveDesktopThumbnail'?this.ready&&!this.thumbnailPending:key==='windowsUnlockEnroll'?this.securityReady&&this.unlockAvailable&&!this.unlockBusy:key==='windowsUnlockDelete'||key==='windowsUnlockToggle'?this.securityReady&&!this.unlockBusy:key==='autoLockToggle'?this.securityReady&&this.lockAllowed&&this.autoLockSupported:key==='hostMuteToggle'?this.ready:key==='microphoneToggle'?this.micActive||(this.ready&&!this.watch):key==='viewportToggle'?this.ready&&!this.watch:key==='openMonitors'||key==='openFiles'||key==='openClipboard'||key==='openSound'?this.ready:key==='openQuality'?this.ready&&!this.multiMode:key==='lockNow'||key==='rebootNow'||key==='shutdownNow'?this.securityReady&&this.lockAllowed&&!this.systemActionPending:key==='openTerminal'?this.ready:key==='shortcutDesktop'||key==='shortcutWindows'?this.inputControlsAllowed():available).onClick(callback)
   }
   @Builder
   privacyChoice(title:string,description:string,key:string,mode:number){
     UiOptionRow({ title: title, detail: description, controlId: key, selected: this.privacyCurrent === mode, minHeight: 50,
-      available: this.securityReady&&!this.systemActionPending&&(mode===1?(this.privacySupport>0||this.privacyOwned):mode===2?this.privacySupport>0:this.privacySupport===2),
+      available: this.securityReady&&!this.systemActionPending&&(mode===1?(this.privacySupport>0||this.privacyOwned):mode===2?this.privacySupport>0:(!this.macTarget&&this.privacySupport===2)),
       onSelect: () => this.onPrivacy(mode) })
   }
   @Builder
@@ -608,7 +616,7 @@ export struct RemoteOperationsPanel {
     }
     GridRow({ columns: this.compact ? 2 : 1 }) {
       GridCol() { this.category('显示', $r('sys.symbol.display'), 'openDisplay', 'display') }
-      if(!this.macTarget){GridCol() { this.category('安全', $r('sys.symbol.lock'), 'openSecurity', 'security') }}
+      GridCol() { this.category('安全', $r('sys.symbol.lock'), 'openSecurity', 'security') }
       GridCol() { this.category('外设', $r('sys.symbol.keyboard'), 'openExternal', 'external') }
       GridCol() { this.category('更多', $r('sys.symbol.line_3_horizontal'), 'openMore', 'more') }
     }.width('100%').backgroundColor(UiColor.neutralSoft).borderRadius(UiSpace.buttonRadius)
@@ -673,7 +681,7 @@ export struct RemoteOperationsPanel {
       Text(screen.name||'当前显示器').fontSize(UiFont.body).fontWeight(FontWeight.Medium).fontColor(UiColor.text)
         .width('100%').maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
       this.displayEntry('分辨率',this.resolutionValue(screen),'openResolution','resolution')
-      this.displayEntry('缩放',this.dpiValue(screen),'openDpi','dpi')
+      if(!this.macTarget){this.displayEntry('缩放',this.dpiValue(screen),'openDpi','dpi')}
     }.width('100%').padding(UiSpace.gap).borderRadius(UiSpace.buttonRadius).backgroundColor(UiColor.neutralSoft)
   }
   @Builder
@@ -688,7 +696,7 @@ export struct RemoteOperationsPanel {
     if(this.monitorStatus.length>0){
       Text(this.monitorStatus).id('monitorStatus').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     }
-    ForEach(this.display?.screens||[],(screen:ScreenRow,index:number)=>{
+    ForEach(this.displayRows(),(screen:ScreenRow,index:number)=>{
       Button({type:ButtonType.Normal}){
         Row({space:UiSpace.gapSm}){
           Column({space:3}){
@@ -746,15 +754,15 @@ export struct RemoteOperationsPanel {
   }
   @Builder
   resolutionPage(){
-    Text('切换分辨率会真实改变电脑物理屏幕；切回原分辨率后 Windows 缩放（DPI）可能不会自动恢复。')
+    Text(this.macTarget?'仅显示电脑实际公布的分辨率档位；切换失败或未公布档位时保持原分辨率。':'切换分辨率会真实改变电脑物理屏幕；切回原分辨率后 Windows 缩放（DPI）可能不会自动恢复。')
       .fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     if(this.displayModeStatus.length>0){
       Text(this.displayModeStatus).id('displayModeStatus').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     }
     ForEach(this.currentScreenRows(),(screen:ScreenRow)=>{
-      ForEach(resolutionModeOptions(screen,this.localViewport),(option:DisplayModeOption)=>{
+      ForEach(resolutionModeOptions(screen,this.localViewport,this.macTarget),(option:DisplayModeOption)=>{
         this.resolutionRow(screen,option)
-      },(option:DisplayModeOption)=>screen.id+'|'+option.key+'|'+option.resolutionType+'|'+option.selected+'|'+(option.width||0)+'x'+(option.height||0)+'|'+(option.supported?'1':'0'))
+      },(option:DisplayModeOption)=>screen.id+'|'+option.key+'|'+option.resolutionType+'|'+option.selected+'|'+(option.width||0)+'x'+(option.height||0)+'|'+(option.logicalWidth||0)+'x'+(option.logicalHeight||0)+'|'+(option.supported?'1':'0'))
       if(!hasDisplayResolutionOptions(screen)){
         Text(this.resolutionHint(screen)).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
       }
@@ -792,11 +800,11 @@ export struct RemoteOperationsPanel {
       Text(this.quality===6?'已选择自定义码率，返回后可切换预设。':this.quality===5?'当前为自动，滑杆起点为 20 Mbps。调整后切换为自定义。':'当前使用预设，调整后切换为自定义。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     }
     if(this.route==='display'){
+      this.displayList()
+      ForEach(this.currentScreenRows(),(screen:ScreenRow)=>{
+        this.currentScreenCard(screen)
+      },(screen:ScreenRow)=>this.screenKey(screen))
       if(!this.macTarget){
-        this.displayList()
-        ForEach(this.currentScreenRows(),(screen:ScreenRow)=>{
-          this.currentScreenCard(screen)
-        },(screen:ScreenRow)=>this.screenKey(screen))
         this.superScreenSection()
       }
       Divider().color(UiColor.divider).strokeWidth(1)
@@ -843,7 +851,7 @@ export struct RemoteOperationsPanel {
           }
         }
       }
-      Text((this.macTarget?'Mac · 单屏模式 · ':'')+this.actualVideo).id('actualVideoSummary').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+      Text((this.macTarget?'Mac 桌面 · ':'')+this.actualVideo).id('actualVideoSummary').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
       if(!this.macTarget){
         RemoteDisplayControls({ quality: this.quality, bitrateMbps: this.bitrateMbps, fps: this.fps,
           maxFps: this.maxFps, available: this.ready && !this.multiMode,
@@ -881,38 +889,43 @@ export struct RemoteOperationsPanel {
         .borderRadius(UiSpace.controlRadius).backgroundColor(UiColor.neutralSoft).onClick(() => this.openPrivacy())
       this.section('被控电脑')
       Text(this.secureStateText).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
-      this.action('远程结束后锁屏',this.autoLockText,'autoLockToggle',this.securityReady&&this.autoLockSupported,this.onLock)
-      this.action('被控端静音',this.hostMuted?'本地选择：开启':'本地选择：关闭','hostMuteToggle',this.ready,this.onMute)
-      this.section('自动解锁被控端')
-      Text(this.unlockHint).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
-      if(this.unlockEditing){
-        Text('仅用于这台电脑的 Windows 账户密码，不支持 PIN。密码保存在本机系统安全存储。保存后仍需单独开启。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
-        TextInput({text:this.unlockPassword,placeholder:'Windows 账户密码'}).id('windowsUnlockPassword').accessibilityText('Windows 账户密码').fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).borderRadius(UiSpace.controlRadius).backgroundColor(UiColor.neutralSoft).border({width:1,color:UiColor.divider}).type(InputType.Password).showPasswordIcon(false).maxLength(1024).onChange((value:string)=>{this.unlockPassword=value;})
-        Row({space:UiSpace.gapSm}){
-          Button('取消',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('windowsUnlockCancel').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).layoutWeight(1).onClick(()=>{this.unlockPassword='';this.unlockEditing=false;})
-          Button('安全保存',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('windowsUnlockSave').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).layoutWeight(1).enabled(this.securityReady&&!this.unlockBusy&&this.unlockPassword.length>0).onClick(()=>{const password=this.unlockPassword;this.unlockPassword='';this.unlockEditing=false;this.onUnlock('enroll',password);})
-        }.width('100%')
-      }else{
-        this.action(this.unlockReenrollmentRequired?'为当前电脑重新设置密码':this.unlockEnrolled?'更新 Windows 账户密码':'设置 Windows 账户密码','仅对当前本人电脑生效','windowsUnlockEnroll',this.securityReady&&this.unlockAvailable&&!this.unlockBusy,()=>{this.unlockPassword='';this.unlockEditing=true;})
-      }
-      if(this.unlockEnrolled){
-        if(!this.unlockReenrollmentRequired||this.unlockEnabled){
-        this.action(this.unlockEnabled?'关闭自动解锁':'开启自动解锁',this.unlockReenrollmentRequired?'仅关闭已保存的本地设置，不会提交密码':this.unlockEnabled?'已保存本地设置；每次连接仍须验证设备身份':'需要你明确开启后才会自动使用','windowsUnlockToggle',this.securityReady&&!this.unlockBusy,()=>this.onUnlock(this.unlockEnabled?'disable':'enable',''))
+      this.action('远程结束后锁屏',this.autoLockText,'autoLockToggle',this.securityReady&&this.lockAllowed&&this.autoLockSupported,this.onLock)
+      if(!this.macTarget){this.action('被控端静音',this.hostMuted?'本地选择：开启':'本地选择：关闭','hostMuteToggle',this.ready,this.onMute)}
+      if(!this.macTarget){
+        this.section('自动解锁被控端')
+        Text(this.unlockHint).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+        if(this.unlockEditing){
+          Text('仅用于这台电脑的 Windows 账户密码，不支持 PIN。密码保存在本机系统安全存储。保存后仍需单独开启。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+          TextInput({text:this.unlockPassword,placeholder:'Windows 账户密码'}).id('windowsUnlockPassword').accessibilityText('Windows 账户密码').fontColor(UiColor.text).placeholderColor(UiColor.secondary).caretColor(UiColor.primary).borderRadius(UiSpace.controlRadius).backgroundColor(UiColor.neutralSoft).border({width:1,color:UiColor.divider}).type(InputType.Password).showPasswordIcon(false).maxLength(1024).onChange((value:string)=>{this.unlockPassword=value;})
+          Row({space:UiSpace.gapSm}){
+            Button('取消',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('windowsUnlockCancel').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).layoutWeight(1).onClick(()=>{this.unlockPassword='';this.unlockEditing=false;})
+            Button('安全保存',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('windowsUnlockSave').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).layoutWeight(1).enabled(this.securityReady&&!this.unlockBusy&&this.unlockPassword.length>0).onClick(()=>{const password=this.unlockPassword;this.unlockPassword='';this.unlockEditing=false;this.onUnlock('enroll',password);})
+          }.width('100%')
+        }else{
+          this.action(this.unlockReenrollmentRequired?'为当前电脑重新设置密码':this.unlockEnrolled?'更新 Windows 账户密码':'设置 Windows 账户密码','仅对当前本人电脑生效','windowsUnlockEnroll',this.securityReady&&this.unlockAvailable&&!this.unlockBusy,()=>{this.unlockPassword='';this.unlockEditing=true;})
         }
-        this.action('删除已保存的密码','同时关闭这台电脑的自动解锁','windowsUnlockDelete',this.securityReady&&!this.unlockBusy,()=>{this.unlockPassword='';this.unlockEditing=false;this.onUnlock('delete','');})
+        if(this.unlockEnrolled){
+          if(!this.unlockReenrollmentRequired||this.unlockEnabled){
+          this.action(this.unlockEnabled?'关闭自动解锁':'开启自动解锁',this.unlockReenrollmentRequired?'仅关闭已保存的本地设置，不会提交密码':this.unlockEnabled?'已保存本地设置；每次连接仍须验证设备身份':'需要你明确开启后才会自动使用','windowsUnlockToggle',this.securityReady&&!this.unlockBusy,()=>this.onUnlock(this.unlockEnabled?'disable':'enable',''))
+          }
+          this.action('删除已保存的密码','同时关闭这台电脑的自动解锁','windowsUnlockDelete',this.securityReady&&!this.unlockBusy,()=>{this.unlockPassword='';this.unlockEditing=false;this.onUnlock('delete','');})
+        }
       }
     }
     if(this.route==='privacy'){
       Text(this.privacyText).id('privacyCurrentState').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
       this.section('防窥模式')
       this.privacyChoice('关闭防窥','恢复电脑屏幕正常显示','privacyOff',1)
-      if (this.harmonyDesktop) {
-        this.privacyChoice('开启隐私屏保','默认纯黑，断开后撤下，下次连接自动开启','privacyPicture',2)
+      if (this.harmonyDesktop || this.macTarget) {
+        this.privacyChoice('开启隐私屏保',this.macTarget?'遮挡本机屏幕内容；Mac 不支持关闭物理屏幕':'默认纯黑，断开后撤下，下次连接自动开启','privacyPicture',2)
       } else {
         this.privacyChoice('开启隐私壁纸','电脑物理屏幕显示隐私壁纸','privacyPicture',2)
         this.privacyChoice('关闭物理屏幕','远程画面继续显示','privacyScreenOff',3)
       }
-      if (this.harmonyDesktop || this.privacyCurrent === 2) {
+      if (this.macTarget) {
+        Text('Mac 仅开放隐私屏保档；屏保图片选择待实测后开放。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+      }
+      if (this.harmonyDesktop || (this.privacyCurrent === 2 && !this.macTarget)) {
         this.section(this.harmonyDesktop?'隐私屏保预设':'电脑的隐私壁纸')
         Text(this.privacyWallpaperHint).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
           .onAppear(() => { this.loadPrivacyWallpapers(); })
@@ -981,8 +994,8 @@ export struct RemoteOperationsPanel {
       this.action('网络状态','','openNetwork',true,()=>this.open('net'))
       this.section('设备与会话')
       this.action('保存桌面封面',this.thumbnailHint,'saveDesktopThumbnail',this.ready&&!this.thumbnailPending,this.onThumbnail)
+      this.action('设备控制','','openPower',true,()=>this.open('power'))
       if(!this.macTarget){
-        this.action('设备控制','','openPower',true,()=>this.open('power'))
         if(this.deviceKey.length&&this.deviceKey!=='assistance'){
           this.action('快速启动','','openPinnedApps',this.ready,()=>this.openApps())
         }
@@ -998,9 +1011,14 @@ export struct RemoteOperationsPanel {
     }
     if(this.route==='power'){
       this.section(this.desktopName)
-      this.action('立即锁屏','需要在电脑端解锁','lockNow',this.securityReady&&!this.systemActionPending,()=>this.onSystemAction('lock_now'))
-      this.action('重新启动','将中断会话','rebootNow',this.securityReady&&!this.systemActionPending,()=>this.onSystemAction('reboot'))
-      this.action('关机','将中断会话','shutdownNow',this.securityReady&&!this.systemActionPending,()=>this.onSystemAction('shutdown'))
+      if(this.macTarget){
+        Text('Mac 被控端仅开放立即锁屏；重新启动与关机继续禁用。指令 10 的执行结果待 Mac 实测。').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+        this.action('立即锁屏','待 Mac 实测 · 需要在电脑端解锁','lockNow',this.securityReady&&this.lockAllowed&&!this.systemActionPending,()=>this.onSystemAction('lock_now'))
+      }else{
+        this.action('立即锁屏','需要在电脑端解锁','lockNow',this.securityReady&&this.lockAllowed&&!this.systemActionPending,()=>this.onSystemAction('lock_now'))
+        this.action('重新启动','将中断会话','rebootNow',this.securityReady&&this.lockAllowed&&!this.systemActionPending,()=>this.onSystemAction('reboot'))
+        this.action('关机','将中断会话','shutdownNow',this.securityReady&&this.lockAllowed&&!this.systemActionPending,()=>this.onSystemAction('shutdown'))
+      }
       Text(this.systemActionText).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     }
     if(this.route==='shortcuts'){

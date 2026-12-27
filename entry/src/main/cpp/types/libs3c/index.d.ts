@@ -1,6 +1,7 @@
 export const invoke: (input: string, expectRegisteredIdentity?: boolean, accountSlot?: number) => Promise<string>;
 export const wsCall: (input: string) => Promise<string>;
 export const revokeClipboard: (roomGeneration: number, revision: number) => boolean;
+export const cancelSettings: (roomGeneration: number, revision: number) => boolean;
 export const cursorState: (sinceRev: number) => string | null;
 
 export interface VideoStageResult {

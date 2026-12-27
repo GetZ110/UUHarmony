@@ -46,6 +46,7 @@ mod signal;
     pub fn unlock_send(_:u64,_:&[u8])->serde_json::Value { serde_json::json!({"sent":false,"error":"no_active_peer"}) }
 }
 mod session;
+#[cfg(any(test,target_env="ohos"))] mod setting_wait;
 mod device_removal;
 mod sms_login;
 // S3c adds only confirmed room join and signaling; no device mutation or host service.

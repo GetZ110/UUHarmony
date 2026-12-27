@@ -1,6 +1,14 @@
-# 连接自有 Mac 桌面
+# 连接 Mac 桌面
 
-本阶段支持同账号、在线、非本机的 Mac 单屏桌面控制和观看。设备详情与会话内均不提供文件、终端、端口映射、快速启动、自动解锁、锁屏、电源、防窥、超级屏或多屏控制。暂不支持协助码连接 Mac、强制接管和远端显示模式调整。
+支持同账号、在线、非本机 Mac 的桌面控制和观看。也可以通过验证码模式协助他人操作 Mac。以下功能仍需真机验收。
+
+- **强制接管**。遇到 2002 提示时回到设备详情，确认接管。发送 `force_join=true` 前再次刷新列表，核对账号、设备、名称、平台和参与者。Mac 不提供整机断开全部控制。
+- **协助码**。仅接受服务端明确返回的数字平台 `1`（Windows）或 `4`（macOS）。退出时只清理协助响应核实的本机唯一参与者，避免影响同房间的其他连接。
+- **物理多屏**。只列出 Mac 上报的物理屏。切换失败时只尝试回退到唯一的主屏一次，回退失败允许手动重选。收到新映射和新画面后恢复输入。
+- **分辨率**。只发送当前屏幕公布的逻辑宽高与像素宽高组合，以及对应的屏幕 ID。协议字段为 4、5、6、16、17。
+- **隐私与锁屏**。按能力提供隐私屏保（`privacy_type=2`）。自有设备操作会话可按能力设置断开自动锁屏（指令 `19`），也可在「更多 → 设备控制」确认后释放输入并发送立即锁屏（指令 `10`）。协议不确认实际执行结果，请在 Mac 上核实。设备详情不提供独立锁屏。
+
+关闭物理屏仅限 Windows。Mac 暂不支持隐私壁纸、超级屏、虚拟屏、文件、终端、端口映射、快速启动、自动解锁、被控端静音、重启、关机、独立刷新率或 DPI 调节。剪贴板限 30 KiB 以内的纯文本。
 
 ## 真机验收清单
 
@@ -14,6 +22,9 @@
 6. 断开后改连 Windows 和 HarmonyOS 电脑，复核键盘、剪贴板、4K、原窗口模式、原工具权限和移动端列表布局。若无画面，区分控制通道未打开、未收到视频和收到视频但无首帧。
 7. 慢网退出并快速重连同一台 Mac，检查清理提示和 2002 错误。远端未能确认唯一参与者时，不清除其他会话。手机切后台断线后，只有原平台能直接恢复。
 8. 连续短按后立即长拖，再断网检查释放。关闭独立键盘后检查 Cmd 状态。剪贴板发送中途切换观看或关闭同步，确认未提交的文本不会再发出，恢复后同步开关保留用户选择。已交给传输层的数据无法撤回。
+9. 混接 Retina 和普通屏，反复切屏、热拔插并切换已公布档位。核对逻辑尺寸、像素尺寸、光标热点和回退时机。确认没有虚拟屏或未公布档位可选。
+10. 验证码协助 Mac 后退出，确认没有残留或误清其他参与者。自有 Mac 接管前切换账号或参与者，确认旧的接管请求失效。
+11. 开启隐私屏保后查看 Mac 本地画面，用 `Control+Option+P` 退出。确认没有关闭物理屏与壁纸选项。断开时核对自动锁屏，在会话中单独试立即锁屏。检查能力缺失、指令 10 或 19 拒收时的提示，确认不阻塞退出或重连。
 
 ## 协议依据与边界
 
@@ -36,7 +47,7 @@
 | 同上 | `AuthClient.ets`、`SessionClient.ets`、`RemoteDesktop.ets`、`RemoteConnectionModel.ets`、`RemoteOperationsPanel.ets`、`RemoteToolsRail.ets` 处理会话生命周期与工具隔离。 |
 | 同上 | `RemotePreferences.ets`、`KeyboardShortcutModel.ts`、`HardwareInputModel.ts`、`RemoteKeyboardKeys.ts`、`RemoteKeyboardDock.ets`、`PcKeyboardWindow.ets` 适配键位及快捷键。`RemoteCursorModel.ts` 处理光标。`AdvancedClient.ets`、`AdvancedPanel.ets` 处理剪贴板。 |
 | `entry/src/main/ets/pc/` | `PcKeyboardWindows.ets` 给独立键盘窗口传递目标平台。 |
-| `entry/src/main/cpp/` | `napi_init.cpp` 与 `types/libs3c/index.d.ts` 提供剪贴板同步撤销入口。 |
-| `rust/src/` | `devices.rs`、`session.rs` 校验设备和房间。`peer.rs` 绑定平台、限制工具、调度心跳。`input.rs`、`cursor_shape.rs`、`clipboard.rs`、`clipboard_rich.rs` 处理输入、光标与剪贴板。 |
-| `scripts/` | `test-device-list.cjs`、`test-remote-recovery.cjs`、`test-keyboard-dock.cjs`、`test-hardware-input.cjs`、`test-cursor-shape.cjs`、`test-paste-proxy.cjs` 覆盖入口、释放、键盘、光标和剪贴板。 |
+| `entry/src/main/cpp/` | `napi_init.cpp` 与 `types/libs3c/index.d.ts` 支持撤销剪贴板同步和取消设置请求，按数组长度注册 NAPI 属性，确保导出 `cursorState`。 |
+| `rust/src/` | `devices.rs`、`session.rs` 校验设备和房间。`peer.rs` 绑定平台、限制工具、调度心跳。`input.rs`、`cursor_shape.rs`、`clipboard.rs`、`clipboard_rich.rs` 处理输入、光标与剪贴板。`center.rs`、`advanced_controls.rs`、`setting_wait.rs` 处理安全能力、显示档位和等待取消。 |
+| `scripts/` | `test-device-list.cjs`、`test-remote-recovery.cjs`、`test-keyboard-dock.cjs`、`test-hardware-input.cjs`、`test-cursor-shape.cjs`、`test-paste-proxy.cjs` 覆盖入口、释放、键盘、光标和剪贴板。`test-display-model.cjs`、`test-macos-privacy-lock.cjs` 覆盖多屏、分辨率、隐私与锁屏。 |
 | `docs/` | `MACOS-CONTROLLED.md` 记录依据与验收方法。 |

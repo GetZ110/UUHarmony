@@ -35,7 +35,7 @@ import { DesktopPlatform, MobileDesktopReturn, offerAvcRetry } from './RemoteCon
 import { RemoteToolsRail } from './RemoteToolsRail';
 import { adjacentScreen, toolbarScreenLabel } from './RemoteToolbarModel';
 import { PcTitleLayout, pcTitleLayout } from './PcTitleLayout';
-import { ScreenRow, displayStatus, ScreenSize, DisplayModeOption, DpiOption, evaluateFollowLocalDisplay, DisplayModeRequestPayload, superScreenPending, superScreenStatus, superScreenActive } from './DisplayModel';
+import { ScreenRow, DisplayState, displayStatus, displayErrorText, ScreenSize, DisplayModeOption, DpiOption, evaluateFollowLocalDisplay, DisplayModeRequestPayload, superScreenPending, superScreenStatus, superScreenActive, isPhysicalScreen, macScreenRows } from './DisplayModel';
 import { WindowSnapshot } from './WindowPolicy';
 import { session, WindowsUnlockReply } from './SessionClient';
 import { MobileInput, RemoteInput } from './MobileInput';
@@ -93,6 +93,7 @@ struct RemoteDesktop {
   @State private thumbnailHint:string='设备封面会随已连接画面自动更新。';
   @State private systemActionPending:boolean=false;
   @State private systemActionText:string='需要当前授权会话；Windows 实际执行兼容性尚待验证。';
+  @State private autoLockError:string='';
   @State private advancedOpen:boolean=false;
   @State private fileBrowsing:boolean=false;
   @State private advancedInitial:number=0;
@@ -234,6 +235,7 @@ struct RemoteDesktop {
   @State private monitorRequestError:string='';
   @State private displayModeBusy:boolean=false;
   @State private displayModeStatus:string='';
+  private displayModeSeq:number=0;
   @State private superScreenBusy:boolean=false;
   @State private superScreenText:string='';
   private superScreenFollow:SuperScreenFollow|undefined=undefined;
@@ -488,7 +490,7 @@ struct RemoteDesktop {
     this.visible=true;this.orientationChoice=windowPolicy.getRemoteOrientation();this.desktopName=session.deviceName||'远程桌面';windowPolicy.applyRemote(true).then(()=>{if(!this.exitPending){this.updateInsets();}});if(pcHost.supported){session.setForeground(true,false);}this.advanced.setForeground(true);this.syncAutoClipboard();
     try{this.previousKeyboardAvoid=this.getUIContext().getKeyboardAvoidMode();this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.NONE);}catch(_){}
     this.releaseWindow=windowPolicy.observe((value:WindowSnapshot)=>{const wasFull=this.remoteFullscreen;this.safeLeft=value.insets.left;this.safeRight=value.insets.right;this.safeTop=value.insets.top;this.safeBottom=value.insets.bottom;this.imeHeight=value.keyboardHeight;this.remoteFullscreen=value.fullscreen;if(pcHost.supported&&value.fullscreen&&!wasFull){this.railFolded=true;}if(pcHost.supported&&!value.fullscreen&&wasFull){windowPolicy.beginScopedRemoteTitle((active:boolean,right:number)=>{this.mergedPcTitle=active;this.titleButtonInset=right;});}this.updateVideoInsets();this.scheduleInitialCanvasFocus();});
-    center.connect((r:SettingRequest)=>session.setting(r));center.observe((v:ControlView)=>{if(this.exitPending){return;}if(v.sessionReset!==this.centerView.sessionReset){this.advanced.disconnect();this.advancedOpen=false;const remembered=this.preferences?.loadVideoQuality()||[5,0];this.qa=remembered[0];this.bitrateMbps=remembered[1];if(this.qa===6&&this.bitrateMbps>0){center.apply({kind:'quality',value:6,customBps:this.bitrateMbps*1000000},'恢复自定义 '+this.bitrateMbps+' Mbps');}else if(this.qa!==5){center.apply({kind:'quality',value:this.qa},'恢复画质');}this.requestedFps=0;this.requestedResolution='remote';this.requestedLock=false;this.requestedMute=false;this.centerOpen=false;this.monitorRequestError='';}this.centerView=snapshotView(v);this.restoreReconnectState();this.refreshWindowsUnlock();this.restoreRememberedPrivacy();});
+    center.connect((r:SettingRequest)=>session.setting(r));center.observe((v:ControlView)=>{if(this.exitPending){return;}if(v.sessionReset!==this.centerView.sessionReset){this.advanced.disconnect();this.advancedOpen=false;const remembered=this.preferences?.loadVideoQuality()||[5,0];this.qa=remembered[0];this.bitrateMbps=remembered[1];if(this.qa===6&&this.bitrateMbps>0){center.apply({kind:'quality',value:6,customBps:this.bitrateMbps*1000000},'恢复自定义 '+this.bitrateMbps+' Mbps');}else if(this.qa!==5){center.apply({kind:'quality',value:this.qa},'恢复画质');}this.requestedFps=0;this.requestedResolution='remote';this.requestedLock=false;this.requestedMute=false;this.autoLockError='';this.displayModeSeq=0;this.displayModeStatus='';this.centerOpen=false;this.monitorRequestError='';}this.centerView=snapshotView(v);this.observeDisplayMode(this.centerView.display);this.restoreReconnectState();this.refreshWindowsUnlock();this.restoreRememberedPrivacy();});
     center.capabilities(videoCapabilities());
     this.observeViewerDisplay();
     this.offInputReset=session.observeInputReset(()=>this.clearLocal());
@@ -1115,12 +1117,17 @@ struct RemoteDesktop {
     this.terminalStatus='终端输入已暂停，已尝试分离连接；返回画面需明确选择。';
     if(reveal){this.terminalOpen=false;}this.terminalDraft='';this.terminalOutput='';this.terminalPhase='closed';this.terminalBusy=false;this.syncInputGate();
   }
-  private securityReady():boolean{return !session.macTarget&&this.visible&&session.busy&&session.controlOpen&&session.controlEcho&&!session.isClosing&&session.windowFocused;}
+  private securityReady():boolean{return this.visible&&session.busy&&session.controlOpen&&session.controlEcho&&!session.isClosing&&session.windowFocused;}
   private requestPrivacy(mode:number):void{
-    if(!this.securityReady()||this.systemActionPending||this.exitPending||this.exitConfirming||(mode===3&&this.centerView.privacySupport!==2)||(mode===2&&this.centerView.privacySupport<1)){return;}
+    if(!this.securityReady()||this.systemActionPending||this.exitPending||this.exitConfirming){return;}
+    if(session.macTarget&&mode===3){return;}
+    if(mode===1&&this.centerView.privacySupport<1&&!this.centerView.privacyOwned){return;}
+    if(mode===3&&this.centerView.privacySupport!==2){return;}
+    if(mode===2&&this.centerView.privacySupport<1){return;}
     const key=session.selected;const generation=session.generation;this.systemActionPending=true;this.safeReset();const cancel=()=>{this.systemActionPending=false;};
-    const mask=session.harmonyDesktop;
-    this.showDialog({title:mode===1?'关闭防窥？':mask?'开启隐私屏保？':mode===2?'开启隐私壁纸？':'关闭电脑物理屏幕？',message:this.desktopName+'\n'+(mask?(mode===1?'撤下隐私屏保，电脑下次连接也不再自动开启。':'电脑将显示隐私屏保，本机按 Ctrl + Alt + Shift + Esc 退出。断开时撤下，下次连接自动开启。'):mode===1?'恢复电脑屏幕正常显示。':mode===2?'远程画面继续显示，电脑本地屏幕将显示所选隐私壁纸。':'电脑本地屏幕将关闭，断开后由被控端负责恢复。若远程画面中断，请改选“隐私壁纸”。'),cancel:cancel,buttons:[{tone:'cancel',value:'取消',action:cancel},{tone:'primary',value:'确认',action:async()=>{
+    const screensaver=session.harmonyDesktop||session.macTarget;
+    const exitHint=session.macTarget?'Control + Option + P':'Ctrl + Alt + Shift + Esc';
+    this.showDialog({title:mode===1?'关闭防窥？':screensaver?'开启隐私屏保？':mode===2?'开启隐私壁纸？':'关闭电脑物理屏幕？',message:this.desktopName+'\n'+(screensaver?(mode===1?'撤下隐私屏保，电脑下次连接也不再自动开启。':'电脑将显示隐私屏保，本机按 '+exitHint+' 退出。断开时撤下，下次连接自动开启。'):mode===1?'恢复电脑屏幕正常显示。':mode===2?'远程画面继续显示，电脑本地屏幕将显示所选隐私壁纸。':'电脑本地屏幕将关闭，断开后由被控端负责恢复。若远程画面中断，请改选“隐私壁纸”。'),cancel:cancel,buttons:[{tone:'cancel',value:'取消',action:cancel},{tone:'primary',value:'确认',action:async()=>{
       if(this.securityReady()&&!this.exitPending&&session.selected===key&&session.generation===generation&&session.windowFocused){
         await this.applyPrivacy(mode,key,generation,true);
       }
@@ -1130,7 +1137,7 @@ struct RemoteDesktop {
   private async applyPrivacy(mode:number,key:string,generation:number,manual:boolean):Promise<void>{
     const requestId=++this.privacyRequestId;
     this.privacySending=true;
-    const sent=await center.apply({kind:'privacy',value:mode,confirmed:true},mode===1?'关闭':session.harmonyDesktop?'隐私屏保':mode===2?'隐私壁纸':'关闭物理屏幕');
+    const sent=await center.apply({kind:'privacy',value:mode,confirmed:true},mode===1?'关闭':(session.harmonyDesktop||session.macTarget)?'隐私屏保':mode===2?'隐私壁纸':'关闭物理屏幕');
     if(requestId===this.privacyRequestId){this.privacySending=false;}
     if(requestId!==this.privacyRequestId||session.selected!==key||session.generation!==generation||session.isClosing){return;}
     if(!sent){this.privacyRecall=manual?'请求未发送，记忆未更改':'恢复请求未发送';return;}
@@ -1142,7 +1149,7 @@ struct RemoteDesktop {
       this.privacyRecall='正在保存防窥选择';
       this.preferences?.saveDevicePrivacy(key,mode===1?0:mode).then((saved:boolean)=>{
         if(requestId!==this.privacyRequestId||session.selected!==key||session.generation!==generation){return;}
-        this.privacyRecall=!saved?'本机保存失败':mode===1?'已清除记忆':mode===3?'已记住关闭物理屏幕':'已记住隐私壁纸';
+        this.privacyRecall=!saved?'本机保存失败':mode===1?'已清除记忆':mode===3?'已记住关闭物理屏幕':(session.harmonyDesktop||session.macTarget)?'已记住隐私屏保':'已记住隐私壁纸';
       }).catch(()=>{});
     }else{this.privacyRecall='已请求恢复，等待电脑确认';}
     if(mode!==3){return;}
@@ -1163,10 +1170,11 @@ struct RemoteDesktop {
     if(this.privacyReadGeneration!==generation){
       this.privacyReadGeneration=generation;this.privacyReadAt=now;this.privacyRetryAt=0;this.privacyRetryUsed=false;
       this.privacyRemembered=this.preferences.loadDevicePrivacy(key);
-      this.privacyRecall=this.privacyRemembered===3?'上次选择关闭物理屏幕':this.privacyRemembered===2?'上次选择隐私壁纸':'本机没有防窥记忆';
+      this.privacyRecall=this.privacyRemembered===3?(session.macTarget?'本机记忆的关闭物理屏幕不适用于 Mac':'上次选择关闭物理屏幕'):this.privacyRemembered===2?((session.harmonyDesktop||session.macTarget)?'上次选择隐私屏保':'上次选择隐私壁纸'):'本机没有防窥记忆';
     }
     const mode=this.privacyRemembered;
     if(mode!==2&&mode!==3){return;}
+    if(session.macTarget&&mode===3){return;}
     if(this.privacyRestoreGeneration===generation){
       if(!this.privacyRetryAt||this.privacySending){return;}
       if(this.centerView.privacyCurrent===mode){this.privacyRetryAt=0;this.privacyRecall='电脑已确认恢复';return;}
@@ -1183,16 +1191,21 @@ struct RemoteDesktop {
     this.applyPrivacy(mode,key,generation,false).catch(()=>{});
   }
   private privacyStatus():string{
-    const mode=this.centerView.privacyCurrent;return (this.centerView.privacyErrorCode?'防窥切换失败（错误码 '+this.centerView.privacyErrorCode+'）；':this.centerView.privacyError?'防窥切换失败；':'')+(mode===1?'防窥已关闭':mode===2?(session.harmonyDesktop?'隐私屏保已开启':'隐私壁纸已开启'):mode===3?(session.harmonyDesktop?'隐私屏保已开启':'物理屏幕已关闭'):'正在读取防窥状态')+(this.privacyRecall?' · '+this.privacyRecall:'');
+    const screensaver=session.harmonyDesktop||session.macTarget;
+    const mode=this.centerView.privacyCurrent;return (this.centerView.privacyErrorCode?'防窥切换失败（错误码 '+this.centerView.privacyErrorCode+'）；':this.centerView.privacyError?displayErrorText(this.centerView.privacyError):'')+(mode===1?'防窥已关闭':mode===2?(screensaver?'隐私屏保已开启':'隐私壁纸已开启'):mode===3?(session.macTarget?'电脑报告了 Mac 不支持的状态':session.harmonyDesktop?'隐私屏保已开启':'物理屏幕已关闭'):'正在读取防窥状态')+(this.privacyRecall?' · '+this.privacyRecall:'');
   }
+  private lockRoleAllowed():boolean{return !(session.watch||this.viewOnly||this.centerView.watch||session.selected==='assistance');}
   private requestSystemAction(kind:RemoteSystemAction):void {
     if(!this.securityReady()||this.exitPending||this.exitConfirming||this.systemActionPending){return;}
+    if(!this.lockRoleAllowed()){return;}
+    if(session.macTarget&&kind!=='lock_now'){return;}
     const selected=session.selected;const generation=session.generation;const name=this.desktopName;const label=systemActionLabel(kind);
+    const note=session.macTarget?'通过专用协议发送；待 Mac 实测，若被控端拒绝只显示非致命提示，不会中断连接。':'通过专用协议发送，Windows 执行兼容性尚待验证。';
     this.safeReset();this.systemActionPending=true;
     const cancel=()=>{this.systemActionPending=false;};
-    this.showDialog({title:label+'？',message:name+'\n'+(kind==='lock_now'?'电脑将进入锁定状态，需要在电脑端解锁。':'此操作会中断会话，未保存的工作可能丢失。')+'\n通过专用协议发送，Windows 执行兼容性尚待验证。',cancel:cancel,
+    this.showDialog({title:label+'？',message:name+'\n'+(kind==='lock_now'?'电脑将进入锁定状态，需要在电脑端解锁。':'此操作会中断会话，未保存的工作可能丢失。')+'\n'+note,cancel:cancel,
       buttons:[{tone:'cancel',value:'取消',action:cancel},{tone:kind==='lock_now'?'primary':'danger',value:label,action:async()=>{
-        if(!this.securityReady()||this.exitPending||session.selected!==selected||session.generation!==generation){cancel();return;}
+        if(!this.securityReady()||!this.lockRoleAllowed()||this.exitPending||session.selected!==selected||session.generation!==generation){cancel();return;}
         this.systemActionText='正在发送'+label+'…';
         try{const raw=await session.setting({kind:kind,confirmed:true});if(this.visible&&session.selected===selected&&session.generation===generation){this.systemActionText=label+'：'+systemActionResult(raw);}}
         catch(_){this.systemActionText='发送结果不可用，请观察电脑状态。';}
@@ -1228,26 +1241,31 @@ struct RemoteDesktop {
     this.operationsPage='display';
     this.toggleTools(true);
   }
+  private visibleScreenRows():ScreenRow[] {
+    const rows=this.centerView.display?.screens||[];
+    return session.macTarget?macScreenRows(rows):rows;
+  }
   private monitorPanelStatus():string {
     const display=this.centerView.display;
     if(this.screenBusy){return '正在发送切屏请求';}
     if(this.superScreenBusy||superScreenPending(display)){return superScreenStatus(display);}
+    if(display?.screenFallback){return displayStatus(display);}
     if(this.monitorRequestError){return this.monitorRequestError;}
     if(!display?.inventoryReceived||display.displayPending||display.displayError){return this.centerView.displayText;}
     if(display.changeKind==='switch'&&!this.hasFrame){return '正在接收所选显示器画面';}
-    if(display.screens.length===0){return '电脑未报告可用的显示器';}
-    if(display.screens.length===1){return '电脑当前只有一块显示器';}
+    const rows=this.visibleScreenRows();
+    if(rows.length===0){return '电脑未报告可用的显示器';}
+    if(rows.length===1){return session.macTarget?'电脑当前只有一块物理显示器':'电脑当前只有一块显示器';}
     return display.switchCommandSupported?'':'当前连接暂不支持切换显示器';
   }
   private monitorSelectionAvailable():boolean {
-    if(session.macTarget){return false;}
     return this.visible&&!this.exitPending&&!this.exitConfirming&&!this.screenBusy&&!this.superScreenBusy&&session.hasEstablishedVideo&&session.controlOpen&&!this.directLockFlow&&!this.lockToken&&!!this.centerView.display?.inventoryReceived&&!!this.centerView.display?.switchCommandSupported&&!this.centerView.display?.displayPending&&!superScreenPending(this.centerView.display);
   }
   private localViewportSize():ScreenSize {
     const ui=this.getUIContext();
     return {width:ui.vp2px(this.viewportW),height:ui.vp2px(this.viewportH)};
   }
-  private displayModeAvailable():boolean {return !session.macTarget&&this.controlEnabled&&!this.exitPending&&!this.screenBusy&&!this.displayModeBusy&&!this.superScreenBusy&&!superScreenPending(this.centerView.display)&&!!this.centerView.display?.inventoryReceived;}
+  private displayModeAvailable():boolean {return this.controlEnabled&&!this.exitPending&&!this.screenBusy&&!this.displayModeBusy&&!this.superScreenBusy&&!superScreenPending(this.centerView.display)&&!!this.centerView.display?.inventoryReceived;}
   // Reconnect recovery: the host keeps its previous session state but the new
   // CONTROL session starts with no settings, so replay the remembered custom
   // bitrate once, and restore a remembered super-screen DPI if it drifted.
@@ -1288,14 +1306,32 @@ struct RemoteDesktop {
       }
     }
   }
+  private observeDisplayMode(display:DisplayState|undefined):void{
+    const mode=display?.displayMode;
+    if(!this.displayModeSeq||!mode||mode.seq!==this.displayModeSeq||typeof mode.ack!=='boolean'){return;}
+    const codes=mode.errorCodes&&mode.errorCodes.length>0?'（错误码 '+mode.errorCodes.join(',')+'）':'';
+    if(mode.ack){
+      this.displayModeStatus=session.macTarget?'电脑已接受所选分辨率档位。':'电脑已接受显示设置。';
+    }else{
+      this.displayModeStatus=session.macTarget?'电脑拒绝了该分辨率档位'+codes+'，已保持原分辨率。':'电脑拒绝了显示设置'+codes+'。';
+    }
+    this.displayModeSeq=0;
+  }
   private async applyDisplayMode(request:DisplayModeRequestPayload):Promise<void>{
     if(this.displayModeBusy||!this.displayModeAvailable()){return;}
+    if(session.macTarget&&(typeof request.dpiScale==='number'||(typeof request.resolutionType==='number'&&request.resolutionType!==4))){
+      this.displayModeStatus='Mac 仅支持电脑已公布的分辨率档位。';
+      return;
+    }
     const generation=session.generation;
+    this.displayModeSeq=0;
     this.displayModeBusy=true;
     try{
       const ok=await this.advanced.setDisplayMode(request);
+      if(!this.visible||session.generation!==generation){return;}
       this.displayModeStatus=this.advanced.view.displayModeText;
       if(ok){
+        const seq=this.advanced.lastDisplayModeSeq;this.displayModeSeq=seq;
         if(typeof request.dpiScale==='number'&&this.preferences){
           const target=this.centerView.display?.screens.find((s:ScreenRow)=>s.id===request.screenId);
           // Inventory updates can briefly omit screenType while the super
@@ -1306,15 +1342,15 @@ struct RemoteDesktop {
           if(superScreenTarget){this.preferences.saveSuperScreenDpi(request.dpiScale);}
         }
         const refreshNow=():void=>{
-          if(!this.visible||session.generation!==generation){return;}
+          if(!this.visible||session.generation!==generation||this.advanced.lastDisplayModeSeq!==seq){return;}
           this.advanced.refresh().then(()=>{
             const r=this.advanced.view.controls;
-            if(r&&this.visible&&session.generation===generation){const value=snapshotView(this.centerView);value.display=r;this.centerView=value;}
+            if(r&&this.visible&&session.generation===generation&&this.advanced.lastDisplayModeSeq===seq){const value=snapshotView(this.centerView);value.display=r;this.centerView=value;this.observeDisplayMode(r);}
           }).catch(()=>{});
         };
         await this.advanced.refresh();
         const next=this.advanced.view.controls;
-        if(next&&this.visible&&session.generation===generation){const value=snapshotView(this.centerView);value.display=next;this.centerView=value;}
+        if(next&&this.visible&&session.generation===generation){const value=snapshotView(this.centerView);value.display=next;this.centerView=value;this.observeDisplayMode(next);}
         setTimeout(refreshNow,450);
         setTimeout(refreshNow,1200);
         setTimeout(refreshNow,2600);
@@ -1328,6 +1364,19 @@ struct RemoteDesktop {
   }
   private chooseResolutionMode(screen:ScreenRow,option:DisplayModeOption):void{
     if(!this.displayModeAvailable()){return;}
+    if(session.macTarget){
+      if(option.resolutionType!==4){return;}
+      const width=option.width||0;
+      const height=option.height||0;
+      const logicalWidth=option.logicalWidth||0;
+      const logicalHeight=option.logicalHeight||0;
+      if(width<=0||height<=0||logicalWidth<=0||logicalHeight<=0){
+        this.displayModeStatus='电脑未公布该档位的逻辑尺寸，已保持原分辨率。';
+        return;
+      }
+      this.showDialog({title:'切换 Mac 显示器分辨率？',message:this.desktopName+'\n将切换到 '+width+' × '+height+'（逻辑 '+logicalWidth+' × '+logicalHeight+'）。若电脑拒绝或未公布该档位，将保持原分辨率。',buttons:[{tone:'cancel',value:'取消',action:()=>{}},{tone:'primary',value:'确认切换',action:()=>{this.applyDisplayMode({screenId:screen.id,resolutionType:4,width:width,height:height,logicalWidth:logicalWidth,logicalHeight:logicalHeight});}}]});
+      return;
+    }
     if(option.resolutionType===2){
       const evaluation=evaluateFollowLocalDisplay(screen,this.localViewportSize());
       if(!evaluation.supported){
@@ -1348,10 +1397,11 @@ struct RemoteDesktop {
     this.showDialog({title:'切换电脑屏幕分辨率？',message:this.desktopName+'\n将把电脑物理屏幕切换到 '+width+' × '+height+'。这会真实改变电脑屏幕；切回原分辨率后 Windows 缩放（DPI）可能不会自动恢复，请切换后检查缩放或查看最新刷新值。',buttons:[{tone:'cancel',value:'取消',action:()=>{}},{tone:'primary',value:'确认切换',action:()=>{this.applyDisplayMode({screenId:screen.id,resolutionType:4,width:width,height:height});}}]});
   }
   private chooseDpi(screen:ScreenRow,option:DpiOption):void{
-    if(!this.displayModeAvailable()){return;}
+    if(session.macTarget||!this.displayModeAvailable()){return;}
     this.applyDisplayMode({screenId:screen.id,dpiScale:option.value});
   }
   private superScreenBlockedReason():string {
+    if(session.macTarget){return 'Mac 暂不支持超级屏。';}
     const display=this.centerView.display;
     if(!this.controlEnabled){return '当前为观看模式，无法切换超级屏。';}
     if(this.exitPending||this.exitConfirming){return '正在退出会话，暂不可用。';}
@@ -1379,6 +1429,7 @@ struct RemoteDesktop {
     }
   }
   private followSuperScreen():void {
+    if(session.macTarget){this.superScreenFollow=undefined;return;}
     const follow=this.superScreenFollow;
     if(!follow){return;}
     const display=this.centerView.display;
@@ -1466,14 +1517,19 @@ struct RemoteDesktop {
       {tone:'cancel',value:'取消',action:()=>{}}]});
   }
   private stepScreen(step:number):void {    if(this.exitPending||this.exitConfirming||this.screenBusy||!this.monitorSelectionAvailable()){return;}
-    const id=adjacentScreen(this.centerView.display,step);
+    const id=adjacentScreen(this.centerView.display,step,session.macTarget);
     if(id===undefined){return;}
     this.switchScreen(id);
   }
   private openScreenWindow(id:number):void {if(!session.multiMode){return;}const context=this.getUIContext().getHostContext() as common.UIAbilityContext;detached.open(context,id).then((ok:boolean)=>{if(!ok){this.getUIContext().getPromptAction().showToast({message:'无法打开显示器窗口',duration:2000});}}).catch((error:Error)=>{this.getUIContext().getPromptAction().showToast({message:error.message||'无法打开显示器窗口',duration:2000});});}
   private dragScreenEnd(id:number,event:GestureEvent):void {const finger=event.fingerList?.[0];if(!finger||Math.abs(event.offsetX)+Math.abs(event.offsetY)<24){return;}if(Math.abs(event.offsetY)>=56||!windowPolicy.containsDisplayPoint(finger.displayX,finger.displayY)){this.openScreenWindow(id);}}
   private async switchScreen(id:number,superScreenOriginal?:number):Promise<void> {
-    if(!this.monitorSelectionAvailable()||!this.centerView.display?.screens.some((s:ScreenRow)=>s.id===id)){return;}
+    const targetScreen=this.centerView.display?.screens.find((s:ScreenRow)=>s.id===id);
+    if(!this.monitorSelectionAvailable()||!targetScreen){return;}
+    if(session.macTarget&&!isPhysicalScreen(targetScreen)){
+      this.monitorRequestError='Mac 暂不支持虚拟屏或超级屏';
+      return;
+    }
     this.superScreenFollow=undefined;
     this.superScreenOrigin=undefined;
     this.safeReset();
@@ -1579,6 +1635,7 @@ struct RemoteDesktop {
     // Gate keyboard and pointer dispatch before the first frame can enable input.
     const startWatching=this.initialTool==='watch'||this.initialTool==='lock_now';
     if(startWatching){session.watch=true;}
+    session.setDirectLockIntent(this.initialTool==='lock_now');
     session.setVideoCodecPreference(this.codecPreference);
     this.lastDesktopMulti=false;
     session.enableMultiVideo(this.lastDesktopMulti);
@@ -1890,7 +1947,7 @@ struct RemoteDesktop {
     const size=resolutionSize(source,this.localViewportSize(),value);
     center.apply({kind:'resolution',value:value,width:size.width,height:size.height},(value==='fit'?'适应窗口':value)+' · '+size.width+'×'+size.height);
   }
-  private autoLockStatus():string{return this.centerView.autoLockKnown?'电脑报告：'+(this.centerView.remoteAutoLock?'开启':'关闭'):this.centerView.autoLockSupported?'电脑状态未知；发送后等待回报':'尚未收到电脑的设置能力';}
+  private autoLockStatus():string{if(this.centerView.autoLockRejected){return '电脑回报的自动锁屏设置与请求不符，当前为'+(this.centerView.remoteAutoLock?'开启':'关闭')+'。';}return this.autoLockError?this.autoLockError:(this.centerView.autoLockKnown?'电脑报告：'+(this.centerView.remoteAutoLock?'开启':'关闭'):this.centerView.autoLockSupported?'电脑状态未知；发送后等待回报':'尚未收到电脑的设置能力');}
   private autoLockNext():boolean{return this.centerView.autoLockKnown?!this.centerView.remoteAutoLock:!this.requestedLock;}
   private secureStateText():string{return this.centerView.remoteLockKnown?'电脑当前：'+(this.centerView.remoteLocked?'已锁定':'未锁定'):'电脑锁定状态未知';}
   private unlockHint():string {
@@ -1930,10 +1987,12 @@ struct RemoteDesktop {
     finally{password='';this.unlockBusy=false;this.unlockTogglePending=false;}
   }
   private remoteToggle(kind:string,value:boolean):void {
-    if(kind==='auto_lock'&&!this.centerView.autoLockSupported){return;}
+    if(kind==='host_mute'&&session.macTarget){return;}
+    if(kind==='auto_lock'&&(!this.centerView.autoLockSupported||!this.lockRoleAllowed())){return;}
     const key=session.selected;const generation=session.generation;
     const label=kind==='auto_lock'?'断开后自动锁屏':'被控端静音';
-    this.showDialog({title:'确认影响 Windows 状态',message:'目标电脑：'+this.desktopName+'。'+(value?'开启':'关闭')+label+'。'+(kind==='auto_lock'?'开启后正常断开可能锁住这台电脑，请准备在Windows本机解锁。':'开启会改变被控电脑声音输出，关闭将按上游协议恢复声音。')+'仅在你确认后发送；界面不会把发送结果当成远端实际生效。',buttons:[{tone:'cancel',value:'取消',action:()=>{}},{tone:'primary',value:'确认发送',action:()=>{if(!this.securityReady()||this.exitPending||session.selected!==key||session.generation!==generation||!session.windowFocused){return;}if(kind==='auto_lock'){this.requestedLock=value;}else{this.requestedMute=value;}center.apply({kind:kind,enabled:value,confirmed:true},value?'开启':'关闭');}}]});
+    const platform=session.macTarget?'Mac':'Windows';
+    this.showDialog({title:'确认影响 '+platform+' 状态',message:'目标电脑：'+this.desktopName+'。'+(value?'开启':'关闭')+label+'。'+(kind==='auto_lock'?'开启后正常断开可能锁住这台电脑，请准备在'+platform+'本机解锁。':'开启会改变被控电脑声音输出，关闭将按上游协议恢复声音。')+'仅在你确认后发送；界面不会把发送结果当成远端实际生效。',buttons:[{tone:'cancel',value:'取消',action:()=>{}},{tone:'primary',value:'确认发送',action:async()=>{if(!this.securityReady()||(kind==='auto_lock'&&!this.lockRoleAllowed())||this.exitPending||session.selected!==key||session.generation!==generation||!session.windowFocused){return;}const previous=this.requestedLock;if(kind==='auto_lock'){this.requestedLock=value;this.autoLockError='';}else{this.requestedMute=value;}const sent=await center.apply({kind:kind,enabled:value,confirmed:true},value?'开启':'关闭');if(!this.visible||this.exitPending||session.selected!==key||session.generation!==generation){return;}if(kind==='auto_lock'){if(sent){this.autoLockError='';}else{this.requestedLock=previous;this.autoLockError='自动锁屏设置发送失败或未确认，已恢复原开关状态。';}}}}]});
   }
   @Builder
   resolutionChoice(label:string,value:string,key:string){
@@ -1971,8 +2030,8 @@ struct RemoteDesktop {
         }
         Row(){Text('观看模式 · '+(this.watching()?'开启':'关闭')).layoutWeight(1);Button(this.watching()||this.viewOnly?'恢复操作':'仅观看',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('watchToggle').width(100).padding(4).fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).enabled(this.controlEnabled).onClick(()=>{if(this.watching()||this.viewOnly){this.resumeOperation();}else{this.beginWatch();}})}.width('100%')
         Text(this.centerView.watchStatus).fontSize(UiFont.label).width('100%')
+        Row(){Text('断开后自动锁屏 · '+this.autoLockStatus()).layoutWeight(1);Button(this.autoLockNext()?'开启':'关闭',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('autoLockToggle').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).enabled(this.centerView.autoLockSupported).onClick(()=>this.remoteToggle('auto_lock',this.autoLockNext()))}.enabled(this.securityReady()&&this.lockRoleAllowed())
         if(!session.macTarget){
-          Row(){Text('断开后自动锁屏 · '+this.autoLockStatus()).layoutWeight(1);Button(this.autoLockNext()?'开启':'关闭',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('autoLockToggle').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).enabled(this.centerView.autoLockSupported).onClick(()=>this.remoteToggle('auto_lock',this.autoLockNext()))}.enabled(this.securityReady())
           Row(){Text('被控端静音（本地选择）').layoutWeight(1);Button(this.requestedMute?'关闭':'开启',{type:ButtonType.Normal}).borderRadius(UiSpace.controlRadius).id('hostMuteToggle').fontColor(UiColor.text).backgroundColor(UiColor.neutralSoft).onClick(()=>this.remoteToggle('host_mute',!this.requestedMute))}.enabled(this.controlEnabled)
         }
         Divider()
@@ -2007,7 +2066,7 @@ struct RemoteDesktop {
   }
   @Builder
   toolsPanel(){
-    RemoteOperationsPanel({macTarget:session.macTarget,maxPanelHeight:pcHost.supported?this.presentation().panelHeight:0,orientationChoice:this.orientationChoice,onOrientation:(value:number)=>{this.safeReset();this.orientationChoice=value;windowPolicy.setRemoteOrientation(value);},actualCodec:session.selectedVideoCodec,codecPreference:this.codecPreference,onCodecPreference:(value:number)=>{this.codecPreference=value;this.preferences?.saveVideoCodec(value);},multiMode:session.multiMode,singleModeAvailable:session.multiMode&&!detached.hasPane(),multiModeAvailable:pcHost.supported&&!session.multiMode&&!session.watch&&session.separateWindowsAvailable&&this.hasFrame,onSingleMode:()=>this.retrySingleWindow(),onMultiMode:()=>this.retrySeparateWindows(),securityReady:this.securityReady(),autoLockSupported:this.centerView.autoLockSupported,autoLockText:this.autoLockStatus(),secureStateText:this.secureStateText(),unlockHint:this.unlockHint(),unlockAvailable:this.unlockAvailable,unlockEnrolled:this.unlockEnrolled,unlockReenrollmentRequired:this.unlockReenrollmentRequired,unlockEnabled:this.unlockEnabled,unlockBusy:this.unlockBusy,unlockTogglePending:this.unlockTogglePending,unlockToggleFailure:this.unlockToggleFailure,onUnlock:(action:string,password:string)=>this.windowsUnlockAction(action,password),actualVideo:this.centerView.actualVideo,fpsStatus:this.centerView.fpsStatus,onTerminal:()=>this.requestTerminal(),harmonyDesktop:session.harmonyDesktop,privacySupport:this.centerView.privacySupport,privacyOwned:this.centerView.privacyOwned,privacyCurrent:this.centerView.privacyCurrent,privacyText:this.privacyStatus(),onPrivacy:(mode:number)=>this.requestPrivacy(mode),thumbnailPending:this.thumbnailPending,thumbnailHint:this.thumbnailHint,onThumbnail:()=>this.saveDesktopThumbnail(),systemActionPending:this.systemActionPending,systemActionText:this.systemActionText,onSystemAction:(kind:RemoteSystemAction)=>this.requestSystemAction(kind),route:this.operationsPage,quality:this.qa,bitrateMbps:this.bitrateMbps,onBitrate:(rate:number)=>this.customBitrate(rate),chroma:this.chroma,onChroma:(value:number)=>this.setChroma(value),fps:this.requestedFps,maxFps:this.centerView.maxFps,onQualityChoice:(value:number,label:string)=>this.quality(value,label),onFpsChoice:(value:number)=>this.fps(value),initialPage:this.operationsInitial,display:this.centerView.display,displayModeBusy:this.displayModeBusy,displayModeStatus:this.displayModeStatus,displayModeAvailable:this.displayModeAvailable(),superScreenBusy:this.superScreenBusy,superScreenText:this.superScreenText||this.superScreenBlockedReason(),superScreenAvailable:this.superScreenAvailable(),screenSwitchAvailable:this.monitorSelectionAvailable(),monitorStatus:this.monitorPanelStatus(),localViewport:this.localViewportSize(),onSwitchScreen:(id:number)=>this.switchScreen(id),onChooseResolution:(screen:ScreenRow,option:DisplayModeOption)=>this.chooseResolutionMode(screen,option),onChooseDpi:(screen:ScreenRow,option:DpiOption)=>this.chooseDpi(screen,option),onConfirmSuperScreen:(enter:boolean)=>this.confirmSuperScreen(enter),locked:this.requestedLock,hostMuted:this.requestedMute,network:this.centerView.network,connectionMethod:this.centerView.connectionMethod,transportProtocol:this.centerView.transportProtocol,
+    RemoteOperationsPanel({macTarget:session.macTarget,maxPanelHeight:pcHost.supported?this.presentation().panelHeight:0,orientationChoice:this.orientationChoice,onOrientation:(value:number)=>{this.safeReset();this.orientationChoice=value;windowPolicy.setRemoteOrientation(value);},actualCodec:session.selectedVideoCodec,codecPreference:this.codecPreference,onCodecPreference:(value:number)=>{this.codecPreference=value;this.preferences?.saveVideoCodec(value);},multiMode:session.multiMode,singleModeAvailable:session.multiMode&&!detached.hasPane(),multiModeAvailable:pcHost.supported&&!session.multiMode&&!session.watch&&session.separateWindowsAvailable&&this.hasFrame,onSingleMode:()=>this.retrySingleWindow(),onMultiMode:()=>this.retrySeparateWindows(),securityReady:this.securityReady(),lockAllowed:this.lockRoleAllowed(),autoLockSupported:this.centerView.autoLockSupported,autoLockText:this.autoLockStatus(),secureStateText:this.secureStateText(),unlockHint:this.unlockHint(),unlockAvailable:this.unlockAvailable,unlockEnrolled:this.unlockEnrolled,unlockReenrollmentRequired:this.unlockReenrollmentRequired,unlockEnabled:this.unlockEnabled,unlockBusy:this.unlockBusy,unlockTogglePending:this.unlockTogglePending,unlockToggleFailure:this.unlockToggleFailure,onUnlock:(action:string,password:string)=>this.windowsUnlockAction(action,password),actualVideo:this.centerView.actualVideo,fpsStatus:this.centerView.fpsStatus,onTerminal:()=>this.requestTerminal(),harmonyDesktop:session.harmonyDesktop,privacySupport:this.centerView.privacySupport,privacyOwned:this.centerView.privacyOwned,privacyCurrent:this.centerView.privacyCurrent,privacyText:this.privacyStatus(),onPrivacy:(mode:number)=>this.requestPrivacy(mode),thumbnailPending:this.thumbnailPending,thumbnailHint:this.thumbnailHint,onThumbnail:()=>this.saveDesktopThumbnail(),systemActionPending:this.systemActionPending,systemActionText:this.systemActionText,onSystemAction:(kind:RemoteSystemAction)=>this.requestSystemAction(kind),route:this.operationsPage,quality:this.qa,bitrateMbps:this.bitrateMbps,onBitrate:(rate:number)=>this.customBitrate(rate),chroma:this.chroma,onChroma:(value:number)=>this.setChroma(value),fps:this.requestedFps,maxFps:this.centerView.maxFps,onQualityChoice:(value:number,label:string)=>this.quality(value,label),onFpsChoice:(value:number)=>this.fps(value),initialPage:this.operationsInitial,display:this.centerView.display,displayModeBusy:this.displayModeBusy,displayModeStatus:this.displayModeStatus,displayModeAvailable:this.displayModeAvailable(),superScreenBusy:this.superScreenBusy,superScreenText:this.superScreenText||this.superScreenBlockedReason(),superScreenAvailable:this.superScreenAvailable(),screenSwitchAvailable:this.monitorSelectionAvailable(),monitorStatus:this.monitorPanelStatus(),localViewport:this.localViewportSize(),onSwitchScreen:(id:number)=>this.switchScreen(id),onChooseResolution:(screen:ScreenRow,option:DisplayModeOption)=>this.chooseResolutionMode(screen,option),onChooseDpi:(screen:ScreenRow,option:DpiOption)=>this.chooseDpi(screen,option),onConfirmSuperScreen:(enter:boolean)=>this.confirmSuperScreen(enter),locked:this.requestedLock,hostMuted:this.requestedMute,network:this.centerView.network,connectionMethod:this.centerView.connectionMethod,transportProtocol:this.centerView.transportProtocol,
       deviceKey:session.selected,portMappingAvailable:pcHost.supported&&session.separateWindowsAvailable,remoteFullscreen:this.remoteFullscreen,onToggleFullscreen:()=>{windowPolicy.exitRemoteImmersive();this.dismissRemoteMenu();},onPinned:(id:string)=>this.launchPinned(id),
       railDelay:this.railDelay,onRailDelay:(seconds:number)=>this.changeRailDelay(seconds),
       nativePixels:this.nativePixels,onNativePixels:(value:boolean)=>{this.nativePixels=value;},
@@ -2025,7 +2084,7 @@ struct RemoteDesktop {
       onClipboard:()=>this.openAdvanced(2),onFiles:()=>this.openAdvanced(3),onRelease:()=>{this.safeReset();this.getUIContext().getPromptAction().showToast({message:'已请求释放全部输入',duration:1500});},
       onClose:()=>this.toggleTools(false),onDisconnect:()=>this.requestExit()})
   }
-  private pcTabMaxWidth():number{const count=(this.centerView.display?.screens||[]).length;const tabs=this.pcTitleLayout().tabsWidth;return Math.max(72,Math.floor((tabs-Math.max(0,count-1)*4)/Math.max(1,count)));}
+  private pcTabMaxWidth():number{const count=this.visibleScreenRows().length;const tabs=this.pcTitleLayout().tabsWidth;return Math.max(72,Math.floor((tabs-Math.max(0,count-1)*4)/Math.max(1,count)));}
   @Builder
   pcHeader(){
     Row({space:4}){
@@ -2033,9 +2092,9 @@ struct RemoteDesktop {
       if(this.pcTitleLayout().showName){Text(this.desktopName).fontSize(UiFont.bodySm).fontColor(UiColor.text).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).constraintSize({maxWidth:120})}
       if(this.pcTitleLayout().tabsWidth>=48){Scroll(){Row({space:4}){
         if(!this.centerView.display?.inventoryReceived){Text('等待显示器信息').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).padding(UiSpace.gapSm)}
-        ForEach(this.centerView.display?.screens||[],(screen:ScreenRow)=>{
+        ForEach(this.visibleScreenRows(),(screen:ScreenRow)=>{
           Button({type:ButtonType.Normal}){
-            Text('显示器 '+((this.centerView.display?.screens||[]).findIndex((item:ScreenRow)=>item.id===screen.id)+1)+(screen.name?' · '+screen.name:'')).fontSize(UiFont.caption).fontColor(UiColor.text).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            Text('显示器 '+(this.visibleScreenRows().findIndex((item:ScreenRow)=>item.id===screen.id)+1)+(screen.name?' · '+screen.name:'')).fontSize(UiFont.caption).fontColor(UiColor.text).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
           }.borderRadius(UiSpace.controlRadius).id('pcScreenTab'+screen.id).height(40).padding({left:UiSpace.gap,right:UiSpace.gap})
             .backgroundColor(this.centerView.display?.selectedScreen===screen.id?UiColor.primarySoft:UiColor.neutralSoft)
             .constraintSize({maxWidth:this.pcTabMaxWidth()})
@@ -2176,7 +2235,7 @@ struct RemoteDesktop {
           onSave:(landscape:boolean,point:RailPoint)=>this.saveButtonAnchor(landscape,point),
           onExpand:()=>{if(pcHost.supported){this.railFolded=true;this.operationsInitial='ops';this.operationsPage='ops';this.toggleTools(true);}else{this.railFolded=false;}}})
       }else if(this.railVisible()&&!pcHost.supported){
-        Row(){RemoteToolsRail({macTarget:session.macTarget,idleSeconds:this.railIdleDelay(),onIdle:()=>{if(this.railIdleDelay()>0){this.railFolded=true;}},selectedTool:this.monitorsOpen?'railMonitors':this.toolsOpen||this.centerOpen||this.advancedOpen?'railControls':'',screenLabel:toolbarScreenLabel(this.centerView.display),inputAvailable:this.inputAvailable(),horizontal:this.bottomRail(),compact:this.viewportH<440,availableHeight:this.railPlacement().height,availableWidth:this.railPlacement().width,
+        Row(){RemoteToolsRail({macTarget:session.macTarget,idleSeconds:this.railIdleDelay(),onIdle:()=>{if(this.railIdleDelay()>0){this.railFolded=true;}},selectedTool:this.monitorsOpen?'railMonitors':this.toolsOpen||this.centerOpen||this.advancedOpen?'railControls':'',screenLabel:toolbarScreenLabel(this.centerView.display,session.macTarget),inputAvailable:this.inputAvailable(),horizontal:this.bottomRail(),compact:this.viewportH<440,availableHeight:this.railPlacement().height,availableWidth:this.railPlacement().width,
           onControls:()=>{this.operationsInitial='ops';this.operationsPage='ops';this.toggleTools(true);},onMonitors:()=>this.openOperationsDisplay(),onKeyboard:()=>this.openKeyboard(),onDesktop:()=>this.showDesktop(),onWindows:()=>this.switchWindow(),onBegin:()=>this.safeReset(),onStep:(step:number)=>this.stepScreen(step)})}
           .position({left:this.railPlacement().left,top:this.railPlacement().top}).constraintSize({maxWidth:this.railPlacement().width,maxHeight:this.railPlacement().height}).hitTestBehavior(HitTestMode.Default)
       }

@@ -1,10 +1,12 @@
 export interface ScreenSize {width:number;height:number;left?:number;top?:number;logicalWidth?:number;logicalHeight?:number;}
 export interface DpiScaleInfo {currentDpi?:number|null;recommendedDpi?:number|null;dpis?:number[];}
 export interface ScreenRow {id:number;name:string;primary:boolean;native:ScreenSize;initial?:ScreenSize|null;currentResolution?:ScreenSize|null;videoTrackIndex:number;resolutions?:ScreenSize[];screenType?:number|null;dpr?:number|null;dpiScale?:DpiScaleInfo|null;builtinScreenType?:number|null;resolutionType?:number|null;}
-export interface DisplayModeOption {key:string;label:string;detail:string;resolutionType:number;width?:number;height?:number;selected:boolean;supported?:boolean;}
+export interface DisplayModeOption {key:string;label:string;detail:string;resolutionType:number;width?:number;height?:number;logicalWidth?:number;logicalHeight?:number;selected:boolean;supported?:boolean;}
 export interface DpiOption {value:number;label:string;recommended:boolean;selected:boolean;}
 export interface FollowLocalEvaluation {supported:boolean;reason?:string;width?:number;height?:number;resolutionType?:number;message?:string;}
-export interface DisplayModeRequestPayload {screenId:number;resolutionType?:number|null;width?:number|null;height?:number|null;dpiScale?:number|null;}
+export interface DisplayModeRequestPayload {screenId:number;resolutionType?:number|null;width?:number|null;height?:number|null;logicalWidth?:number|null;logicalHeight?:number|null;dpiScale?:number|null;}
+export interface DisplayModeStatus {seq?:number|null;screenId?:number|null;resolutionType?:number|null;width?:number|null;height?:number|null;logicalWidth?:number|null;logicalHeight?:number|null;dpiScale?:number|null;ack?:boolean|null;errorCodes?:number[];syncConfirmed?:Object|null;}
+export interface ScreenFallback {screenId:number;requestedScreen?:number|null;reason?:string|null;}
 export interface PrivacyState {supported:boolean;reportedMode?:string;actualState?:string;error?:string;blocker:string;}
 export interface DisplayReportError {action:number|null;errorCode:number|null;typeValue:number|null;}
 export interface CaptureConfigResponse {requestSeq:number|null;configFlag:number|null;errorCode:number|null;}
@@ -16,10 +18,16 @@ export interface DisplayState {
   changeKind?:string|null;displayEpoch:number;displayPending:boolean;inputBlocked:boolean;
   reportError?:DisplayReportError|null;captureConfigResponse?:CaptureConfigResponse|null;
   videoFrameObserved:boolean;resolutionMatched:boolean;streamFrameCompatible?:boolean;streamWithinBudget?:boolean|null;streamFrameReceived?:boolean;displayError?:string|null;screenBlocker:string;privacy:PrivacyState;error?:string;
-  superScreenActive?:boolean;superScreen?:SuperScreenState|null;
+  superScreenActive?:boolean;superScreen?:SuperScreenState|null;displayMode?:DisplayModeStatus|null;screenFallback?:ScreenFallback|null;
 }
 export function currentFrameReady(rendered:number,renderedEpoch:number|undefined,videoEpoch:number|undefined,displayEpoch:number,width:number,height:number,blocked:boolean):boolean {
   return rendered>0&&renderedEpoch!==undefined&&renderedEpoch===displayEpoch&&videoEpoch===displayEpoch&&width>0&&height>0&&!blocked;
+}
+export function isPhysicalScreen(screen:ScreenRow|undefined|null):boolean {
+  return !!screen&&screen.screenType===0;
+}
+export function macScreenRows(screens:ScreenRow[]|undefined|null):ScreenRow[] {
+  return (screens||[]).filter((screen:ScreenRow)=>isPhysicalScreen(screen));
 }
 export function activeScreen(state:DisplayState|undefined):ScreenRow|undefined {
   if(!state||state.selectedScreen===null||state.selectedScreen===undefined){return undefined;}
@@ -45,11 +53,33 @@ export function displayErrorText(code:string):string {
   if(code==='text_channel_not_open'){return '画面设置通道尚未就绪，请稍后重试。';}
   if(code==='display_send_incomplete'){return '请求未完成发送，请重试。';}
   if(code==='invalid_width'||code==='invalid_height'){return '屏幕尺寸不符合当前视频格式的偶数像素要求。';}
+  if(code==='invalid_logical_width'||code==='invalid_logical_height'){return '分辨率逻辑尺寸无效，已保持原分辨率。';}
+  if(code==='mac_dpi_unsupported'){return 'Mac 暂不支持独立缩放调节。';}
+  if(code==='mac_resolution_tier_required'){return '请选择电脑已公布的分辨率档位。';}
+  if(code==='mac_logical_size_required'){return '电脑未公布该档位的逻辑尺寸，已保持原分辨率。';}
+  if(code==='mac_screen_unsupported'){return 'Mac 暂不支持虚拟屏或超级屏。';}
+  if(code==='mac_super_screen_disabled'){return 'Mac 暂不支持超级屏。';}
+  if(code==='resolution_not_published'){return '电脑未公布该分辨率档位，已保持原分辨率。';}
+  if(code==='screen_inventory_empty'){return '电脑未报告可用的显示器。';}
+  if(code==='remote_privacy_capability_required'){return '电脑未报告可用的隐私屏保能力；未发送，基础桌面控制不受影响。';}
+  if(code==='mac_privacy_screenoff_unsupported'){return 'Mac 被控端仅支持隐私屏保，不支持关闭物理屏幕。';}
+  if(code==='privacy_screensaver_unconfirmed'){return '电脑未确认隐私屏保；请查看电脑屏幕状态，基础桌面控制不受影响。';}
+  if(code==='privacy_remote_rejected'){return '电脑拒绝了防窥请求，已保持当前状态。';}
+  if(code==='privacy_remote_failure'){return '电脑报告防窥执行失败，已保持当前状态。';}
+  if(code==='remote_auto_lock_capability_required'){return '电脑未报告断开自动锁屏能力；未发送，不影响当前连接与断开。';}
+  if(code==='mac_power_unsupported'){return 'Mac 被控端暂不支持重新启动或关机。';}
+  if(code==='mac_desktop_only'){return '该功能暂未对 Mac 被控端开放。';}
+  if(code==='lock_setting_role_forbidden'){return '协助或观看模式不能发送锁屏与自动锁屏设置。';}
+  if(code==='assistance_multi_video_unsupported'){return '协助连接暂不支持多屏模式。';}
+  if(code==='explicit_remote_state_confirmation_required'){return '需要明确确认后才能发送此操作。';}
+  if(code==='control_echo_required'){return '等待电脑确认控制通道后再试。';}
+  if(code==='active_foreground_session_required'){return '请保持远控窗口在前台后再操作。';}
   return '设置未完成：'+code;
 }
 export function displayStatus(state:DisplayState|undefined):string {
   if(!state||!state.inventoryReceived){return '等待电脑报告显示器信息';}
   if(state.displayError){if(state.changeKind==='stream_scale'&&state.streamFrameReceived){return '已收到新画面，但方向、比例或请求确认不符；输入暂已暂停。';}return displayErrorText(state.displayError);}
+  if(state.screenFallback){return state.inputBlocked||state.displayPending||!state.videoFrameObserved?'正在回退到主屏幕，等待电脑确认并送显新画面。':'切换显示器未成功，已回退到主屏幕，可重新选择目标显示器。';}
   if(state.changeKind==='switch'){
     if(!state.switchCommandSent){return '正在发送切屏请求';}
     if(!state.remoteSwitchConfirmed){return '切屏请求已发送，等待电脑报告目标屏幕';}
@@ -119,6 +149,17 @@ export function dpiScaleText(screen:ScreenRow):string {
   if(typeof dpr==='number'&&Number.isFinite(dpr)&&dpr>0){return Math.round(dpr*100)+'%';}
   return '';
 }
+function resolutionDimension(value:number|undefined|null):number|null {
+  return positiveInt(value);
+}
+export function resolutionTierKey(screen:ScreenRow|undefined|null,item:ScreenSize):string {
+  const id=screen&&typeof screen.id==='number'?screen.id:'-1';
+  const w=resolutionDimension(item.width)??'?';
+  const h=resolutionDimension(item.height)??'?';
+  const lw=resolutionDimension(item.logicalWidth)??'?';
+  const lh=resolutionDimension(item.logicalHeight)??'?';
+  return id+'|'+w+'x'+h+'|'+lw+'x'+lh;
+}
 export function uniqueResolutions(screen:ScreenRow):ScreenSize[] {
   const list:ScreenSize[]|undefined=screen?screen.resolutions:undefined;
   const out:ScreenSize[]=[];
@@ -130,7 +171,7 @@ export function uniqueResolutions(screen:ScreenRow):ScreenSize[] {
     const h:number=item.height;
     if(typeof w!=='number'||typeof h!=='number'){continue;}
     if(!Number.isFinite(w)||!Number.isFinite(h)||w<=0||h<=0||Math.floor(w)!==w||Math.floor(h)!==h){continue;}
-    const key:string=w+'x'+h;
+    const key:string=resolutionTierKey(screen,item);
     if(seen.has(key)){continue;}
     seen.add(key);
     out.push(item);
@@ -186,7 +227,7 @@ export function evaluateFollowLocalDisplay(screen:ScreenRow,localViewport:Screen
   if(isResolutionSupportedByScreen(screen,w,h)){return {supported:true,width:w,height:h,resolutionType:2};}
   return {supported:false,reason:'unsupported_physical_resolution',width:w,height:h,message:`当前物理屏不支持此分辨率（${w}x${h}），可改用「超级屏」。`};
 }
-export function resolutionModeOptions(screen:ScreenRow,localViewport?:ScreenSize|null):DisplayModeOption[] {
+export function resolutionModeOptions(screen:ScreenRow,localViewport?:ScreenSize|null,mac:boolean=false):DisplayModeOption[] {
   const out:DisplayModeOption[]=[];
   const type=screen?screen.resolutionType:null;
   const current:ScreenSize|null|undefined=screen?screen.currentResolution:null;
@@ -197,13 +238,25 @@ export function resolutionModeOptions(screen:ScreenRow,localViewport?:ScreenSize
   const localKnown=localW!==null&&localH!==null;
   let localSupported=false;
   if(localW!==null&&localH!==null){localSupported=virtualScreen||isResolutionSupportedByScreen(screen,localW,localH);}
-  out.push({key:'followLocal',label:'跟随当前显示屏',detail:localKnown?(virtualScreen||localSupported?`${localW}x${localH}`:`${localW}x${localH}·可能不支持`):'本机尺寸未知',resolutionType:2,width:localW!==null?localW:undefined,height:localH!==null?localH:undefined,selected:type===2,supported:localSupported});
-  out.push({key:'followRemote',label:'跟随被控端',detail:'由电脑决定',resolutionType:3,selected:type===3});
+  if(!mac){
+    out.push({key:'followLocal',label:'跟随当前显示屏',detail:localKnown?(virtualScreen||localSupported?`${localW}x${localH}`:`${localW}x${localH}·可能不支持`):'本机尺寸未知',resolutionType:2,width:localW!==null?localW:undefined,height:localH!==null?localH:undefined,selected:type===2,supported:localSupported});
+    out.push({key:'followRemote',label:'跟随被控端',detail:'由电脑决定',resolutionType:3,selected:type===3});
+  }
   const presets=sortedResolutions(screen);
+  // Windows and HarmonyOS request pixel dimensions only.
+  let previous:ScreenSize|undefined=undefined;
   for(const size of presets){
-    const matched=!!current&&current.width===size.width&&current.height===size.height;
+    if(!mac&&previous&&previous.width===size.width&&previous.height===size.height){continue;}
+    previous=size;
+    if(mac&&[size.width,size.height,size.logicalWidth,size.logicalHeight].some((n:number|undefined)=>!n||!Number.isInteger(n)||n<1||n>32768)){continue;}
+    const matched=!!current&&current.width===size.width&&current.height===size.height&&
+      (!mac||(current.logicalWidth===size.logicalWidth&&current.logicalHeight===size.logicalHeight));
     const selected=matched&&(type===4||type===null||type===undefined);
-    out.push({key:`res${size.width}x${size.height}`,label:`${size.width} × ${size.height}`,detail:selected?'当前':'分辨率',resolutionType:4,width:size.width,height:size.height,selected:selected});
+    const option:DisplayModeOption={key:`res|${resolutionTierKey(screen,size)}`,label:`${size.width} × ${size.height}`,detail:selected?'当前':'分辨率',resolutionType:4,width:size.width,height:size.height,selected:selected};
+    if(mac){option.detail=(selected?'当前 · ':'')+'逻辑尺寸 '+size.logicalWidth+' × '+size.logicalHeight;}
+    if(typeof size.logicalWidth==='number'){option.logicalWidth=size.logicalWidth;}
+    if(typeof size.logicalHeight==='number'){option.logicalHeight=size.logicalHeight;}
+    out.push(option);
   }
   return out;
 }
@@ -251,7 +304,9 @@ export function validateDisplayModeRequest(req:DisplayModeRequestPayload):string
   const hasW=req.width!==undefined&&req.width!==null;
   const hasH=req.height!==undefined&&req.height!==null;
   const hasDpi=req.dpiScale!==undefined&&req.dpiScale!==null;
-  if(!hasType&&!hasW&&!hasH&&!hasDpi){return 'empty_display_mode_request';}
+  const hasLW=req.logicalWidth!==undefined&&req.logicalWidth!==null;
+  const hasLH=req.logicalHeight!==undefined&&req.logicalHeight!==null;
+  if(!hasType&&!hasW&&!hasH&&!hasDpi&&!hasLW&&!hasLH){return 'empty_display_mode_request';}
   if(hasW||hasH||type===4){
     const w=hasW?positiveInt(req.width):null;
     const h=hasH?positiveInt(req.height):null;
@@ -262,6 +317,8 @@ export function validateDisplayModeRequest(req:DisplayModeRequestPayload):string
     const dpi=positiveInt(req.dpiScale);
     if(dpi===null||dpi>10000){return 'invalid_dpi_scale';}
   }
+  if(hasLW){const lw=positiveInt(req.logicalWidth);if(lw===null||lw>32768){return 'invalid_logical_width';}}
+  if(hasLH){const lh=positiveInt(req.logicalHeight);if(lh===null||lh>32768){return 'invalid_logical_height';}}
   return null;
 }
 export function screenMetaText(screen:ScreenRow):string {

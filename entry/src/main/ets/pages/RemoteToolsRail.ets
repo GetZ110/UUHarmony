@@ -60,7 +60,7 @@ export struct RemoteToolsRail {
       if(!this.macTarget){this.action($r('sys.symbol.display'),'显示桌面','railDesktop',this.onDesktop)}
       this.action($r('sys.symbol.rectangle_on_rectangle'),this.macTarget?'切换应用':'切换窗口','railWindows',this.onWindows)
     }.id('remoteToolsRail').backgroundColor(UiColor.surface).borderRadius(UiSpace.buttonRadius).padding(4).height(this.availableHeight).width(this.availableWidth).hitTestBehavior(HitTestMode.Default)
-      .accessibilityDescription(this.macTarget?'Mac 单屏模式':this.screenLabel+(this.horizontal?'。左右滑动切换显示器。':'。上下滑动切换显示器。'))
+      .accessibilityDescription(this.macTarget?'Mac 显示与分辨率':this.screenLabel+(this.horizontal?'。左右滑动切换显示器。':'。上下滑动切换显示器。'))
       .onTouch((e:TouchEvent)=>{
         e.stopPropagation();
         if(e.type===TouchType.Down){this.pressed=true;this.cancelIdle();this.swiping=false;this.onBegin();}

@@ -22,7 +22,7 @@ export class ControlRow {
   constructor(kind:string,label:string){this.kind=kind;this.label=label;}
 }
 export class ControlView {
-  autoLockKnown:boolean=false;remoteAutoLock:boolean=false;autoLockSupported:boolean=false;remoteLockKnown:boolean=false;remoteLocked:boolean=false;unlockCapabilityKnown:boolean=false;autoUnlockSupported:boolean=false;
+  autoLockRejected:boolean=false;autoLockKnown:boolean=false;remoteAutoLock:boolean=false;autoLockSupported:boolean=false;remoteLockKnown:boolean=false;remoteLocked:boolean=false;unlockCapabilityKnown:boolean=false;autoUnlockSupported:boolean=false;
   privacyError:string='';privacyErrorCode:number=0;
   privacySupport:number=0;privacyCurrent:number=0;privacyOwned:boolean=false;
   actualVideo:string='等待远端画面';
@@ -60,6 +60,7 @@ export class ControlCenter {
   }
   // A successful send does not imply that the host has acknowledged the setting.
   async apply(request:SettingRequest,label:string):Promise<boolean>{
+    if(request.kind==='auto_lock'){this.view.autoLockRejected=false;}
     const row=this.view.rows.find((r:ControlRow)=>r.kind===request.kind);if(row){row.local=label;row.send='正在排队';row.ack='未确认';row.seq=0;}this.show();
     if(request.kind==='fps'){request.localFpsLimit=Math.floor(this.view.maxFps);}
     if(!this.dispatch){if(row){row.send='未发送：会话不可用';}this.show();return false;}
@@ -128,7 +129,7 @@ export class ControlCenter {
     this.view.privacyError=c.privacyError||'';this.view.privacyErrorCode=c.privacyReplyError||c.privacySaverError||0;this.view.autoLockKnown=typeof c.remoteAutoLock==='boolean';this.view.remoteAutoLock=c.remoteAutoLock===true;this.view.autoLockSupported=!!c.autoLockSupported;this.view.remoteLockKnown=typeof c.remoteLocked==='boolean';this.view.remoteLocked=c.remoteLocked===true;this.view.unlockCapabilityKnown=typeof c.autoUnlockSupported==='boolean';this.view.autoUnlockSupported=c.autoUnlockSupported===true;this.view.privacySupport=c.privacySupport||0;this.view.privacyCurrent=c.privacyCurrent||0;this.view.privacyOwned=!!c.privacyOwned;this.view.maxFps=selectableFps(c.localSessionFpsLimit,c.remoteMaxFps??null);
     this.updateCapability();
     for(const row of this.view.rows){const record=c.settings.find((s:SettingRecord)=>s.seq===row.seq);if(record){row.send=record.sent?'已发送 '+record.sentMessages+'/'+record.totalMessages:'部分或未发送 '+record.sentMessages+'/'+record.totalMessages;row.ack=record.remoteAck===true?(row.kind==='privacy'?'电脑已确认防窥状态':row.kind==='auto_lock'?'电脑已回报相同设置':'远端ACK通过'):record.remoteAck===false?(row.kind==='auto_lock'?'电脑仍回报不同设置':'远端拒绝'):record.ackSupported?'未收到远端确认':'协议无对应ACK';}
-      if(row.kind==='auto_lock'){row.reported=this.view.autoLockKnown?'电脑报告：'+(this.view.remoteAutoLock?'开启':'关闭'):'尚未收到电脑的自动锁屏状态';}
+      if(row.kind==='auto_lock'){if(record){this.view.autoLockRejected=record.sent&&record.remoteAck===false;}row.reported=this.view.autoLockKnown?'电脑报告：'+(this.view.remoteAutoLock?'开启':'关闭'):'尚未收到电脑的自动锁屏状态';}
       const q=c.reported;if(row.kind==='quality'&&q.quality!==undefined){row.reported=q.quality===6&&q.customBps?'电脑回报自定义上限 '+q.customBps/1000000+' Mbps':'远端报告quality='+q.quality;}if(row.kind==='fps'){row.reported=reportedFps===undefined?'无远端状态回报':'被控端设置回报 '+reportedFps+' 帧/秒';}if(row.kind==='resolution'&&q.width&&q.height){row.reported=`远端报告${q.width}×${q.height}；解码${width}×${height}`;}
     }
     this.show();
@@ -137,7 +138,7 @@ export class ControlCenter {
 export const center:ControlCenter=new ControlCenter();
 // Create a fresh ArkUI-observable snapshot; shared model objects are never bound directly.
 export function snapshotView(value:ControlView):ControlView {
-  const out=new ControlView();out.privacyError=value.privacyError;out.privacyErrorCode=value.privacyErrorCode;out.autoLockKnown=value.autoLockKnown;out.remoteAutoLock=value.remoteAutoLock;out.autoLockSupported=value.autoLockSupported;out.remoteLockKnown=value.remoteLockKnown;out.remoteLocked=value.remoteLocked;out.unlockCapabilityKnown=value.unlockCapabilityKnown;out.autoUnlockSupported=value.autoUnlockSupported;out.actualVideo=value.actualVideo;out.fpsStatus=value.fpsStatus;out.privacySupport=value.privacySupport;out.privacyCurrent=value.privacyCurrent;out.privacyOwned=value.privacyOwned;out.sessionReset=value.sessionReset;out.watch=value.watch;out.watchStatus=value.watchStatus;out.network=value.network;out.capability=value.capability;out.maxFps=value.maxFps;out.supports720p=value.supports720p;out.supports1080p=value.supports1080p;out.lastInputSent=value.lastInputSent;out.settingsCount=value.settingsCount;
+  const out=new ControlView();out.privacyError=value.privacyError;out.privacyErrorCode=value.privacyErrorCode;out.autoLockRejected=value.autoLockRejected;out.autoLockKnown=value.autoLockKnown;out.remoteAutoLock=value.remoteAutoLock;out.autoLockSupported=value.autoLockSupported;out.remoteLockKnown=value.remoteLockKnown;out.remoteLocked=value.remoteLocked;out.unlockCapabilityKnown=value.unlockCapabilityKnown;out.autoUnlockSupported=value.autoUnlockSupported;out.actualVideo=value.actualVideo;out.fpsStatus=value.fpsStatus;out.privacySupport=value.privacySupport;out.privacyCurrent=value.privacyCurrent;out.privacyOwned=value.privacyOwned;out.sessionReset=value.sessionReset;out.watch=value.watch;out.watchStatus=value.watchStatus;out.network=value.network;out.capability=value.capability;out.maxFps=value.maxFps;out.supports720p=value.supports720p;out.supports1080p=value.supports1080p;out.lastInputSent=value.lastInputSent;out.settingsCount=value.settingsCount;
   out.display=value.display;out.displayText=value.displayText;
   out.connectionMethod=value.connectionMethod;out.transportProtocol=value.transportProtocol;
   out.rows=[];for(const row of value.rows){const r=new ControlRow(row.kind,row.label);r.local=row.local;r.send=row.send;r.ack=row.ack;r.reported=row.reported;r.seq=row.seq;out.rows.push(r);}return out;

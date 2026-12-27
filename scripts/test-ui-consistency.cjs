@@ -764,7 +764,7 @@ test('control status and both actions share one centered row, without changing c
   assert.match(strip, /Text\('被控中 控制端'\).*UiFont.caption.*UiColor.secondary/);
   assert.match(strip, /Text\(this.selected\(\)\?\.controllerNames.*UiColor.text\)\s*\.maxLines\(1\).textOverflow\(\{overflow:TextOverflow.Ellipsis\}\)/);
   assert.match(strip, /id\('deviceControlStatus'\).layoutWeight\(1\).alignItems\(HorizontalAlign.Start\)/);
-  assert.match(strip, /if\(this.controlDisconnectTarget\(key\)\)\{\s*Row/);
+  assert.match(strip, /if\(this.takeoverTarget\(key\)\|\|this.controlDisconnectTarget\(key\)\)\{\s*Row/);
   const actions = strip.slice(rows[1].start, rows[1].end);
   const buttons = componentChains(actions).filter(c => c.name === 'Button');
   assert.equal(buttons.length, 2);

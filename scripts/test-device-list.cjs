@@ -9,12 +9,79 @@ const vm = require('node:vm');
 
 const read = name => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages', name), 'utf8');
 const model = read('DeviceListModel.ts') + '\n' + read('LivePreviewModel.ts');
-const { deviceCards, visibleDeviceCards, detailSessionInvalidated } = vm.runInNewContext(
-  stripTypeScriptTypes(model.replace(/^export /gm, '') + '\n({deviceCards, visibleDeviceCards, detailSessionInvalidated})'));
+const { deviceCards, visibleDeviceCards, detailSessionInvalidated, createTakeoverBinding, takeoverBindingMatches } = vm.runInNewContext(
+  stripTypeScriptTypes(model.replace(/^export /gm, '') + '\n({deviceCards, visibleDeviceCards, detailSessionInvalidated, createTakeoverBinding, takeoverBindingMatches})'));
 const key = 'a'.repeat(64);
 const card = (fields, current = false) => deviceCards([{
   key, current, fields: { status: 'CONNECTED', name: '测试设备', ...fields }
 }], false)[0];
+
+test('Devices.enter drops a stale forceJoin confirmation when platform or participant changes', async () => {
+  const devices = read('Devices.ets');
+  const enter = devices.slice(devices.indexOf('  private async enter('), devices.indexOf('  private compact('));
+  let selected = 0, pushed = 0;
+  const liveSession = { busy: false, isClosing: false, generation: 0, startTiming() {}, markTiming() {},
+    async select(device,name,current,platform,token) { selected++; assert.equal(platform.macTarget,true); assert.equal(platform.harmonyHost,false); assert.equal(token,'tok-1'); return true; } };
+  const liveClient = { activeSlot: () => 0 };
+  const Page = vm.runInNewContext(stripTypeScriptTypes('class Page {\n' + enter + '\n}\nPage'), {
+    session: liveSession, client: liveClient, selectionMatches: () => true,
+    deviceLockRequest: { create: () => 'lock', cancel() {} },
+    takeoverBindingMatches,
+  });
+  const key = 'a'.repeat(64);
+  const base = { key, name: '办公 Mac', participantToken: 'tok-1', macProtocol: true, windowsProtocol: false,
+    controlState: 'active', connectable: true, current: false };
+  const page = new Page();
+  Object.assign(page, {
+    cards: [base], actionEpoch: 1, visible: true, navigating: false, stale: false, message: '', pendingTakeover: undefined,
+    rebuild() {}, accountKey: () => 'acct-a', freshTarget: async () => base,
+    getUIContext: () => ({ getRouter: () => ({ pushUrl: async () => { pushed++; } }) }),
+  });
+  for (const changed of [
+    { ...base, macProtocol: false, windowsProtocol: true },
+    { ...base, participantToken: 'tok-2' },
+  ]) {
+    page.pendingTakeover = createTakeoverBinding('acct-a', base);
+    page.freshTarget = async () => changed;
+    await page.enter(key, base.name, '', true);
+    assert.equal(selected, 0, 'stale platform/participant must not send forceJoin');
+    assert.equal(pushed, 0);
+    assert.match(page.message, /重新确认接管/);
+  }
+  page.pendingTakeover = createTakeoverBinding('acct-a', base);
+  page.freshTarget = async () => base;
+  await page.enter(key, base.name, '', true);
+  assert.equal(selected, 1);
+  assert.equal(pushed, 1);
+  page.navigating=false;
+  page.pendingTakeover=createTakeoverBinding('acct-a',base);
+  liveSession.select=async()=>{page.cards=[{...base,participantToken:'new-controller'}];return true;};
+  await page.enter(key,base.name,'',true);
+  assert.equal(pushed,1,'ignores a participant change during native selection');
+});
+
+test('takeover confirmation is bound to account, key, platform and participant and invalidates on change', () => {
+  const row = { key, current: false, fields: { platform: 4, name: '办公 Mac', status: 'CONNECTED' }, participants: ['other'], participantToken: 'tok-1' };
+  const mac = deviceCards([row], false)[0];
+  const binding = createTakeoverBinding('acct-a', mac);
+  assert.equal(takeoverBindingMatches(binding, 'acct-a', mac), true);
+  for (const incomplete of [{...mac,participantToken:''},{...mac,participantToken:undefined}]) {
+    assert.equal(takeoverBindingMatches(createTakeoverBinding('acct-a',incomplete),'acct-a',incomplete),false);
+  }
+  assert.equal(takeoverBindingMatches(createTakeoverBinding('',mac),'',mac),false);
+  const windows={...mac,macProtocol:false,windowsProtocol:true,platformLabel:'Windows'};
+  assert.equal(takeoverBindingMatches(createTakeoverBinding('acct-a',windows),'acct-a',{...windows,platformLabel:'HarmonyOS'}),false);
+  assert.equal(takeoverBindingMatches(binding, 'acct-b', mac), false);
+  const changedPlatform = deviceCards([{ ...row, fields: { ...row.fields, platform: 1, os: 'Windows' } }], false)[0];
+  assert.equal(changedPlatform.key, mac.key);
+  assert.equal(changedPlatform.name, mac.name);
+  assert.equal(changedPlatform.macProtocol, false);
+  assert.equal(takeoverBindingMatches(binding, 'acct-a', changedPlatform), false);
+  const changedParticipant = deviceCards([{ ...row, participantToken: 'tok-2' }], false)[0];
+  assert.equal(takeoverBindingMatches(binding, 'acct-a', changedParticipant), false);
+  const idle = deviceCards([{ ...row, participants: [], participantToken: 'tok-1' }], false)[0];
+  assert.equal(takeoverBindingMatches(binding, 'acct-a', idle), false);
+});
 
 test('controller names stay separate from the status prefix and keep punctuation and all participants', () => {
   const participantMarker = 'active';
@@ -193,4 +260,17 @@ test('device views share a themed system symbol and never gate desktop actions o
     assert.doesNotMatch(source, /platformLabel\s*[!=]==?\s*['"]Windows/);
     assert.match(source, /\.windowsProtocol/);
   }
+});
+
+test('takeover refresh is independent and cannot fall back to a cached participant',async()=>{
+  const src=read('Devices.ets');
+  const start=src.indexOf('  private async freshTarget(');
+  const body=src.slice(start,src.indexOf('\n  }',start)+4);
+  const calls=[];
+  const client={view:{loggedIn:true,devicesUpdatedAtMs:20},refreshDevices:async(...args)=>{calls.push(args);return false;}};
+  const page=vm.runInNewContext(stripTypeScriptTypes('new class { '+body+' }()'),{client});
+  Object.assign(page,{visible:true,actionEpoch:0,rebuild(){},cards:[{key,name:'Mac',connectable:true}]});
+  assert.equal(await page.freshTarget(key,'Mac',true),undefined);
+  assert.deepEqual(calls,[[true,true]]);
+  assert.equal((await page.freshTarget(key,'Mac')).key,key);
 });

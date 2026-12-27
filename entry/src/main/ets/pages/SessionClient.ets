@@ -18,7 +18,7 @@ import { pcPlatform } from '../pc/PcHostModel';
 import { client } from './AuthClient';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { CursorShapeData, isValidCursorShape } from './RemoteCursorModel';
-import { invoke as invokeNative, wsCall, revokeClipboard as revokeNativeClipboard, cursorState, startVideo, stopVideo, hardStopVideo, videoStatus, videoMetrics, videoSlotMetrics, audioStop } from 'libs3c.so';
+import { invoke as invokeNative, wsCall, revokeClipboard as revokeNativeClipboard, cancelSettings as cancelNativeSettings, cursorState, startVideo, stopVideo, hardStopVideo, videoStatus, videoMetrics, videoSlotMetrics, audioStop } from 'libs3c.so';
 import { DesktopPlatform, MobileDesktopReturn, recoverableDesktopFailure, remoteFailureMessage } from './RemoteConnectionModel';
 import { diag, httpStatusValue } from './ConnectionDiagnostics';
 function invoke(payload:string,slot:number=client.activeSlot()):Promise<string>{return invokeNative(payload,false,slot);}
@@ -49,7 +49,7 @@ interface PeerReply {iceCheckingAt?:number;iceConnectedAt?:number;portMapping?:P
 interface EmptyIceConfig {iceServers:string[];}
 interface FileDiagnostic {state?:string;error?:string;sentMessages?:number;correlatedAcks?:number;entries?:Object[];}
 interface Candidate { candidate:string;sdpMid:string;sdpMLineIndex:number; }
-interface Command {op:string;revokeClipboard?:boolean;roomGeneration?:number;allowLeaveRetry?:boolean;leaveGeneration?:number;retry?:boolean;acknowledged?:boolean;ruleId?:number;multiVideo?:boolean;renderSlot?:number;videoGeneration?:number;watch?:boolean;filesOnly?:boolean;catalogOnly?:boolean;lockOnly?:boolean;terminalOnly?:boolean;portMapping?:PortMappingOptions;connectId?:string;connectCode?:string;legacy?:boolean;offerDelayMs?:number;text?:string;base64?:string;nowMs?:number;deviceKey?:string;confirmed?:boolean;forceJoin?:boolean;forceJoinConfirmed?:boolean;id?:number;httpStatus?:number;body?:string;sdp?:string;candidate?:Object;config?:Object;event?:Object;events?:RemoteInput[];viewerWidth?:number;viewerHeight?:number;viewerRefresh?:number;preferredFps?:number;captureWindowsCursor?:boolean;collectDiagnostics?:boolean;}
+interface Command {op:string;participantToken?:string;revokeClipboard?:boolean;roomGeneration?:number;allowLeaveRetry?:boolean;leaveGeneration?:number;retry?:boolean;acknowledged?:boolean;ruleId?:number;multiVideo?:boolean;renderSlot?:number;videoGeneration?:number;watch?:boolean;filesOnly?:boolean;catalogOnly?:boolean;lockOnly?:boolean;terminalOnly?:boolean;portMapping?:PortMappingOptions;connectId?:string;connectCode?:string;legacy?:boolean;offerDelayMs?:number;text?:string;base64?:string;nowMs?:number;deviceKey?:string;confirmed?:boolean;forceJoin?:boolean;forceJoinConfirmed?:boolean;id?:number;httpStatus?:number;body?:string;sdp?:string;candidate?:Object;config?:Object;event?:Object;events?:RemoteInput[];viewerWidth?:number;viewerHeight?:number;viewerRefresh?:number;preferredFps?:number;captureWindowsCursor?:boolean;collectDiagnostics?:boolean;}
 export interface WindowsUnlockReply {ok?:boolean;available?:boolean;enrolled?:boolean;enabled?:boolean;submissionAllowed?:boolean;reenrollmentRequired?:boolean;reason?:string;error?:string;sent?:boolean;}
 class SessionClient {
   private lastIceTick:number=0;
@@ -127,6 +127,11 @@ class SessionClient {
   resetCursorShape():void {
     this.cursorRevision=0;
     this.cursorShapeData=undefined;
+  }
+  private applyCursorTarget(target:string|undefined):void {
+    if(!target){return;}
+    this.cursorTargetOs=target;
+    if(target==='mac'){this.cursorCaptureFlag=false;this.resetCursorShape();}
   }
   private decoderPreference():number{return this.decoderOverride===1||this.deviceCodecOverride===1||this.isHarmonyTarget()?1:this.videoCodecPreference;}
   get harmonyDesktop():boolean{return this.isHarmonyTarget();}
@@ -358,7 +363,7 @@ class SessionClient {
   get detailSessionActive():boolean{return this.detailOwner!==0;}
   acquireDetailSession(lock:boolean):number{if(this.detailOwner||this.busy||this.closing){return 0;}this.detailOwner=++this.detailSerial;this.detailLock=lock;this.watch=true;this.inputPaused=true;this.notifyState();return this.detailOwner;}
   ownsDetailSession(owner:number):boolean{return owner>0&&this.detailOwner===owner;}
-  async selectDetailDevice(owner:number,key:string,name:string):Promise<boolean>{if(!this.ownsDetailSession(owner)||this.busy||this.closing){return false;}const r=await this.command({op:'select_device',deviceKey:key});if(!this.ownsDetailSession(owner)||!r.selectionValid||(this.detailLock&&r.macTarget)){return false;}this.cursorTargetOs=r.macTarget?'mac':'';this.selected=key;this.harmonyTargetKey=r.harmonyHost===true?key:'';this.deviceName=name;return true;}
+  async selectDetailDevice(owner:number,key:string,name:string):Promise<boolean>{if(!this.ownsDetailSession(owner)||this.busy||this.closing){return false;}const r=await this.command({op:'select_device',deviceKey:key});if(!this.ownsDetailSession(owner)||!r.selectionValid||(this.detailLock&&r.macTarget)){return false;}this.cursorTargetOs=r.macTarget?'mac':'';this.cursorCaptureFlag=false;this.resetCursorShape();this.selected=key;this.harmonyTargetKey=r.harmonyHost===true?key:'';this.deviceName=name;return true;}
   detailSurface(owner:number,id:string,width:number,height:number):void{if(this.ownsDetailSession(owner)){this.setSurface(id);this.setViewport(width,height);}}
   clearDetailSurface(owner:number,id:string):void{if(this.ownsDetailSession(owner)){this.surfaceDestroyed(id);}}
   async cancelDetailSession(owner:number):Promise<void>{if(this.ownsDetailSession(owner)&&(this.busy||this.closing||this.selected.length>0)){await this.cancel('user_cancel');}}
@@ -443,6 +448,11 @@ class SessionClient {
 
   private peerGeneration:number=0;
   private clipboardRevision:number=0;
+  private settingRevision:number=0;
+  private cancelSettingsNow():void {
+    if(!this.peer||this.dataOnly||!this.peerGeneration){return;}
+    try{cancelNativeSettings(this.peerGeneration,++this.settingRevision);}catch(_){}
+  }
   private revokeClipboardNow():boolean {
     this.clipboardRevision++;
     if(!this.peer||this.dataOnly||!this.peerGeneration){return false;}
@@ -487,6 +497,8 @@ class SessionClient {
     try{await this.chain;return result;}finally{this.terminalPending=false;}
   }
   watch:boolean=false;inputPaused:boolean=false;displayBlocked:boolean=false;displayText:string='';private displayEpoch:number=0;private metricsAt:number=0;
+  private directLockIntent:boolean=false;
+  setDirectLockIntent(value:boolean):void{this.directLockIntent=value===true;}
   private displayState(state:DisplayState):void{if(state.displayEpoch!==this.displayEpoch){this.displayEpoch=state.displayEpoch;this.pendingPointer=undefined;this.inputGeneration++;this.resetInputObservers();}this.displayBlocked=state.inputBlocked;this.displayText=displayStatus(state);}
   pauseInput(value:boolean):void{if(this.closing){return;}this.inputPaused=value;if(value){this.releaseInputs();}}
   async setting(request:SettingRequest,rememberFps:boolean=true):Promise<string>{
@@ -494,8 +506,28 @@ class SessionClient {
     if(this.multi&&['resolution','quality','fps','chroma'].includes(request.kind)){return '{"error":"multi_screen_setting_unavailable"}';}
     if(this.filesOnly||this.catalogOnly||!this.detailSettingAllowed(request)){return '{"error":"detail_read_only_session"}';}
     if(!this.busy||!this.controlOpen||this.closing){return JSON.stringify({error:"control_not_open"});}
+    const lockSetting=request.kind==='lock_now'||request.kind==='auto_lock';
+    const ownedLock=!this.macTarget&&!this.assistancePending&&/^[a-f0-9]{64}$/.test(this.selected)&&request.kind==='lock_now';
+    const detailLockAllowed=ownedLock&&!!this.detailOwner&&this.detailLock===true;
+    const directLockAllowed=ownedLock&&this.directLockIntent===true;
+    if(directLockAllowed){this.directLockIntent=false;}
+    if(lockSetting&&!detailLockAllowed&&!directLockAllowed&&(this.watch||this.selected==='assistance'||this.assistancePending||!!this.detailOwner)){
+      return '{"error":"lock_setting_role_forbidden"}';
+    }
+    if(this.macTarget){
+      if(request.kind==='privacy'){
+        if(request.value===3){return '{"error":"mac_privacy_screenoff_unsupported"}';}
+        if(request.value!==1&&request.value!==2){return '{"error":"invalid_privacy_mode"}';}
+        if(request.value===2&&center.view.privacySupport!==1&&center.view.privacySupport!==2){return '{"error":"remote_privacy_capability_required"}';}
+        if(request.value===1&&center.view.privacySupport<1&&!center.view.privacyOwned){return '{"error":"remote_privacy_capability_required"}';}
+      }
+      if(request.kind==='auto_lock'&&!center.view.autoLockSupported){return '{"error":"remote_auto_lock_capability_required"}';}
+      if(request.kind==='host_mute'){return '{"error":"mac_desktop_only"}';}
+      if(request.kind==='reboot'||request.kind==='shutdown'){return '{"error":"mac_power_unsupported"}';}
+    }
     if(["lock_now","reboot","shutdown","privacy"].includes(request.kind)&&(!this.foreground||!this.windowActive)){return '{"error":"active_foreground_session_required"}';}
     const run=this.epoch;const target=this.selected;if(request.kind==='watch'&&request.enabled){try{micNative.stop();}catch(_){}this.watch=true;this.releaseInputs();}
+    const revision=this.settingRevision;
     const resolution=request.kind==='resolution';const previousBlock=this.displayBlocked;if(resolution){this.displayBlocked=true;this.releaseInputs();}
     let reply:string='{"error":"session_changed"}';
     this.chain=this.chain.then(async()=>{
@@ -505,7 +537,10 @@ class SessionClient {
       const previousScreen=this.primaryScreen;
       const previousMode=center.view.privacyCurrent;
       if(privacy){this.privacySwitchUntil=0;}
-      reply=await invoke(JSON.stringify({op:"peer_setting",event:request}));
+      const cancellable=privacy||request.kind==='auto_lock';
+      if(cancellable&&revision!==this.settingRevision){reply='{"error":"setting_cancelled"}';return;}
+      if(lockSetting&&!detailLockAllowed&&!directLockAllowed&&this.watch){reply='{"error":"lock_setting_role_forbidden"}';return;}
+      reply=await invoke(JSON.stringify({op:"peer_setting",event:request,roomGeneration:cancellable?this.peerGeneration:undefined,settingRevision:cancellable?revision:undefined}));
       if(run!==this.epoch||this.closing){reply='{"error":"session_changed"}';return;}
       const p=JSON.parse(reply) as SettingReply;
       if(before?.inventoryReceived&&p.sent&&!p.error&&p.remoteAck!==false&&typeof request.value==='number'&&
@@ -551,7 +586,7 @@ class SessionClient {
         this.latestDisplay=p.display;
         if(v.renderedEpoch===p.display.displayEpoch&&(v.width||0)>0&&(v.height||0)>0){
           this.frameWidth=v.width||this.frameWidth;this.frameHeight=v.height||this.frameHeight;this.displayState(p.display);
-        }else{this.displayState(p.display);if(p.display.changeKind){this.displayBlocked=true;}}
+        }else{this.displayState(p.display);if(p.display.changeKind&&p.display.changeKind!=='fallback'){this.displayBlocked=true;}}
       }
     }
     center.sample(p,v,this.frameWidth,this.frameHeight,!!multi);
@@ -748,6 +783,7 @@ class SessionClient {
   private resetInputObservers():void {this.inputResets.forEach((fn:()=>void)=>{try{fn();}catch(_){}});}
   releaseInputs():void {
     if(this.closing){return;}
+    this.cancelSettingsNow();
     const revokeClipboard=this.watch||!this.foreground;
     if(revokeClipboard&&this.peer&&!this.dataOnly&&this.peerGeneration&&!this.revokeClipboardNow()){
       this.cancel('clipboard_revoke_failed');return;
@@ -786,19 +822,19 @@ class SessionClient {
     this.chain=this.chain.then(async()=>{try{if(run===this.epoch){await this.apply(await this.command(c),run);}}finally{this.pending--;}}).catch(()=>{if(run===this.epoch){this.cancel('bridge_failure');}});
   }
   private selectionSequence:number=0;
-  async select(deviceKey:string,name:string='',current:()=>boolean=()=>true,expected?:DesktopPlatform):Promise<boolean>{
+  async select(deviceKey:string,name:string='',current:()=>boolean=()=>true,expected?:DesktopPlatform,participantToken?:string):Promise<boolean>{
     if(this.codecRetrying){this.codecRetryCancelled=true;return false;}
     if(this.detailOwner||this.busy||this.closing||!current()){return false;}
     if(this.mobileDesktopReturn&&this.mobileDesktopReturn.deviceKey!==deviceKey){this.setMobileDesktopRoute('');}
     const attempt=++this.selectionSequence;
-    const result=await this.command({op:'select_device',deviceKey:deviceKey});
+    const result=await this.command({op:'select_device',deviceKey:deviceKey,participantToken:participantToken});
     if(attempt!==this.selectionSequence||this.detailOwner||this.busy||this.closing||!current()){return false;}
     if(!result.selectionValid){this.show(result.error||'选择失败');return false;}
     if(expected&&(result.macTarget!==expected.macTarget||result.harmonyHost!==expected.harmonyHost)){
       this.selected='';this.harmonyTargetKey='';this.cursorTargetOs='';
       this.lastFailure='device_selection_changed';this.show('设备平台已变化，请返回设备列表重新确认');return false;
     }
-    this.cursorTargetOs=result.macTarget?'mac':'';
+    this.cursorTargetOs=result.macTarget?'mac':'';this.cursorCaptureFlag=false;this.resetCursorShape();
     this.selected=deviceKey;this.harmonyTargetKey=result.harmonyHost===true?deviceKey:'';
     this.joinBusy=false;this.joinBusyDeviceKey='';
     this.deviceName=name;this.show('已选择设备，等待本人确认');return true;
@@ -809,7 +845,7 @@ class SessionClient {
   prepareAssistance(id:string,code:string):boolean {
     if(this.codecRetrying){this.codecRetryCancelled=true;return false;}
     if(this.busy||this.closing||!id.trim()||id.length>256||!code.trim()||code.length>1024||/[\u0000-\u001f\u007f]/.test(id+code)){return false;}
-    this.assistanceTarget='';this.assistanceId=id;this.assistanceCode=code;this.cursorTargetOs='';this.selected='assistance';this.deviceName='远程协助';return true;
+    this.assistanceTarget='';this.assistanceId=id;this.assistanceCode=code;this.cursorTargetOs='';this.cursorCaptureFlag=false;this.resetCursorShape();this.selected='assistance';this.deviceName='远程协助';return true;
   }
   clearAssistance():void {this.assistanceId='';this.assistanceCode='';}
   async joinAssistance():Promise<void> {await this.joinConfirmed('assistance');}
@@ -847,15 +883,15 @@ class SessionClient {
       if(!this.dataOnly&&!await this.prepareVideo(run)){if(run===this.epoch){await this.cancel(this.preparingFailure||'video/initialize_unclassified code=-103 kind=local');}return;}if(run!==this.epoch){return;}
       this.markTiming(this.roomCodec===2?'hevc':'avc');
       const allowForce=forceJoin===true&&!retryH264&&!assist&&!this.dataOnly&&!this.detailOwner&&/^[a-f0-9]{64}$/.test(deviceKey);
-      const cursorPreference=!this.macTarget&&this.videoPreferences?.loadWindowsCursorCapture();
-      this.cursorCaptureFlag=cursorPreference===true;
+      const cursorPreference=!this.macTarget&&!assist&&this.selected!=='assistance'?this.videoPreferences?.loadWindowsCursorCapture():false;
+      this.cursorCaptureFlag=!this.macTarget&&cursorPreference===true;
       this.resetCursorShape();
       const r=await this.command({op:assist?'assist_join':'join',connectId:assist?this.assistanceId:undefined,connectCode:assist?this.assistanceCode:undefined,deviceKey:deviceKey,confirmed:true,forceJoin:allowForce?true:undefined,forceJoinConfirmed:allowForce?true:undefined,watch:this.watch||this.detailOwner!==0||this.filesOnly||this.catalogOnly||this.lockOnly,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,portMapping:this.portMappingOptions,offerDelayMs:this.offerDelayMs,viewerWidth:this.viewerWidth,viewerHeight:this.viewerHeight,viewerRefresh:this.viewerRefresh,preferredFps:this.pendingViewerFps||undefined,captureWindowsCursor:cursorPreference,multiVideo:!!this.multi,renderSlot:this.multi?0:undefined,videoGeneration:this.multi?this.preparedGeneration:undefined});
       if(run!==this.epoch){if(r.request){r.request.body='';r.request.headers={};r.request.url='';}return;}
       if(assist){this.assistanceTarget=r.assistanceTarget||'';}
       const roomTarget=assist?this.assistanceTarget:deviceKey;
-      if(r.cursorTarget){this.cursorTargetOs=r.cursorTarget;hilog.info(0x0303,'UUCursor','stage=target run=%{public}d os=%{public}s preference=%{public}d',run,r.cursorTarget,cursorPreference?1:0);}
-      if(!r.request){await this.cancel(r.error==='mac_desktop_only'?'Mac 仅支持单屏桌面和观看':r.error||'未生成房间请求');return;}
+      if(r.cursorTarget){this.applyCursorTarget(r.cursorTarget);hilog.info(0x0303,'UUCursor','stage=target run=%{public}d os=%{public}s preference=%{public}d',run,r.cursorTarget,cursorPreference?1:0);}
+      if(!r.request){await this.cancel(r.error==='control_session_changed'?'控制参与者已变化，请返回设备列表重新确认接管':r.error==='mac_desktop_only'?'Mac 暂不支持该工具或连接方式':r.error||'未生成房间请求');return;}
       this.markTiming('http');
       const req=r.request;let sentHeaders:Record<string,string>=req.headers;let sentStatus:number=0;const task=http.createHttp();this.request=task;this.show(assist?'正在发起已确认的远程协助':this.macTarget?'正在连接 Mac 桌面':'正在加入已确认的自有设备；可能启动 Windows 会话');
       try{let response=await task.request(req.url,{method:http.RequestMethod.POST,header:req.headers,extraData:req.body,connectTimeout:12000,readTimeout:12000,expectDataType:http.HttpDataType.STRING,usingCache:false});if(run!==this.epoch){return;}
@@ -880,7 +916,7 @@ class SessionClient {
         hilog.info(0x0303,'UUS5','join http=%{public}d code=%{public}d passed=%{public}d',out.joinHttp||0,out.joinCode||0,out.joinPassed?1:0);
         if(out.error==='publisher_platform_mismatch'){await this.cancel(assist?'协助设备平台未确认或暂不支持':'房间平台与已选设备不一致，请刷新设备列表');return;}
         if(out.joinPassed&&roomTarget&&this.unconfirmedTarget===roomTarget&&this.cloudCleanupUnconfirmed){this.clearUnconfirmedLeave();}
-        if(out.cursorTarget){this.cursorTargetOs=out.cursorTarget;}
+        if(out.cursorTarget){this.applyCursorTarget(out.cursorTarget);}
         if(out.joinCode===2002){
           // The H.264 retry tears the old room down and reconnects immediately; the cloud may
           // still be releasing it. Back off briefly instead of surfacing a false 2002 failure.
@@ -914,7 +950,11 @@ class SessionClient {
           if(this.portMappingOptions||this.dataOnly){
             await this.cancel('目标正在被其他设备控制（2002），请先在设备详情断开控制或接管桌面');return;
           }
-          if(this.macTarget){await this.cancel('Mac 正在被其他设备控制，请结束原会话后重试');return;}
+          if(this.macTarget){
+            // 2002 绝不自动 force_join；仅在用户点击接管并二次确认后由显式 forceJoin 进入。
+            await this.cancel(forceJoin?'Mac 接管未完成（2002），对方会话可能未释放或已拒绝接管，请稍后重试':'Mac 正在被其他设备控制，请结束原会话后重试，或在设备详情确认接管');
+            return;
+          }
           if(!assist&&!this.detailOwner){
             const busyReason='目标设备正在被其他设备控制（2002）';
             await this.cancel(busyReason);
@@ -925,7 +965,11 @@ class SessionClient {
             return;
           }
           await this.cancel('目标正在被其他设备控制（2002），请先断开控制或接管桌面');return;
-        }if(out.joinPassed){this.markTiming('joined');this.began=Date.now();}await this.apply(out,run);if(run===this.epoch&&this.busy){this.startTimer(run);}
+        }
+        if(forceJoin&&this.macTarget&&!out.joinPassed){
+          await this.cancel('Mac 接管被拒绝或未完成（服务代码 '+(out.joinCode===undefined?-1:out.joinCode)+'），可直接重试普通连接');return;
+        }
+        if(out.joinPassed){this.markTiming('joined');this.began=Date.now();}await this.apply(out,run);if(run===this.epoch&&this.busy){this.startTimer(run);}
       }finally{
         if(run===this.epoch){this.clearAssistance();}
         if(this.request===task){this.request=undefined;task.destroy();}
@@ -1016,7 +1060,7 @@ class SessionClient {
     if(run!==this.epoch){return;}
     if(r.peerConfig){
       this.markTiming('peerStart');
-      const p=await this.peerCommand({op:'peer_start',roomGeneration:r.roomGeneration,config:r.peerConfig,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,multiVideo:!!this.multi});if(run!==this.epoch){return;}if(p.error||!p.offer){await this.cancel(p.error||'missing_offer');return;}this.peerGeneration=r.roomGeneration||0;this.clipboardRevision=0;this.peer=true;const lines=p.offer.split('\r\n');
+      const p=await this.peerCommand({op:'peer_start',roomGeneration:r.roomGeneration,config:r.peerConfig,filesOnly:this.filesOnly,catalogOnly:this.catalogOnly,lockOnly:this.lockOnly,terminalOnly:this.terminalOnly,multiVideo:!!this.multi});if(run!==this.epoch){return;}if(p.error||!p.offer){await this.cancel(p.error||'missing_offer');return;}this.peerGeneration=r.roomGeneration||0;this.clipboardRevision=0;this.settingRevision=0;this.peer=true;const lines=p.offer.split('\r\n');
       hilog.info(0x0303,'UUS5','real_offer app=%{public}d audio=%{public}d video=%{public}d quic=%{public}d max_message=%{public}d delay_ms=0',lines.filter((l:string)=>l.startsWith('m=application')).length,lines.filter((l:string)=>l.startsWith('m=audio')).length,lines.filter((l:string)=>l.startsWith('m=video')).length,p.offer.includes('a=x-uuremote-quic')?1:0,p.offer.includes('a=max-message-size:262144')?1:0);
       hilog.info(0x0303,'UUS5','offer_extensions videoCount=%{public}d hasMid=%{public}d hasRid=%{public}d hasRepairedRid=%{public}d',lines.filter((l:string)=>l.startsWith('m=video')).length,lines.some((l:string)=>l.startsWith('a=extmap:')&&l.includes('urn:ietf:params:rtp-hdrext:sdes:mid'))?1:0,lines.some((l:string)=>l.startsWith('a=extmap:')&&l.includes('urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id'))?1:0,lines.some((l:string)=>l.startsWith('a=extmap:')&&l.includes('urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id'))?1:0);
       await this.apply(await this.command({op:'signal_offer',sdp:p.offer}),run);p.offer='';
@@ -1041,7 +1085,7 @@ class SessionClient {
       if(!selected.selectionValid||selected.macTarget!==expectedMac||selected.harmonyHost!==expectedHarmony){
         this.lastFailure='device_selection_changed';this.show('设备平台已变化，请刷新列表后重新选择');return true;
       }
-      this.cursorTargetOs=expectedMac?'mac':'';
+      this.cursorTargetOs=expectedMac?'mac':'';if(expectedMac){this.cursorCaptureFlag=false;this.resetCursorShape();}
       this.harmonyTargetKey=expectedHarmony?key:'';
       this.selected=key;this.deviceName=name;this.watch=watch;this.multiRequested=multi;this.decoderOverride=1;this.deviceCodecOverride=1;
       // Remember this device needs H.264 so the next reconnect skips the failing H.265 attempt.
@@ -1365,6 +1409,7 @@ class SessionClient {
     // Invalidate input, selection and transport callbacks in the same turn as
     // navigation. Publish the task before calling observers that can re-enter.
     this.closing=true;
+    this.cancelSettingsNow();
     if(this.peer&&!this.dataOnly&&this.peerGeneration&&!this.revokeClipboardNow()){
       hilog.warn(0x0303,'UUS5','clipboard_revoke_retry_at_release');
     }
@@ -1391,6 +1436,10 @@ class SessionClient {
     if(this.videoTask&&!this.videoSettled){try{hardStopVideo();}catch(_){stopVideo();}}
     center.updateConnection();this.notifyState();
     return task;
+  }
+  // verified_leave_only：协助退房只使用协助响应核实过的唯一参与者路由，禁止整机 clear。
+  private verifiedLeaveOnly(ended:Reply,target:string):boolean{
+    return ended.assistanceLeave===true||target==='assistance'||target.startsWith('assistance:');
   }
   private async performCancel(reason:string,target:string,account:string):Promise<void>{
     // Keep closing locked through the bounded POST and its ACK. A new
@@ -1439,14 +1488,21 @@ class SessionClient {
         joined=joined||ended.roomJoined===true;
         cloudUnconfirmed=joined;
         const unobserved=ended.leaveRequest?.participantBinding==='unobserved';
-        let acknowledged=ended.leaveRequest?await this.leaveOwnRoom(ended.leaveRequest):false;
+        const verifiedOnlyEarly=this.verifiedLeaveOnly(ended,target);
+        // 协助路由必须已核实唯一参与者，绝不先用安装 ID 或未观察路由发第一次清房请求。
+        const canSendFirst=!!ended.leaveRequest&&(!verifiedOnlyEarly||ended.leaveRequest.participantBinding!=='unobserved');
+        let acknowledged=canSendFirst&&ended.leaveRequest?await this.leaveOwnRoom(ended.leaveRequest):false;
         if(ended.leaveGeneration!==undefined){
           deferredGeneration=ended.leaveGeneration;
+          const verifiedOnly=this.verifiedLeaveOnly(ended,target);
           const retry=!acknowledged||unobserved;
-          if(!retry||ended.assistanceLeave||(mappingStopped&&await this.refreshParticipant(account))){
+          if(verifiedOnly&&(!ended.leaveRequest||retry&&ended.leaveRequest.participantBinding==='unobserved')){
+            // 协助路由缺失或未核实时绝不按安装 ID 盲清，也不把协助设备刷新进自有列表路由。
+            acknowledged=false;
+          }else if(!retry||verifiedOnly||(mappingStopped&&await this.refreshParticipant(account))){
             // Legacy owned rooms may clear the installation ID. Require an
             // explicit empty list before trusting that otherwise unverified ACK.
-            const verifiedEmpty=unobserved&&acknowledged&&client.view.devices.find((row)=>row.key===target)?.participants?.length===0;
+            const verifiedEmpty=!verifiedOnly&&unobserved&&acknowledged&&client.view.devices.find((row)=>row.key===target)?.participants?.length===0;
             const result=await this.finishLeave(ended.leaveGeneration,retry&&!verifiedEmpty,this.epoch);
             if(result!=='pending'){deferredGeneration=undefined;}
             acknowledged=result==='confirmed';
@@ -1463,7 +1519,7 @@ class SessionClient {
       try{await this.closeResources();}catch(_){hardStopVideo();hilog.warn(0x0303,'UUP0','cleanup_bridge_failed');}
     }finally{
       this.stopRust();
-      this.roomJoined=false;this.busy=false;this.controlOpen=false;this.touchSupport=0;this.controlEcho=false;this.fileChannelOpen=false;this.firstFrame=false;this.cursorTargetOs='';this.cursorCaptureFlag=false;this.resetCursorShape();
+      this.roomJoined=false;this.busy=false;this.controlOpen=false;this.touchSupport=0;this.controlEcho=false;this.fileChannelOpen=false;this.firstFrame=false;this.cursorTargetOs='';this.cursorCaptureFlag=false;this.directLockIntent=false;this.resetCursorShape();
       const normal=userEnded||reconnecting||reason==='codec_fallback';
       if(!normal){this.lastFailure=reason;if(!portMapping){hilog.error(0x0303,'UUP0','session_failure=%{public}s connection=%{public}s diagnostics=%{public}s',reason,this.lastConnectionSummary,this.diagnostic);}}
       let cleanupOk=false;
@@ -1483,7 +1539,8 @@ class SessionClient {
       if(cloudUnconfirmed){
         this.unconfirmedTarget=target;this.unconfirmedAccount=account;this.pendingLeaveGeneration=deferredGeneration;
       }else if(joined&&target===this.unconfirmedTarget&&account===this.unconfirmedAccount){this.clearUnconfirmedLeave();}
-      this.text=portMapping?(normal?'已停止端口映射':'端口映射已结束'):normal?(cleanupOk?(cloudUnconfirmed?'已断开':'已断开，资源已释放'):'已断开，视频清理未完成，请重启应用后重试'):remoteFailureMessage(reason);
+      const friendlyFailure=reason==='Mac 正在被其他设备控制，请结束原会话后重试，或在设备详情确认接管'||reason.startsWith('Mac 接管未完成（2002）')||reason.startsWith('Mac 接管被拒绝或未完成（');
+      this.text=portMapping?(normal?'已停止端口映射':'端口映射已结束'):normal?(cleanupOk?(cloudUnconfirmed?'已断开':'已断开，资源已释放'):'已断开，视频清理未完成，请重启应用后重试'):friendlyFailure?reason:remoteFailureMessage(reason);
       if(cloudUnconfirmed){this.text+='，云端清理未确认，请刷新设备列表后重试';}
     }
   }

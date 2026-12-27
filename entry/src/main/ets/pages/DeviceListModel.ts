@@ -31,6 +31,23 @@ export interface DeviceCard {
   actionLabel: string;
   rank: number;
 }
+export interface TakeoverBinding {
+  account: string;
+  key: string;
+  name: string;
+  platform: string;
+  participant: string;
+}
+export function takeoverPlatform(card: DeviceCard): string {
+  return card.macProtocol ? 'mac' : card.windowsProtocol ? (card.platformLabel === 'HarmonyOS' ? 'harmony' : 'windows') : 'unknown';
+}
+export function createTakeoverBinding(account: string, card: DeviceCard): TakeoverBinding {
+  return { account: account, key: card.key, name: card.name, platform: takeoverPlatform(card), participant: card.participantToken };
+}
+export function takeoverBindingMatches(expected: TakeoverBinding | undefined, account: string, card: DeviceCard): boolean {
+  return !!expected && !!account && !!expected.participant && expected.platform !== 'unknown' && expected.account === account && expected.key === card.key && expected.name === card.name &&
+    expected.platform === takeoverPlatform(card) && expected.participant === card.participantToken && card.controlState === 'active';
+}
 export const DEVICE_FRESH_MS: number = 60000;
 export function listIsStale(updatedAt: number, failed: boolean, now: number): boolean {
   return failed || !(updatedAt > 0) || now < updatedAt || now - updatedAt >= DEVICE_FRESH_MS;

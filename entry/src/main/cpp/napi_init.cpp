@@ -12,7 +12,7 @@
 #include <memory>
 #include <cstdint>
 extern "C" {
-char* s3a_call(unsigned,const char*); char* s5_ws_call(const char*); char* s5_cursor_state(uint64_t); int s5_revoke_clipboard(uint64_t,uint64_t); char* s3a_export(unsigned,unsigned); int s3a_import(unsigned,unsigned,const char*);
+char* s3a_call(unsigned,const char*); char* s5_ws_call(const char*); char* s5_cursor_state(uint64_t); int s5_revoke_clipboard(uint64_t,uint64_t); int s5_cancel_settings(uint64_t,uint64_t); char* s3a_export(unsigned,unsigned); int s3a_import(unsigned,unsigned,const char*);
 void s3a_free(char*); void s3a_clear(unsigned); void s3a_clear_all();
 bool s3a_validate_restore(unsigned,bool expected);
 int s5_unlock_binding(char*,size_t,uint64_t*);
@@ -511,6 +511,17 @@ napi_value RevokeClipboard(napi_env env, napi_callback_info info) {
   napi_get_boolean(env, revoked, &result);
   return result;
 }
+napi_value CancelSettings(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2], result;
+  int64_t generation = 0, revision = 0;
+  const bool revoked = napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok &&
+      argc == 2 && napi_get_value_int64(env, args[0], &generation) == napi_ok &&
+      napi_get_value_int64(env, args[1], &revision) == napi_ok && generation > 0 && revision > 0 &&
+      s5_cancel_settings(generation, revision) == 1;
+  napi_get_boolean(env, revoked, &result);
+  return result;
+}
 napi_value CursorState(napi_env env, napi_callback_info info) {
   size_t argc = 1;
   napi_value args[1];
@@ -533,7 +544,7 @@ napi_value CursorState(napi_env env, napi_callback_info info) {
   s3a_free(out);
   return result;
 }
-napi_value Init(napi_env env,napi_value exports){napi_property_descriptor p[]={ {"invoke",nullptr,Invoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"wsCall",nullptr,WsInvoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"revokeClipboard",nullptr,RevokeClipboard,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cursorState",nullptr,CursorState,nullptr,nullptr,nullptr,napi_default,nullptr} };napi_define_properties(env,exports,3,p);napi_property_descriptor vault[]={ {"windowsUnlockEnroll",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(1)}, {"windowsUnlockStatus",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(2)}, {"windowsUnlockSetEnabled",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(3)}, {"windowsUnlockDelete",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(4)}, {"windowsUnlockUse",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(5)} };napi_define_properties(env,exports,5,vault);S4VideoExports(env,exports);InitAdvancedAudio(env,exports);napi_add_env_cleanup_hook(env,Cleanup,nullptr);return exports;}
+napi_value Init(napi_env env,napi_value exports){napi_property_descriptor p[]={ {"invoke",nullptr,Invoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"wsCall",nullptr,WsInvoke,nullptr,nullptr,nullptr,napi_default,nullptr}, {"revokeClipboard",nullptr,RevokeClipboard,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cancelSettings",nullptr,CancelSettings,nullptr,nullptr,nullptr,napi_default,nullptr}, {"cursorState",nullptr,CursorState,nullptr,nullptr,nullptr,napi_default,nullptr} };napi_define_properties(env,exports,sizeof(p)/sizeof(p[0]),p);napi_property_descriptor vault[]={ {"windowsUnlockEnroll",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(1)}, {"windowsUnlockStatus",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(2)}, {"windowsUnlockSetEnabled",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(3)}, {"windowsUnlockDelete",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(4)}, {"windowsUnlockUse",nullptr,VaultInvoke,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void*>(5)} };napi_define_properties(env,exports,5,vault);S4VideoExports(env,exports);InitAdvancedAudio(env,exports);napi_add_env_cleanup_hook(env,Cleanup,nullptr);return exports;}
 napi_module module={1,0,nullptr,Init,"s3c",nullptr,{0}};
 }
 extern "C" __attribute__((constructor)) void Register(){napi_module_register(&module);}

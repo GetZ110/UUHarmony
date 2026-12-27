@@ -16,8 +16,8 @@ pub(crate) const FPS_TIERS: [u64; 4] = [30, 60, 90, 144];
 pub(crate) fn fps_option(fps:u64)->u64 { FPS_TIERS.iter().position(|&rate|rate==fps).map_or(1, |index|index as u64+1) }
 pub(crate) fn tier_at_most(limit:u64)->u64 { FPS_TIERS.iter().rev().copied().find(|&f|f<=limit).unwrap_or(30) }
 #[derive(Clone)]pub struct Setting {pub seq:u64,pub request:Value,pub sent:usize,pub total:usize,pub ack:Option<bool>,pub rpc:bool}
-pub struct Center {codec:u64,chroma:u64,cursor_capture:bool,decoder_width:u32,decoder_height:u32,observed_size:Option<(u32,u32)>,decoder_fps:u64,initial_fps:u64,unlock:crate::unlock::UnlockLifecycle,pub next:u64,pub history:VecDeque<Setting>,pub reported:Value,pub sync_count:u64,pub remote_fps:Option<u64>,pub remote_width:Option<u64>,pub remote_height:Option<u64>,pub remote_codec:Option<u64>,pub codec_negotiation_count:u64,pub privacy_support:Option<u64>,pub privacy_current:Option<u64>,privacy_live:bool,pub privacy_owned:bool,pub remote_auto_lock:Option<bool>,pub auto_lock_supported:bool,pub remote_locked:Option<bool>,pub auto_unlock_supported:Option<bool>,metrics_version:u64,media_ended:bool,privacy_reply:Option<u64>,privacy_saver:Option<(u64,Option<bool>)>,privacy_error:Option<&'static str>,privacy_reply_error:Option<i64>,privacy_saver_error:Option<i64>,display_mode:Option<Value>,super_screen:Value,super_screen_began:Option<Instant>,pub last_capture_sent:Value}
-impl Default for Center {fn default()->Self{Self{codec:1,chroma:1,cursor_capture:true,decoder_width:1280,decoder_height:720,observed_size:None,decoder_fps:30,initial_fps:30,unlock:crate::unlock::UnlockLifecycle::default(),next:3_000_000,history:VecDeque::new(),reported:json!({}),sync_count:0,remote_fps:None,remote_width:None,remote_height:None,remote_codec:None,codec_negotiation_count:0,privacy_support:None,privacy_current:None,privacy_live:false,privacy_owned:false,remote_auto_lock:None,auto_lock_supported:false,remote_locked:None,auto_unlock_supported:None,metrics_version:0,media_ended:false,privacy_reply:None,privacy_saver:None,privacy_error:None,privacy_reply_error:None,privacy_saver_error:None,display_mode:None,super_screen:json!({"state":"idle","enter":Value::Null,"seq":Value::Null,"errorCode":Value::Null,"error":Value::Null}),super_screen_began:None,last_capture_sent:Value::Null}}}
+pub struct Center {codec:u64,chroma:u64,cursor_capture:bool,mac_target:bool,decoder_width:u32,decoder_height:u32,observed_size:Option<(u32,u32)>,decoder_fps:u64,initial_fps:u64,unlock:crate::unlock::UnlockLifecycle,pub next:u64,pub history:VecDeque<Setting>,pub reported:Value,pub sync_count:u64,pub remote_fps:Option<u64>,pub remote_width:Option<u64>,pub remote_height:Option<u64>,pub remote_codec:Option<u64>,pub codec_negotiation_count:u64,pub privacy_support:Option<u64>,pub privacy_current:Option<u64>,privacy_live:bool,pub privacy_owned:bool,pub remote_auto_lock:Option<bool>,pub auto_lock_supported:bool,pub remote_locked:Option<bool>,pub auto_unlock_supported:Option<bool>,metrics_version:u64,media_ended:bool,privacy_reply:Option<u64>,privacy_saver:Option<(u64,Option<bool>)>,privacy_error:Option<&'static str>,privacy_reply_error:Option<i64>,privacy_saver_error:Option<i64>,display_mode:Option<Value>,super_screen:Value,super_screen_began:Option<Instant>,pub last_capture_sent:Value}
+impl Default for Center {fn default()->Self{Self{codec:1,chroma:1,cursor_capture:true,mac_target:false,decoder_width:1280,decoder_height:720,observed_size:None,decoder_fps:30,initial_fps:30,unlock:crate::unlock::UnlockLifecycle::default(),next:3_000_000,history:VecDeque::new(),reported:json!({}),sync_count:0,remote_fps:None,remote_width:None,remote_height:None,remote_codec:None,codec_negotiation_count:0,privacy_support:None,privacy_current:None,privacy_live:false,privacy_owned:false,remote_auto_lock:None,auto_lock_supported:false,remote_locked:None,auto_unlock_supported:None,metrics_version:0,media_ended:false,privacy_reply:None,privacy_saver:None,privacy_error:None,privacy_reply_error:None,privacy_saver_error:None,display_mode:None,super_screen:json!({"state":"idle","enter":Value::Null,"seq":Value::Null,"errorCode":Value::Null,"error":Value::Null}),super_screen_began:None,last_capture_sent:Value::Null}}}
 fn rpc_request(seq:u64,case:u32,payload:&[u8])->Vec<u8>{let mut header=vec![];int(1,seq,&mut header);let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(case,payload,&mut rpc);crate::wire::envelope(seq,21,&rpc)}
 fn setting_section(data:&[u8])->bool{let Ok(fields)=decode_wire(data)else{return false};fields.iter().any(|f|match(f.number,&f.value){(1,WireValue::Varint(2))=>true,(1,WireValue::Bytes(b))=>{if b.len()>64{return false;}let mut values=vec![];let mut value=0u64;let mut shift=0;for &byte in *b{if shift>=64{return false;}value|=((byte&127)as u64)<<shift;if byte&128==0{values.push(value);value=0;shift=0;}else{shift+=7;}}shift==0&&values.contains(&2)},_=>false})}
 /// Only reuse this exact target's reported current FOLLOW_REMOTE rectangle.
@@ -28,6 +28,7 @@ fn reported_portrait_profile(enabled:bool,id:u32,screen:&Value)->Option<(u64,u64
  Some((dimension("logicalWidth")?,dimension("logicalHeight")?,dimension("width")?,dimension("height")?))
 }
 impl Center {
+ pub fn set_mac_target(&mut self, mac:bool){self.mac_target=mac;}
  pub fn set_codec(&mut self, codec:u32){self.codec=u64::from(codec);}
  pub fn set_decoder_fps(&mut self, fps:u32){self.decoder_fps=u64::from(fps);}
  pub fn set_initial_fps(&mut self, fps:u64){self.initial_fps=fps;}
@@ -113,26 +114,38 @@ impl Center {
   let width=match req.get("width"){None|Some(Value::Null)=>None,Some(v)=>Some(v.as_u64().ok_or("invalid_resolution_width")?)};
   let height=match req.get("height"){None|Some(Value::Null)=>None,Some(v)=>Some(v.as_u64().ok_or("invalid_resolution_height")?)};
   let dpi_scale=match req.get("dpiScale"){None|Some(Value::Null)=>None,Some(v)=>Some(v.as_u64().ok_or("invalid_dpi_scale")?)};
+  let logical_width=match req.get("logicalWidth"){None|Some(Value::Null)=>None,Some(v)=>Some(v.as_u64().filter(|v|(1..=32768).contains(v)).ok_or("invalid_logical_width")?)};
+  let logical_height=match req.get("logicalHeight"){None|Some(Value::Null)=>None,Some(v)=>Some(v.as_u64().filter(|v|(1..=32768).contains(v)).ok_or("invalid_logical_height")?)};
   if resolution_type.is_none()&&width.is_none()&&height.is_none()&&dpi_scale.is_none(){return Err("empty_display_mode_request")}
   let resolution_change=resolution_type.is_some()||width.is_some()||height.is_some();
-  let (f5,f6,f10)=if resolution_change {
+  if self.mac_target&&dpi_scale.is_some(){return Err("mac_dpi_unsupported")}
+  let (f5,f6,f16,f17,f10)=if self.mac_target {
+   if !resolution_change||resolution_type!=Some(4){return Err("mac_resolution_tier_required")}
    let w=width.filter(|v|(1..=32768).contains(v)).ok_or("invalid_resolution_width")?;
    let h=height.filter(|v|(1..=32768).contains(v)).ok_or("invalid_resolution_height")?;
-   (w,h,resolution_type.unwrap_or(4))
-  } else {(u64::MAX,u64::MAX,1)};
+   let lw=logical_width.ok_or("mac_logical_size_required")?;
+   let lh=logical_height.ok_or("mac_logical_size_required")?;
+   (lw,lh,w,h,4)
+  } else if resolution_change {
+   let w=width.filter(|v|(1..=32768).contains(v)).ok_or("invalid_resolution_width")?;
+   let h=height.filter(|v|(1..=32768).contains(v)).ok_or("invalid_resolution_height")?;
+   (w,h,0,0,resolution_type.unwrap_or(4))
+  } else {(u64::MAX,u64::MAX,0,0,1)};
   let f9=match dpi_scale {Some(d)=>{if !(1..=10000).contains(&d){return Err("invalid_dpi_scale")}d},None=>0};
   let fps=self.preferred_fps(false);
   let (quality,bps)=self.stream_quality(false).unwrap_or((5,None));
   let (sw,sh)=(u64::from(self.decoder_width),u64::from(self.decoder_height));
   let seq=self.next;self.next+=1;
-  let mut fields=vec![(1,fps_option(fps)),(2,quality),(crate::wire::CURSOR_CAPTURE_FIELD,self.cursor_capture.into()),(4,u64::from(id)),(5,f5),(6,f6),(7,self.chroma),(9,f9),(10,f10),(11,0),(12,4),(13,self.codec),(14,sw),(15,sh),(16,0),(17,0),(18,fps)];
+  let mut fields=vec![(1,fps_option(fps)),(2,quality),(crate::wire::CURSOR_CAPTURE_FIELD,self.cursor_capture.into()),(4,u64::from(id)),(5,f5),(6,f6),(7,self.chroma),(9,f9),(10,f10),(11,0),(12,4),(13,self.codec),(14,sw),(15,sh),(16,f16),(17,f17),(18,fps)];
+  // Preserve the Mac join policy. A mode change must not turn on Windows cursor blending.
+  if self.mac_target {fields.retain(|(field,_)|*field!=crate::wire::CURSOR_CAPTURE_FIELD);}
   if let Some(rate)=bps {fields.push((8,rate));}
-  self.last_capture_sent=json!({"seq":seq,"f1":fps_option(fps),"f2":quality,"f5":f5,"f6":f6,"f7":self.chroma,"f8":bps,"f12":4,"f13":self.codec,"f14":sw,"f15":sh,"f18":fps});
-  eprintln!("display_mode seq={seq} f1={} f2={} f5={f5} f6={f6} f7={} f8={:?} f9={f9} f10={f10} f12={} f13={} f14={sw} f15={sh}",fps_option(fps),quality,self.chroma,bps,4,self.codec);
+  self.last_capture_sent=json!({"seq":seq,"f1":fps_option(fps),"f2":quality,"f5":f5,"f6":f6,"f7":self.chroma,"f8":bps,"f12":4,"f13":self.codec,"f14":sw,"f15":sh,"f16":f16,"f17":f17,"f18":fps});
+  eprintln!("display_mode seq={seq} f1={} f2={} f5={f5} f6={f6} f7={} f8={:?} f9={f9} f10={f10} f12={} f13={} f14={sw} f15={sh} f16={f16} f17={f17}",fps_option(fps),quality,self.chroma,bps,4,self.codec);
   let packet=capture(seq,&fields);
   if self.history.len()>=32{self.history.pop_front();}
-  self.history.push_back(Setting{seq,request:json!({"kind":"display_mode","screenId":id,"resolutionType":resolution_type,"width":width,"height":height,"dpiScale":dpi_scale}),sent:0,total:1,ack:None,rpc:true});
-  self.display_mode=Some(json!({"seq":seq,"screenId":id,"resolutionType":resolution_type,"width":width,"height":height,"dpiScale":dpi_scale,"ack":Value::Null,"errorCodes":[]}));
+  self.history.push_back(Setting{seq,request:json!({"kind":"display_mode","screenId":id,"resolutionType":resolution_type,"width":width,"height":height,"logicalWidth":logical_width,"logicalHeight":logical_height,"dpiScale":dpi_scale}),sent:0,total:1,ack:None,rpc:true});
+  self.display_mode=Some(json!({"seq":seq,"screenId":id,"resolutionType":resolution_type,"width":width,"height":height,"logicalWidth":logical_width,"logicalHeight":logical_height,"dpiScale":dpi_scale,"ack":Value::Null,"errorCodes":[]}));
   Ok((seq,packet))
  }
  /// Official EnterSuperScreen(26) / QuitSuperScreen(14) RPC cases verified from
@@ -240,16 +253,17 @@ impl Center {
     vec![self.capture_snapshot(seq,fps,if native&&quality.0!=6{(4,None)}else{quality},w,h)]
    },
    // Fixed upstream system_actions.rs: dedicated actions, never shell/keyboard commands.
-   "lock_now"|"reboot"|"shutdown"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}vec![action(seq,match kind{"lock_now"=>10,"reboot"=>9,_=>12},None)]},
+   "lock_now"|"reboot"|"shutdown"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}if self.mac_target&&kind!="lock_now"{return Err("mac_power_unsupported")}vec![action(seq,match kind{"lock_now"=>10,"reboot"=>9,_=>12},None)]},
    "privacy"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}
     let mode=e["value"].as_u64().filter(|n|[1,2,3].contains(n)).ok_or("invalid_privacy_mode")?;
+    if self.mac_target&&mode==3{return Err("mac_privacy_screenoff_unsupported")}
     if mode==3&&self.privacy_support!=Some(2){return Err("remote_privacy_capability_required")}
     if mode==2&&!matches!(self.privacy_support,Some(1|2)){return Err("remote_privacy_capability_required")}
     if mode==1&&self.privacy_support.is_none()&&!self.privacy_owned{return Err("remote_privacy_capability_required")}
     self.privacy_error=None;self.privacy_reply_error=None;self.privacy_saver_error=None;let mut header=vec![];int(1,seq,&mut header);let mut request=vec![];int(1,u64::from(mode!=1),&mut request);int(2,mode,&mut request);
     let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(7,&request,&mut rpc);let privacy=crate::wire::envelope(seq,21,&rpc);if mode==2{self.privacy_saver=Some((seq+1,None));vec![rpc_request(seq+1,25,&[]),privacy]}else{vec![privacy]}
    },
-   "auto_lock"|"host_mute"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}let on=e["enabled"].as_bool().ok_or("invalid_toggle")?;if kind=="auto_lock"{if !self.auto_lock_supported{return Err("remote_auto_lock_capability_required")}vec![action(seq,19,Some(if on{2}else{1}))]}else if on{vec![action(seq,14,None),action(seq+1,18,None)]}else{vec![action(seq,16,None)]}},
+   "auto_lock"|"host_mute"=>{if e["confirmed"]!=true{return Err("explicit_remote_state_confirmation_required")}if self.mac_target&&kind=="host_mute"{return Err("mac_desktop_only")}let on=e["enabled"].as_bool().ok_or("invalid_toggle")?;if kind=="auto_lock"{if !self.auto_lock_supported{return Err("remote_auto_lock_capability_required")}vec![action(seq,19,Some(if on{2}else{1}))]}else if on{vec![action(seq,14,None),action(seq+1,18,None)]}else{vec![action(seq,16,None)]}},
    _=>return Err("unsupported_setting")
   };
   self.next+=packets.len() as u64;let setting=Setting{seq,request:e.clone(),sent:0,total:packets.len(),ack:None,rpc:matches!(kind,"quality"|"chroma"|"fps"|"resolution"|"privacy")};
@@ -260,7 +274,7 @@ impl Center {
   if data.len()>1024*1024{return;}self.observe_security(data);
   if let Some(report)=body(data,12){if number(report,2)==Some((-7i64)as u64){self.privacy_error=Some("privacy_remote_failure");}}
   if let Some(rpc)=body(data,22){if let Some(seq)=body(rpc,1).and_then(|h|number(h,1)){if let Some(reply)=body(rpc,21){if self.privacy_saver.is_some_and(|(request,_)|request==seq)&&decode_wire(reply).is_ok(){let code=number(reply,1).unwrap_or(0) as i64;self.privacy_saver_error=Some(code);self.privacy_saver=Some((seq,Some(code==0)));}}}}
-  if let Some(a)=body(data,3){if number(a,1).unwrap_or(0)<=1{if let Some(flags)=body(a,4){if let Some(v)=number(flags,4).filter(|v|[1,2].contains(v)){self.privacy_support=Some(v);}}}}
+  if let Some(a)=body(data,3){if number(a,1).unwrap_or(0)<=1{if let Some(flags)=body(a,4){if let Some(v)=number(flags,4){if [1,2].contains(&v){self.privacy_support=Some(v);}else{self.privacy_support=None;self.privacy_saver=None;self.privacy_owned=false;}}}}}
   if let Some(state)=body(data,15).and_then(|s|body(s,5)){if let Some(current)=number(state,3).filter(|v|[1,2,3].contains(v)){self.privacy_current=Some(current);self.privacy_live=true;if current==1{self.privacy_owned=false;}}}
   if let Some(setting)=body(data,13).and_then(|s|body(s,4)).filter(|_|!self.privacy_live){if let Some(current)=number(setting,7).filter(|v|[1,2,3].contains(v)){self.privacy_current=Some(current);if current==1{self.privacy_owned=false;}}}
   if let Some(rpc)=body(data,22){if let Some(seq)=body(rpc,1).and_then(|h|number(h,1)){if let Some(reply)=body(rpc,3){if let Some(s)=self.history.iter_mut().find(|s|s.seq==seq&&s.request["kind"]=="privacy"){if decode_wire(reply).is_ok()&&number(reply,2)==s.request["value"].as_u64(){if let Some(current)=number(reply,3).filter(|v|[1,2,3].contains(v)){self.privacy_reply=Some(current);let code=number(reply,1).unwrap_or(0) as i64;self.privacy_reply_error=Some(code);s.ack=Some(code==0);if code!=0{self.privacy_error=Some("privacy_remote_rejected");}else{self.privacy_error=None;self.privacy_current=Some(current);self.privacy_live=true;if current==1{self.privacy_owned=false;}}}}}}}}
@@ -283,10 +297,10 @@ impl Center {
     }}
    }
   }}
-  if let Some(rpc)=body(data,22){if let Some(seq)=body(rpc,1).and_then(|h|number(h,1)){let mut display_update=None;let mut chroma_rejected=false;if let Some(s)=self.history.iter_mut().find(|s|s.seq==seq&&s.rpc&&s.request["kind"]!="privacy"&&s.request["kind"]!="super_screen"){if let Some(reply)=body(rpc,2){if let Ok(fields)=decode_wire(reply){let mut ok=true;let mut valid=true;let mut codes:Vec<i64>=vec![];for f in fields{if let(1,WireValue::Bytes(e))=(f.number,f.value){if decode_wire(e).is_err(){valid=false;}let code=number(e,1).unwrap_or(0) as u32 as i32;if code!=0{ok=false;}codes.push(i64::from(code));}}if valid{s.ack=Some(ok);if s.request["kind"]=="chroma"&&!ok{chroma_rejected=true;}if s.request["kind"]=="display_mode"{display_update=Some((ok,codes));}}}}}
+  if let Some(rpc)=body(data,22){if let Some(seq)=body(rpc,1).and_then(|h|number(h,1)){let mut display_update=None;let mut chroma_rejected=false;if let Some(s)=self.history.iter_mut().find(|s|s.seq==seq&&s.rpc&&s.request["kind"]!="privacy"&&s.request["kind"]!="super_screen"){if let Some(reply)=body(rpc,2){if let Ok(fields)=decode_wire(reply){let mut ok=true;let mut valid=true;let mut codes:Vec<i64>=vec![];for f in fields{if let(1,WireValue::Bytes(e))=(f.number,f.value){if decode_wire(e).is_err(){valid=false;}let code=number(e,1).unwrap_or(0) as u32 as i32;if code!=0{ok=false;}codes.push(i64::from(code));}}if valid{s.ack=Some(ok);if s.request["kind"]=="chroma"&&!ok{chroma_rejected=true;}if s.request["kind"]=="display_mode"{display_update=Some((seq,ok,codes));}}}}}
    // A rejected 4:4:4 request must not leak into later display-mode packets.
    if chroma_rejected{self.chroma=1;}
-   if let Some((ok,codes))=display_update{if let Some(dm)=self.display_mode.as_mut(){dm["ack"]=json!(ok);dm["errorCodes"]=json!(codes);}}}}
+   if let Some((seq,ok,codes))=display_update{if let Some(dm)=self.display_mode.as_mut(){if dm["seq"].as_u64()==Some(seq){dm["ack"]=json!(ok);dm["errorCodes"]=json!(codes);}}}}}
   if let Some(sync)=body(data,25){
    let mut report=json!({});
    if let Some(raw)=number(sync,1){
@@ -320,6 +334,7 @@ impl Center {
    if let Some(&(codec,fps,w,h))=best {self.remote_codec=Some(codec);self.remote_fps=Some(fps);self.remote_width=w;self.remote_height=h;}
   }}
  }
+ pub fn display_mode_status(&self)->Value{self.display_mode.clone().unwrap_or(Value::Null)}
  pub fn snapshot(&self)->Value{json!({"autoUnlockAvailable":false,"autoUnlockAttempted":self.unlock.attempted(),"autoUnlockSubmittedCount":self.unlock.submitted_count(),"autoUnlockBlockReason":self.unlock.reason(),"autoUnlockStateReason":self.unlock.state_reason(),"autoUnlockSessionStopReason":self.unlock.stop_reason(),"remoteAutoLock":self.remote_auto_lock,"autoLockSupported":self.auto_lock_supported,"remoteLocked":self.remote_locked,"autoUnlockSupported":self.auto_unlock_supported,"privacyReply":self.privacy_reply,"privacyReplyError":self.privacy_reply_error,"privacySaverError":self.privacy_saver_error,"privacyError":self.privacy_error,"privacySupport":self.privacy_support,"privacyCurrent":self.privacy_current,"privacyOwned":self.privacy_owned,"settings":self.history.iter().map(|s|json!({"seq":s.seq,"request":s.request,"sentMessages":s.sent,"totalMessages":s.total,"sent":s.sent==s.total,"remoteAck":s.ack,"ackSupported":s.rpc})).collect::<Vec<_>>(),"reported":self.reported,"syncCount":self.sync_count,"remoteMaxFps":self.remote_fps,"remoteCapWidth":self.remote_width,"remoteCapHeight":self.remote_height,"remoteCodec":self.remote_codec,"codecNegotiations":self.codec_negotiation_count,"initialFps":self.initial_fps,"localSessionFpsLimit":self.decoder_fps,"displayModeStatus":self.display_mode,"superScreen":self.super_screen,"lastCaptureSent":self.last_capture_sent})}
 }
 #[cfg(test)]
@@ -856,10 +871,94 @@ pub fn input_allowed(watch:bool,event:&crate::input::InputEvent)->bool{!watch||m
  #[test]fn picture_mode_requires_host_capability_and_correlated_screensaver_response(){let mut c=Center::default();let req=json!({"kind":"privacy","value":2,"confirmed":true});assert!(c.prepare(&req).is_err());echo(&mut c,3,1);assert!(c.prepare(&json!({"kind":"privacy","value":3,"confirmed":true})).is_err());let(seq,p)=c.prepare(&req).unwrap();assert_eq!(p.len(),2);assert!(body(body(&p[0],21).unwrap(),25).is_some());assert_eq!(number(body(body(&p[1],21).unwrap(),7).unwrap(),2),Some(2));assert_eq!(c.screensaver_response(seq),None);let mut header=vec![];int(1,seq+2,&mut header);let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(21,&[],&mut rpc);c.observe(&crate::wire::envelope(2,22,&rpc));assert_eq!(c.screensaver_response(seq),None);header.clear();int(1,seq+1,&mut header);rpc.clear();bytes(1,&header,&mut rpc);bytes(21,&[],&mut rpc);c.observe(&crate::wire::envelope(3,22,&rpc));assert_eq!(c.screensaver_response(seq),Some(true));c.sent(seq,1);assert!(!c.privacy_owned);c.sent(seq,2);assert!(c.privacy_owned);assert_eq!(c.privacy_current,None);}
  #[test]fn media_end_is_single_use_per_peer_and_emits_no_lock_or_preference_setting(){let mut c=Center::default();assert!(c.begin_end_media());assert!(!c.begin_end_media());assert!(c.history.is_empty());assert_eq!(c.remote_auto_lock,None);assert!(Center::default().begin_end_media());}
  #[test]fn screensaver_rejection_and_privacy_report_error_never_claim_physical_success(){let mut c=Center::default();echo(&mut c,3,1);let(seq,_)=c.prepare(&json!({"kind":"privacy","value":2,"confirmed":true})).unwrap();let mut header=vec![];int(1,seq+1,&mut header);let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(21,&[8,1],&mut rpc);c.observe(&crate::wire::envelope(2,22,&rpc));assert_eq!(c.screensaver_response(seq),Some(false));assert_eq!(c.privacy_current,None);let mut report=vec![];int(2,(-7i64)as u64,&mut report);c.observe(&crate::wire::envelope(3,12,&report));assert_eq!(c.snapshot()["privacyError"],"privacy_remote_failure");assert_eq!(c.privacy_current,None);}
+ #[test]fn privacy_capability_downgrade_to_zero_clears_cache_and_blocks_screensaver(){let mut c=Center::default();c.set_mac_target(true);let req=json!({"kind":"privacy","value":2,"confirmed":true});echo(&mut c,3,1);assert_eq!(c.privacy_support,Some(1));let(seq,_)=c.prepare(&req).unwrap();c.sent(seq,2);assert!(c.privacy_owned);echo(&mut c,3,0);assert_eq!(c.privacy_support,None);assert!(!c.privacy_owned);assert_eq!(c.prepare(&req).unwrap_err(),"remote_privacy_capability_required");assert_eq!(c.prepare(&json!({"kind":"privacy","value":1,"confirmed":true})).unwrap_err(),"remote_privacy_capability_required");}
  #[test]fn auto_lock_requires_reported_capability_and_fresh_remote_readback(){let mut c=Center::default();let req=json!({"kind":"auto_lock","enabled":true,"confirmed":true});assert_eq!(c.prepare(&req).unwrap_err(),"remote_auto_lock_capability_required");echo(&mut c,2,0);metrics(&mut c,Some(0),true);let(seq,p)=c.prepare(&req).unwrap();let action=body(&p[0],3).unwrap();assert_eq!(number(action,1),Some(19));assert_eq!(number(action,5),Some(2));c.sent(seq,1);assert_eq!(c.remote_auto_lock,Some(false));assert_eq!(c.history.back().unwrap().ack,None);metrics(&mut c,Some(1),true);assert_eq!(c.history.back().unwrap().ack,Some(true));assert_eq!(c.remote_auto_lock,Some(true));}
 
  #[test]fn official_security_query_transitions_unknown_to_capable_without_writing(){let mut c=Center::default();let p=c.security_query();assert_eq!(body(&p,13),Some([10,3,0,1,2].as_slice()));assert!(c.history.is_empty());assert_eq!(c.remote_auto_lock,None);assert_eq!(c.privacy_support,None);echo(&mut c,3,2);metrics(&mut c,Some(0),true);assert!(c.auto_lock_supported);assert_eq!(c.remote_auto_lock,Some(false));assert_eq!(c.privacy_support,Some(2));let(seq,p)=c.prepare(&json!({"kind":"auto_lock","enabled":true,"confirmed":true})).unwrap();assert_eq!(number(body(&p[0],3).unwrap(),1),Some(19));c.sent(seq,1);assert_eq!(c.history.back().unwrap().ack,None);let query=c.security_query();assert!(body(&query,13).is_some());assert_eq!(c.remote_auto_lock,Some(false));metrics(&mut c,Some(1),true);assert_eq!(c.history.back().unwrap().ack,Some(true));}
 
+ #[test]fn mac_only_allows_picture_privacy_auto_lock_and_lock_now_with_reported_capability(){let mut c=Center::default();c.set_mac_target(true);
+  let req=json!({"kind":"privacy","value":2,"confirmed":true});assert_eq!(c.prepare(&req).unwrap_err(),"remote_privacy_capability_required");
+  assert_eq!(c.prepare(&json!({"kind":"auto_lock","enabled":true,"confirmed":true})).unwrap_err(),"remote_auto_lock_capability_required");
+  assert_eq!(c.prepare(&json!({"kind":"reboot","confirmed":true})).unwrap_err(),"mac_power_unsupported");
+  assert_eq!(c.prepare(&json!({"kind":"shutdown","confirmed":true})).unwrap_err(),"mac_power_unsupported");
+  assert_eq!(c.prepare(&json!({"kind":"host_mute","enabled":true,"confirmed":true})).unwrap_err(),"mac_desktop_only");
+  echo(&mut c,3,1);metrics(&mut c,Some(0),true);assert!(c.auto_lock_supported);assert_eq!(c.privacy_support,Some(1));
+  assert_eq!(c.prepare(&json!({"kind":"privacy","value":3,"confirmed":true})).unwrap_err(),"mac_privacy_screenoff_unsupported");
+  let(_,p)=c.prepare(&req).unwrap();assert_eq!(p.len(),2);assert_eq!(number(body(body(&p[1],21).unwrap(),7).unwrap(),2),Some(2));
+  let(_,p)=c.prepare(&json!({"kind":"auto_lock","enabled":true,"confirmed":true})).unwrap();let a=body(&p[0],3).unwrap();assert_eq!(number(a,1),Some(19));assert_eq!(number(a,5),Some(2));
+  let(_,p)=c.prepare(&json!({"kind":"lock_now","confirmed":true})).unwrap();assert_eq!(number(body(&p[0],3).unwrap(),1),Some(10));
+  echo(&mut c,3,2);assert_eq!(c.privacy_support,Some(2));assert_eq!(c.prepare(&json!({"kind":"privacy","value":3,"confirmed":true})).unwrap_err(),"mac_privacy_screenoff_unsupported");
+  let mut win=Center::default();echo(&mut win,3,2);assert!(win.prepare(&json!({"kind":"privacy","value":3,"confirmed":true})).is_ok());assert!(win.prepare(&json!({"kind":"reboot","confirmed":true})).is_ok());}
  #[test]fn tool_lock_is_one_attempt_and_never_a_desktop_or_setting(){let mut c=Center::default();for e in [json!({"kind":"watch","enabled":true}),json!({"kind":"auto_lock","enabled":false,"confirmed":true}),json!({"kind":"reboot","confirmed":true}),json!({"kind":"lock_now"})]{assert!(c.tool_lock_allowed(&e).is_err());}let e=json!({"kind":"lock_now","confirmed":true});assert!(c.tool_lock_allowed(&e).is_ok());let(seq,p)=c.prepare(&e).unwrap();assert_eq!(p.len(),1);assert_eq!(number(body(&p[0],3).unwrap(),1),Some(10));assert!(c.tool_lock_allowed(&e).is_err());c.sent(seq,0);assert!(c.tool_lock_allowed(&e).is_err());assert_eq!(c.remote_auto_lock,None);}
 
+}
+
+#[cfg(test)] mod mac_display_mode_tests {
+ use super::*;
+ fn mac_center()->Center{let mut c=Center::default();c.set_mac_target(true);c.set_decoder_size(1920,1080);c.set_decoder_fps(60);c.reported=json!({"fps":60,"quality":3});c}
+ fn setting(packet:&[u8])->Vec<u8>{body(body(packet,21).unwrap(),2).unwrap().to_vec()}
+ #[test] fn mac_resolution_tier_sends_screen_logical_and_pixel_dimensions(){
+  let mut c=mac_center();
+  let(seq,packet)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280})).unwrap();
+  let s=setting(&packet);
+  assert_eq!(number(&s,crate::wire::CURSOR_CAPTURE_FIELD),None);
+  for(f,v)in[(4,7),(5,800),(6,1280),(9,0),(10,4),(14,1920),(15,1080),(16,1600),(17,2560),(1,2),(2,3),(18,60)]{assert_eq!(number(&s,f),Some(v),"field {f}");}
+  let row=c.history.back().unwrap();
+  assert_eq!(row.seq,seq);assert_eq!(row.request["kind"],"display_mode");assert_eq!(row.request["logicalWidth"],800);assert_eq!(row.request["logicalHeight"],1280);assert_eq!(row.request["width"],1600);assert_eq!(row.request["height"],2560);
+  let status=c.display_mode_status();
+  assert_eq!(status["logicalWidth"],800);assert_eq!(status["logicalHeight"],1280);assert_eq!(status["width"],1600);assert_eq!(status["height"],2560);assert_eq!(status["ack"],Value::Null);
+ }
+ #[test] fn mac_rejects_dpi_follow_modes_and_missing_logical_dimensions(){
+  let mut c=mac_center();
+  for (req,err) in [
+   (json!({"screenId":7,"dpiScale":150}),"mac_dpi_unsupported"),
+   (json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280,"dpiScale":150}),"mac_dpi_unsupported"),
+   (json!({"screenId":7,"resolutionType":2,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280}),"mac_resolution_tier_required"),
+   (json!({"screenId":7,"resolutionType":3,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280}),"mac_resolution_tier_required"),
+   (json!({"screenId":7,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280}),"mac_resolution_tier_required"),
+   (json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560}),"mac_logical_size_required"),
+   (json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560,"logicalWidth":0,"logicalHeight":1280}),"invalid_logical_width"),
+   (json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":40000}),"invalid_logical_height"),
+  ] {
+   assert_eq!(c.set_screen_display_mode(&req).err(),Some(err),"{req}");
+  }
+  assert!(c.history.is_empty());
+ }
+ #[test] fn mac_rejected_tier_ack_keeps_reported_resolution_and_surfaces_error(){
+  let mut c=mac_center();
+  let mut sync=vec![];int(1,60,&mut sync);int(2,3,&mut sync);int(5,1600,&mut sync);int(6,2560,&mut sync);int(7,3,&mut sync);int(9,1600,&mut sync);int(10,2560,&mut sync);
+  c.observe(&crate::wire::envelope(0,25,&sync));
+  let reported=c.reported.clone();
+  let(seq,_)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":4,"width":1280,"height":720,"logicalWidth":1280,"logicalHeight":720})).unwrap();
+  c.sent(seq,1);
+  let mut h=vec![];int(1,seq,&mut h);let mut error=vec![];int(1,5,&mut error);let mut resp=vec![];bytes(1,&error,&mut resp);let mut rpc=vec![];bytes(1,&h,&mut rpc);bytes(2,&resp,&mut rpc);
+  c.observe(&crate::wire::envelope(0,22,&rpc));
+  let status=c.display_mode_status();
+  assert_eq!(status["ack"],false);assert_eq!(status["errorCodes"],json!([5]));assert_eq!(c.reported,reported);
+ }
+ #[test] fn stale_display_mode_ack_never_overwrites_newer_request(){
+  let mut c=mac_center();
+  let(seq1,_)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":4,"width":1600,"height":2560,"logicalWidth":800,"logicalHeight":1280})).unwrap();
+  let(seq2,_)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":4,"width":1280,"height":720,"logicalWidth":1280,"logicalHeight":720})).unwrap();
+  c.sent(seq1,1);c.sent(seq2,1);
+  let mut h=vec![];int(1,seq1,&mut h);let mut error=vec![];int(1,5,&mut error);let mut resp=vec![];bytes(1,&error,&mut resp);let mut rpc=vec![];bytes(1,&h,&mut rpc);bytes(2,&resp,&mut rpc);
+  c.observe(&crate::wire::envelope(0,22,&rpc));
+  let status=c.display_mode_status();assert_eq!(status["seq"],seq2);assert_eq!(status["ack"],Value::Null);assert_eq!(status["errorCodes"],json!([]));
+  let mut ok=vec![];let mut good=vec![];int(1,0,&mut good);bytes(1,&good,&mut ok);let mut h2=vec![];int(1,seq2,&mut h2);let mut rpc2=vec![];bytes(1,&h2,&mut rpc2);bytes(2,&ok,&mut rpc2);
+  c.observe(&crate::wire::envelope(0,22,&rpc2));
+  let status=c.display_mode_status();assert_eq!(status["seq"],seq2);assert_eq!(status["ack"],true);
+ }
+ #[test] fn windows_and_harmony_display_mode_wire_fields_are_unchanged(){
+  let mut c=Center::default();c.set_decoder_size(1920,1080);c.set_decoder_fps(60);c.reported=json!({"fps":60,"quality":3});
+  let(_,p)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":4,"width":1600,"height":900,"logicalWidth":800,"logicalHeight":450})).unwrap();
+  let s=setting(&p);
+  for(f,v)in[(4,7),(5,1600),(6,900),(9,0),(10,4),(16,0),(17,0)]{assert_eq!(number(&s,f),Some(v),"field {f}");}
+  let(_,p)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":2,"width":1600,"height":900})).unwrap();
+  assert_eq!(number(&setting(&p),10),Some(2));
+  let(_,p)=c.set_screen_display_mode(&json!({"screenId":7,"resolutionType":3,"width":1600,"height":900})).unwrap();
+  assert_eq!(number(&setting(&p),10),Some(3));
+  let(_,p)=c.set_screen_display_mode(&json!({"screenId":7,"dpiScale":150})).unwrap();
+  let s=setting(&p);
+  for(f,v)in[(5,u64::MAX),(6,u64::MAX),(9,150),(10,1),(16,0),(17,0)]{assert_eq!(number(&s,f),Some(v),"field {f}");}
+ }
 }

@@ -10,6 +10,7 @@ const code = stripTypeScriptTypes(source.replace(/^import .*\r?\n/gm, '').replac
 ({ screenTypeLabel, dpiScaleText, uniqueResolutions, screenResolutionCount, screenMetaText,
   sortedResolutions, isResolutionSupportedByScreen, evaluateFollowLocalDisplay, resolutionModeOptions,
   dpiOptions, hasDisplayResolutionOptions, hasDisplayDpiOptions, validateDisplayModeRequest,
+  displayErrorText, displayStatus, isPhysicalScreen, macScreenRows, resolutionTierKey,
   superScreenActive, superScreenPending, superScreenErrorText, superScreenStatus });
 `);
 const M = vm.runInNewContext(code, {});
@@ -38,6 +39,26 @@ test('dpiScaleText prefers currentDpi then falls back to dpr', () => {
   assert.equal(M.dpiScaleText(screen({ dpiScale: null, dpr: null })), '');
 });
 
+test('uniqueResolutions dedupes by screen id plus logical and pixel dimensions', () => {
+  const radii = screen({ id: 7, resolutions: [
+    { width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 },
+    { width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 },
+    { width: 1600, height: 2560, logicalWidth: 1024, logicalHeight: 1638 },
+    { width: 1600, height: 2560 },
+  ] });
+  assert.deepEqual([...M.uniqueResolutions(radii)].map(r => [r.logicalWidth ?? null, r.logicalHeight ?? null]),
+    [[800, 1280], [1024, 1638], [null, null]]);
+  radii.currentResolution=radii.resolutions[2];
+  radii.resolutionType=4;
+  const options=M.resolutionModeOptions(radii,null,true);
+  assert.equal(options.length,2);
+  assert.equal(M.resolutionModeOptions(radii,null,false).filter(o=>o.resolutionType===4).length,1);
+  assert.equal(options.filter(o=>o.selected).length,1);
+  assert.equal(options.find(o=>o.selected).logicalWidth,1024);
+  assert.ok(options.every(o=>o.detail.includes(String(o.logicalWidth))));
+  assert.equal(M.resolutionTierKey(radii, radii.resolutions[0]), '7|1600x2560|800x1280');
+  assert.equal(M.resolutionTierKey(screen({ id: 8 }), radii.resolutions[0]), '8|1600x2560|800x1280');
+});
 test('uniqueResolutions dedupes by width x height and drops invalid sizes', () => {
   assert.equal(M.uniqueResolutions(screen({})).length, 0);
   const resolutions = [
@@ -184,6 +205,40 @@ test('resolutionModeOptions offers follow-local, follow-remote and sorted preset
   assert.equal(follow.supported, false);
 });
 
+test('macScreenRows keeps only reported physical screens and rejects unknown screen types', () => {
+  const rows = [screen({ id: 1, screenType: 0 }), screen({ id: 2, screenType: 1 }), screen({ id: 3, screenType: 2 }), screen({ id: 4, screenType: null }), screen({ id: 5, screenType: 9 })];
+  assert.deepEqual(M.macScreenRows(rows).map(s => s.id), [1]);
+  assert.equal(M.isPhysicalScreen(rows[0]), true);
+  assert.equal(M.isPhysicalScreen(rows[1]), false);
+  assert.equal(M.isPhysicalScreen(rows[2]), false);
+  assert.equal(M.isPhysicalScreen(rows[3]), false);
+  assert.equal(M.isPhysicalScreen(rows[4]), false);
+  assert.equal(M.macScreenRows(undefined).length, 0);
+});
+
+test('Mac resolution options use only published logical and pixel tiers without follow modes or DPI', () => {
+  const s = screen({
+    resolutionType: 4,
+    currentResolution: { width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 },
+    resolutions: [
+      { width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 },
+      { width: 1280, height: 720, logicalWidth: 1280, logicalHeight: 720 },
+    ],
+  });
+  const mac = M.resolutionModeOptions(s, { width: 1920, height: 1080 }, true);
+  assert.equal(mac.length, 2);
+  assert.ok(mac.every(o => o.resolutionType === 4));
+  assert.equal(mac[0].logicalWidth, 800);
+  assert.equal(mac[0].logicalHeight, 1280);
+  assert.equal(mac.some(o => o.resolutionType === 2 || o.resolutionType === 3), false);
+  assert.equal(M.resolutionModeOptions(screen({ resolutions: [] }), { width: 1920, height: 1080 }, true).length, 0);
+  // Windows/HarmonyOS keep follow-local, follow-remote and all reported presets.
+  const win = M.resolutionModeOptions(s, { width: 1920, height: 1080 });
+  assert.equal(win[0].resolutionType, 2);
+  assert.equal(win[1].resolutionType, 3);
+  assert.equal(win.filter(o => o.resolutionType === 4).length, 2);
+});
+
 test('dpiOptions dedupes, sorts ascending and marks recommended and current', () => {
   const s = screen({ dpiScale: { currentDpi: 150, recommendedDpi: 125, dpis: [150, 100, 125, 150, 0, -1, 4.5, 10001] } });
   const options = M.dpiOptions(s);
@@ -226,6 +281,20 @@ const displayState = overrides => ({
   screens: [], inventoryReceived: true, inventoryGeneration: 1, displayEpoch: 0,
   displayPending: false, inputBlocked: false, videoFrameObserved: false, resolutionMatched: false,
   screenBlocker: '', privacy: { supported: false, blocker: '' }, ...overrides,
+});
+
+test('displayStatus and error text describe Mac fallback and unpublished resolution failures', () => {
+  assert.ok(M.displayErrorText('resolution_not_published').includes('保持原分辨率'));
+  assert.ok(M.displayErrorText('mac_dpi_unsupported').includes('Mac'));
+  assert.ok(M.displayErrorText('mac_resolution_tier_required').includes('档位'));
+  assert.ok(M.displayErrorText('mac_logical_size_required').includes('保持原分辨率'));
+  const fallback = M.displayStatus(displayState({ screenFallback: { screenId: 0, requestedScreen: 7, reason: 'screen_switch_report_or_frame_timeout' } }));
+  assert.ok(!fallback.includes('已回退'));
+  assert.ok(fallback.includes('回退'));
+  assert.ok(fallback.includes('主屏幕'));
+  assert.equal(M.validateDisplayModeRequest({ screenId: 7, resolutionType: 4, width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 }), null);
+  assert.equal(M.validateDisplayModeRequest({ screenId: 7, resolutionType: 4, width: 1600, height: 2560, logicalWidth: 0, logicalHeight: 1280 }), 'invalid_logical_width');
+  assert.equal(M.validateDisplayModeRequest({ screenId: 7, resolutionType: 4, width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 40000 }), 'invalid_logical_height');
 });
 
 test('superScreenActive trusts the reported inventory and clears after a quit reply', () => {
@@ -297,6 +366,13 @@ const lifecycle = stripTypeScriptTypes(`
   }
   ({ Page, Client })
 `);
+const resolutionMethods = methods(desktop, '  private chooseResolutionMode(', '  private superScreenBlockedReason(');
+const setDisplayModeSource = methods(advanced, '  async setDisplayMode(', '  // Official EnterSuperScreen');
+const { Page: ResolutionPage } = vm.runInNewContext(stripTypeScriptTypes(`class Page { ${resolutionMethods} } ({ Page })`),
+  { evaluateFollowLocalDisplay: M.evaluateFollowLocalDisplay, session: { macTarget: true } });
+const displayModeErrorSource = advanced.slice(advanced.indexOf('export function displayModeErrorText'), advanced.indexOf('export class AdvancedClient')).replace(/^export /gm, '');
+const { Client: DisplayModeClient } = vm.runInNewContext(stripTypeScriptTypes(`${displayModeErrorSource}\nclass Client { ${setDisplayModeSource} } ({ Client })`),
+  { validateDisplayModeRequest: M.validateDisplayModeRequest });
 const ordinary = screen({ screenType: 0 });
 const superRow = screen({ id: 4, screenType: 2, dpiScale: { currentDpi: 150 } });
 const ack = { state: 'ok', seq: 3000002, enter: true, errorCode: 0 };
@@ -419,4 +495,85 @@ test('a reconnect still restores remembered DPI once without implicitly selectin
   await sample(drift);
   assert.deepEqual(modes, [{ screenId: 4, dpiScale: 150 }]);
   assert.deepEqual(events, []);
+});
+
+test('Mac resolution selection sends logical and pixel dimensions and DPI is ignored', () => {
+  const modes = [], dialogs = [];
+  const page = Object.assign(new ResolutionPage(), {
+    desktopName: 'Mac', displayModeStatus: '', displayModeAvailable: () => true,
+    showDialog: dialog => dialogs.push(dialog), applyDisplayMode: mode => modes.push(mode),
+    localViewportSize: () => ({ width: 1920, height: 1080 }),
+  });
+  page.chooseResolutionMode(screen({ id: 7 }), { key: 'res1600x2560', label: '1600 × 2560', detail: '', resolutionType: 4,
+    width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280, selected: false });
+  assert.equal(dialogs.length, 1);
+  dialogs[0].buttons[1].action();
+  assert.deepEqual(JSON.parse(JSON.stringify(modes[0])), { screenId: 7, resolutionType: 4, width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 });
+  page.chooseResolutionMode(screen({ id: 7 }), { key: 'followLocal', label: '跟随当前显示屏', detail: '', resolutionType: 2, selected: false });
+  assert.equal(dialogs.length, 1);
+  page.chooseResolutionMode(screen({ id: 7 }), { key: 'res1280x720', label: '1280 × 720', detail: '', resolutionType: 4,
+    width: 1280, height: 720, selected: false });
+  assert.equal(dialogs.length, 1);
+  assert.ok(page.displayModeStatus.includes('逻辑尺寸'));
+  page.chooseDpi(screen({ id: 7 }), { value: 150, label: '150%', recommended: false, selected: false });
+  assert.equal(modes.length, 1);
+});
+
+test('AdvancedClient forwards Mac logical and pixel dimensions and surfaces remote rejection', async () => {
+  const events = [];
+  let reply = { sent: true };
+  const client = Object.assign(new DisplayModeClient(), {
+    view: { displayModeText: '' }, foreground: true, run: 0, show() {},
+    async send(command) { events.push(command); return JSON.stringify(reply); },
+  });
+  const request = { screenId: 7, resolutionType: 4, width: 1600, height: 2560, logicalWidth: 800, logicalHeight: 1280 };
+  assert.equal(await client.setDisplayMode(request), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(events[0])), { op: 'peer_advanced', event: { action: 'set_display_mode', ...request } });
+  reply = { error: 'resolution_not_published' };
+  assert.equal(await client.setDisplayMode(request), false);
+  assert.ok(client.view.displayModeText.includes('保持原分辨率'));
+  reply = { sent: true, seq: 2, displayMode: { seq: 1, ack: false, errorCodes: [5] } };
+  assert.equal(await client.setDisplayMode(request), true);
+  assert.equal(client.lastDisplayModeSeq,2);
+  reply = { sent: true, seq: 3, displayMode: { seq: 3, ack: false, errorCodes: [5] } };
+  assert.equal(await client.setDisplayMode(request), false);
+  assert.ok(client.view.displayModeText.includes('拒绝'));
+});
+
+test('Mac multi-screen availability opens while super screen and virtual screen selection stay blocked', async () => {
+  const macSession = { busy: true, generation: 1, controlOpen: true, hasEstablishedVideo: true, appForeground: true, macTarget: true };
+  const { Page } = vm.runInNewContext(lifecycle, { session: macSession, snapshotView: v => ({ ...v }), Date: { now: () => 0 }, setTimeout: () => 0 });
+  const display = displayState({ switchCommandSupported: true,
+    screens: [screen({ id: 0, screenType: 0 }), screen({ id: 1, screenType: 1 }), screen({ id: 2, screenType: 2 })],
+    selectedScreen: 0, inventoryGeneration: 2 });
+  const page = Object.assign(new Page(), {
+    visible: true, controlEnabled: true, hasFrame: true, centerView: { display },
+  });
+  assert.equal(page.monitorSelectionAvailable(), true);
+  assert.equal(page.displayModeAvailable(), true);
+  assert.ok(page.superScreenBlockedReason().includes('Mac 暂不支持超级屏'));
+  assert.equal(page.superScreenAvailable(), false);
+  await page.switchScreen(1);
+  assert.ok(page.monitorRequestError.includes('虚拟屏'));
+});
+
+test('Mac display status ignores out-of-order and duplicate ACKs, including regular samples after refresh timers',()=>{
+  const {Page}=vm.runInNewContext(lifecycle,{session:{macTarget:true}});
+  const page=Object.assign(new Page(),{displayModeSeq:7,displayModeStatus:'pending'});
+  page.observeDisplayMode({displayMode:{seq:6,ack:false}});
+  assert.equal(page.displayModeStatus,'pending');
+  page.observeDisplayMode({displayMode:{seq:7,ack:true}});
+  assert.match(page.displayModeStatus,/已接受/);
+  page.observeDisplayMode({displayMode:{seq:7,ack:false}});
+  assert.match(page.displayModeStatus,/已接受/);
+});
+test('Mac monitor row keys change with logical size and available tiers',()=>{
+  const panel=fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/RemoteOperationsPanel.ets'),'utf8');
+  const page=vm.runInNewContext(stripTypeScriptTypes('new class { '+methods(panel,'  private screenKey(','  private displayRows(')+' }()'),{resolutionTierKey:M.resolutionTierKey});
+  page.macTarget=true;
+  const a={width:3200,height:1800,logicalWidth:1600,logicalHeight:900};
+  const b={...a,logicalWidth:1280,logicalHeight:720};
+  const input=screen({currentResolution:a,resolutions:[a,b]});
+  assert.notEqual(page.screenKey(input),page.screenKey({...input,currentResolution:b}));
+  assert.notEqual(page.screenKey(input),page.screenKey({...input,resolutions:[a]}));
 });

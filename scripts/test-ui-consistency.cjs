@@ -106,6 +106,30 @@ const framedChrome = ['Index', 'Devices', 'PcShare', 'Assistance', 'AppSettings'
   'Terminal', 'TerminalHub', 'PortMapping', 'TransferHistory', 'FileTransfer', 'AppPicker'];
 const otherWindows = ['RemoteDesktop', 'DetachedView', 'PcFileWindow', 'PcKeyboardWindow', 'PcPrivacyMask'];
 
+test('login keeps the method selector above a single inset card and usable throughout QR polling', () => {
+  const source = page('Index');
+  const body = source.slice(source.indexOf('  private pageBody() {'), source.indexOf('  smsForm(){'));
+  const controls = componentChains(body);
+  const selector = controls.find(c => c.name === 'UiSegmentControl');
+  const scroll = controls.find(c => c.name === 'Scroll');
+  assert.ok(selector.start < body.indexOf('this.qrForm()') && selector.start < body.indexOf('this.smsForm()'));
+  const methods = body.slice(selector.start, selector.end + 1);
+  assert.match(methods, /labels:\['验证码登录','扫码登录'\]/);
+  assert.match(methods, /selectedKey:this\.qrSelected\?'qr':'sms'/);
+  assert.match(methods, /available:this\.qrSelected\|\|/);
+  assert.doesNotMatch(methods, /pending|checking|loading/);
+  assert.match(methods, /this\.switchToQr\(\).*this\.switchToSms\(\)/);
+  assert.equal(attribute(scroll, 'scrollBar'), 'BarState.Off');
+  assert.equal(attribute(scroll, 'padding'), '{top:this.safeTop,bottom:this.safeBottom}');
+  const cards = controls.filter(c => attribute(c, 'backgroundColor') === 'UiColor.surface');
+  assert.equal(cards.length, 1);
+  assert.equal(attribute(cards[0], 'borderRadius'), 'UiSpace.radius');
+  const sms = source.slice(source.indexOf('  smsForm(){'),source.indexOf('  qrForm(){'));
+  assert.match(sms, /UiActionButton\([^\n]+smsSubmitCode/);
+  assert.ok(sms.indexOf("id('smsSubmitCode')") < sms.indexOf('登录由 UU 账号服务完成'));
+  assert.doesNotMatch(sms, /QRCode\(|minHeight:310|loginHelp/);
+});
+
 test('every route has an explicit window policy, including settings subpages and embedded file panels', () => {
   const manifest = JSON.parse(read('resources/base/profile/main_pages.json')).src;
   assert.deepEqual(manifest.slice().sort(), [...framedChrome, ...otherWindows].map(n => 'pages/' + n).sort());

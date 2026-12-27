@@ -38,6 +38,7 @@ function loadAuth() {
     const command = JSON.parse(raw);
     calls.push({slot, op: command.op, expected});
     if (command.op === 'logout') { views[slot] = baseView({loggedIn: false, state: 'signed_out', accountLabel: '', wallpaperAccountKey: '', devices: []}); }
+    if (command.op === 'sms_begin') Object.assign(views[slot], {authMode:'sms', smsState:'idle', state:'sms_login'});
     return JSON.stringify({ view: views[slot], request: null });
   };
   const code = stripTypeScriptTypes(page('AuthClient.ets').replace(/^import .*\r?\n/gm, '').replace(/^export /gm, '')) +
@@ -81,6 +82,19 @@ test('two AuthClients route every command to their own native account slot', asy
   assert.equal(router.viewSlot(0).loggedIn, false);
   assert.equal(router.viewSlot(1).loggedIn, true, 'logout affects only its own account');
   assert.ok(calls.some(call => call.slot === 0 && call.op === 'logout'));
+});
+
+test('reopening a logged-out slot defaults to SMS without querying or replacing the active login', async () => {
+  const { router, calls } = loadAuth();
+  await router.bootSlot(0);
+  await router.bootSlot(1);
+  await router.slotClient(1).logout();
+  await router.resumeSlot(1);
+  assert.deepEqual(calls.map(({slot,op})=>[slot,op]),[[0,'boot'],[1,'boot'],[1,'logout'],[1,'sms_begin']]);
+  assert.equal(router.viewSlot(1).authMode,'sms');
+  assert.equal(router.activeSlot(),0);
+  assert.equal(router.view.accountLabel,'account-a');
+  assert.equal(router.view.loggedIn,true);
 });
 
 test('duplicate account keys are detected without touching the existing account', () => {

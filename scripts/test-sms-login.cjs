@@ -43,14 +43,17 @@ test('code input accepts four to eight digits only', () => {
   }
 });
 
-test('the entry exists only while the capability is available', () => {
+test('SMS is the default and QR creation is confined to an explicit selection', () => {
   assert.equal(model.smsEntryVisible(false, false), false);
   assert.equal(model.smsEntryVisible(true, true), false);
   assert.equal(model.smsEntryVisible(true, false), true);
-  assert.match(indexPage, /if\(this\.smsMode\(\)\)\{/);
-  assert.match(indexPage, /this\.view\.authMode==='sms'&&this\.view\.smsSupported/);
-  assert.match(indexPage, /if\(smsEntryVisible\(this\.view\.smsSupported,this\.view\.loggedIn\)\)/);
-  // The QR scan path stays the default and its entry points are untouched.
+  assert.match(indexPage, /@State private qrSelected:boolean=false/);
+  assert.match(indexPage, /smsEntryVisible\(this\.view\.smsSupported,this\.view\.loggedIn\)/);
+  assert.match(indexPage, /if\(this\.qrSelected\)\{\s*this\.qrForm\(\)\s*\}else if\([^\n]+this\.view\.smsSupported\)\{\s*this\.smsForm\(\)/);
+  assert.match(indexPage, /if\(!this\.visible\|\|this\.leaving\|\|!this\.qrSelected\|\|this\.view\.loggedIn\)\{return;\}\s*this\.loginPending=true;\s*await this\.loginClient\(\)\.start\('begin'\)/);
+  assert.doesNotMatch(indexPage.split('private refreshQr')[0], /\.start\('begin'\)|\.newQr\(|\.switchToQr\(/);
+  assert.doesNotMatch(authClient, /drive\('begin'\)/);
+  assert.match(authClient.slice(authClient.indexOf('async resetLocalLogin'),authClient.indexOf('private release')), /await this\.smsBegin\(\)/);
   assert.match(indexPage, /id\('loginButton'\)/);
   assert.match(indexPage, /id\('authQrCode'\)/);
 });
@@ -102,7 +105,9 @@ test('the code field follows the code lifetime, not the resend cooldown', () => 
   assert.doesNotMatch(indexPage, /smsCodeEntryVisible\(this\.view\.smsState\)/);
   // An expired code must not make the field vanish: the box stays while the core still
   // holds the number it sent to, and only the live/expired hint follows the lifetime.
-  assert.match(indexPage, /if\(this\.view\.smsMaskedPhone\.length>0\)\{/);
+  assert.match(indexPage, /if\(this\.view\.smsMaskedPhone\.length>0&&this\.smsCodeDeadlineMs>0&&!this\.smsBusyNow\(\)\)\{/);
+  assert.match(indexPage, /\.enabled\(this\.canSendSms\(\)\)/);
+  assert.match(indexPage, /available:this\.canSubmitSms\(\)/);
   assert.match(indexPage, /验证码已过期，请重新获取/);
 });
 
@@ -124,7 +129,7 @@ test('the displayed number is the one the core will verify', () => {
 test('a completed SMS login waits for a fresh own-device list', () => {
   // No page jump merely because a token arrived.
   assert.match(indexPage, /if\(v\.loggedIn&&this\.visible&&!this\.smsDevicesPending\)\{if\(this\.loginPending\)\{this\.finishLogin\(\);\}else if\(this\.restored\)\{this\.toDevices\(\);\}\}/);
-  assert.match(indexPage, /if\(this\.restored&&client\.view\.loggedIn&&!this\.smsDevicesPending\)\{if\(this\.loginPending\)\{this\.finishLogin\(\);\}else\{this\.toDevices\(\);\}\}/);
+  assert.match(indexPage, /await target\.resume\(\);\s*if\(this\.visible&&!this\.leaving\)\{this\.handleView\(target\.view\);\}/);
   assert.match(indexPage, /await accounts\.completeLogin\(slot\)/);
   assert.match(indexPage, /this\.loginChecked=true;\s*this\.toDevices\(\);/);
   // The gate is a device response received after the login, not a cached list and not
@@ -136,15 +141,16 @@ test('a completed SMS login waits for a fresh own-device list', () => {
   assert.match(authClient, /return await this\.smsRetryDevices\(\);/);
   assert.match(authClient, /async smsRetryDevices\(\):Promise<boolean>\{/);
   assert.match(indexPage, /id\('smsRetryDevices'\)/);
-  assert.match(indexPage, /id\('smsSwitchToQr'\)/);
+  assert.match(indexPage, /labels:\['验证码登录','扫码登录'\]/);
   assert.match(indexPage, /if\(this\.smsDevicesPending\)\{/);
 });
 
 test('background and cancel drop the sensitive input', () => {
-  assert.match(indexPage, /onPageHide\(\):void\{this\.chrome\.hide\(\);this\.visible=false;this\.clearSmsInputs\(\);\}/);
-  assert.match(indexPage, /aboutToDisappear\(\):void \{[^\n]*clearSmsInputs\(\);/);
+  assert.match(indexPage, /onPageHide\(\):void\{this\.chrome\.hide\(\);this\.closeLogin\(\);\}/);
+  assert.match(indexPage, /aboutToDisappear\(\):void \{this\.closeLogin\(\);/);
+  assert.match(indexPage, /private closeLogin\(\):void \{[\s\S]*?this\.clearSmsInputs\(\);[\s\S]*?target\.cancel\(\);/);
   assert.match(indexPage, /private clearSmsInputs\(\):void \{this\.smsPhone='';this\.smsCode='';\}/);
-  assert.match(indexPage, /private async switchToQr\(\):Promise<void> \{this\.clearSmsInputs\(\);/);
+  assert.match(indexPage, /private async switchToQr\(\):Promise<void> \{[\s\S]*?this\.clearSmsInputs\(\);\s*this\.qrSelected=true;/);
   // The page must not claim the ArkTS heap is wiped.
   assert.doesNotMatch(indexPage, /zeroize\(/);
   assert.match(indexPage, /ArkTS strings cannot be zeroized/);

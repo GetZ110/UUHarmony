@@ -103,33 +103,47 @@ test('directed QR, SMS, cancellation and return stay on the requested slot', asy
     .replace('struct Index', 'class Index') + '\n}\nIndex';
   for (const slot of [0,1]) {
     const calls = [];
-    const view = {loggedIn:false, smsMaskedPhone:'', state:'signed_out'};
+    const view = {loggedIn:false, smsSupported:true, authMode:'qr', smsState:'idle', smsMaskedPhone:'', state:'signed_out'};
     const target = {
       view, observe(fn){ fn(view); return () => {}; }, smsLoginNeedsDevices(){return false;},
-      async boot(){}, async resume(){calls.push('resume');}, async cancel(){calls.push('cancel');},
-      async start(op){calls.push(op);}, async smsSend(){calls.push('send');},
+      async boot(){}, async resume(){calls.push('resume');await this.smsBegin();}, async cancel(){calls.push('cancel');},
+      async start(op){calls.push(op);view.authMode='qr';view.pending=true;},
+      async smsBegin(){calls.push('sms_begin');view.authMode='sms';view.pending=false;},
+      async smsCancel(){calls.push('sms_cancel');},
+      async smsSend(){calls.push('send');view.smsState='awaiting_code';},
       async smsSubmit(){calls.push('submit'); return false;},
     };
     const client = { observeLogin(t,fn){assert.equal(t,target);return t.observe(fn);}, activeSlot:()=>1-slot, slotClient(id){assert.equal(id,slot);return target;} };
     const accounts = { async completeLogin(id){assert.equal(id,slot);calls.push('complete');return 'ok';} };
-    const Index = vm.runInNewContext(stripTypeScriptTypes(pageCode), {
+    const model = page('SmsLoginModel.ts').replace(/^export /gm,'');
+    const Index = vm.runInNewContext(stripTypeScriptTypes(model+'\n'+pageCode), {
       deviceInfo:{deviceType:'2in1'}, Scroller:class {}, MainWindowChrome:class { show(){} hide(){} },
-      emptyView:()=>view, smsDeadline:()=>0, takeLoginSlot:()=>slot, client, accounts,
-      setInterval:()=>1, clearInterval(){},
+      emptyView:()=>view, takeLoginSlot:()=>slot, client, accounts,
+      setInterval:()=>1, clearInterval(){}, setTimeout(){},
     });
     const index = new Index();
     index.getUIContext=()=>({getRouter:()=>({back:()=>calls.push('back')})});
     index.aboutToAppear();
+    index.onPageShow();
     await new Promise(resolve=>setImmediate(resolve));
-    await index.newQr();
+    assert.deepEqual(calls,['resume','sms_begin']);
+    assert.equal(index.qrSelected,false);
+    assert.equal(index.smsReady(),true);
+    await index.switchToQr();
+    assert.equal(view.pending,true);
+    await index.switchToSms();
+    index.smsPhone='13800012345';
     await index.sendSmsCode();
+    index.smsCodeDeadlineMs=Date.now()+300000;
+    index.smsCode='123456';
     await index.submitSmsCode();
-    assert.deepEqual(calls,['resume','cancel','begin','send','submit']);
+    assert.deepEqual(calls,['resume','sms_begin','begin','sms_begin','send','submit']);
     if (slot === 1) {
       view.loggedIn=true;
       await index.finishLogin();
       assert.deepEqual(calls.slice(-2),['complete','back']);
     } else {
+      await index.switchToQr();
       await index.cancelAddition();
       assert.deepEqual(calls.slice(-2),['cancel','back']);
     }

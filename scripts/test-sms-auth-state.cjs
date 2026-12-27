@@ -22,7 +22,7 @@ const baseView = overrides => Object.assign({
   devicesUpdatedAtMs: 0, devicesRefreshFailed: false, devicesIncomplete: 0, refreshes: 0,
   httpStatus: 0, apiCode: 0, pending: false, suspended: false, canResume: false,
   qrExpiresAtMs: 0, qrPersistence: 'none', qrExportAllowed: false, smsSupported: true,
-  authMode: 'sms', smsState: 'idle', smsMessage: '', smsRetryAfterSec: 0,
+  authMode: 'qr', smsState: 'idle', smsMessage: '', smsRetryAfterSec: 0,
   smsCodeExpiresInSec: 0, smsMaskedPhone: '', sameDeviceDeepLinkSupported: false,
 }, overrides || {});
 
@@ -31,9 +31,9 @@ const CLOSED = ['challenge', 'rate_limited', 'expired', 'attempts_exhausted', 'i
   'already_signed_in', 'unavailable', 'off', 'idle', 'registering', 'sending'];
 
 // Load the real client plus the real UI model into one context.
-function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}) {
+function load({ verify = 'success', devices = 'ok', verifyResponse = null, restoredQr = false } = {}) {
   const state = {
-    view: baseView(),
+    view: baseView(restoredQr ? {canResume:true, suspended:true, qrExpiresAtMs:Date.now()+300000} : {}),
     seq: 0,
     pending: null,
     verifyCount: 0,
@@ -43,10 +43,40 @@ function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}
   };
   const reply = (request, view) => JSON.stringify({ view: view || state.view, request: request || null });
   const httpPosts = [];
+  const timers = new Map();
+  let timerId = 0;
+  const requestQr = kind => {
+    state.pending = { id: ++state.seq, kind };
+    state.view.pending = true;
+    return reply({ ...state.pending, url:'https://synthetic.invalid/'+kind, method:'POST', headers:{}, body:'', timeoutMs:60000 });
+  };
+  const clearQr = () => {
+    state.pending = null;
+    Object.assign(state.view, {qr:'', canResume:false, pending:false, qrExpiresAtMs:0});
+  };
 
   const core = {
     boot() { state.view.state = 'signed_out'; return reply(null); },
+    begin() {
+      clearQr();
+      Object.assign(state.view, {state:'loading_qr', authMode:'qr', suspended:false, smsMaskedPhone:'', smsCodeExpiresInSec:0});
+      return requestQr('generate');
+    },
+    poll() { return requestQr('poll'); },
+    cancel() { clearQr(); state.view.state='cancelled'; return reply(null); },
+    suspend() {
+      state.pending = null;
+      Object.assign(state.view, {authMode:'qr', suspended:true, pending:false, qr:'', smsMaskedPhone:'', smsCodeExpiresInSec:0});
+      return reply(null);
+    },
+    resume() {
+      state.view.suspended = false;
+      return state.view.canResume ? core.poll() : reply(null);
+    },
+    logout() { state.view=baseView(); return reply(null); },
     sms_begin() {
+      clearQr();
+      state.view.state = 'sms_login';
       state.view.authMode = 'sms';
       state.view.smsState = 'idle';
       state.view.smsMessage = '输入手机号，手动获取短信验证码';
@@ -87,10 +117,15 @@ function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}
       return reply({ id: state.seq, kind: 'devices', url: 'https://synthetic.invalid/devices', method: 'GET', headers: {}, body: '', timeoutMs: 12000 });
     },
     response(command) {
+      if (state.view.suspended || state.pending?.id !== command.id) return reply(null);
       const kind = state.pending ? state.pending.kind : '';
       state.pending = null;
       state.view.pending = false;
-      if (kind === 'sms_code') {
+      if (kind === 'generate') {
+        Object.assign(state.view, {state:'waiting_scan', qr:'synthetic-qr', canResume:true, qrExpiresAtMs:Date.now()+300000});
+      } else if (kind === 'poll') {
+        Object.assign(state.view, {state:'scanned'});
+      } else if (kind === 'sms_code') {
         state.view.smsState = 'awaiting_code';
         state.view.smsMessage = '验证码已发送，请手动输入后提交';
         state.view.smsCodeExpiresInSec = 300;
@@ -111,6 +146,7 @@ function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}
           state.view.smsMaskedPhone = MASKED;
         } else {
           state.view.loggedIn = true;
+          state.view.authMode = 'qr';
           state.view.state = 'signed_in';
           state.view.smsState = 'idle';
           state.view.smsCodeExpiresInSec = 0;
@@ -118,7 +154,9 @@ function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}
           state.view.smsRetryAfterSec = 0;
         }
       } else if (kind === 'devices') {
-        if (devices === 'fail') {
+        if (devices === 'expired') {
+          Object.assign(state.view,{loggedIn:false,state:'expired',devicesRefreshFailed:true});
+        } else if (devices === 'fail') {
           state.view.devicesRefreshFailed = true;
         } else {
           state.view.refreshes += 1;
@@ -146,12 +184,17 @@ function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}
     HttpDataType: { STRING: 0 },
     RequestMethod: { GET: 0, POST: 1, PUT: 2 },
     createHttp() {
+      let poll;
       return {
         request(url, options) {
           return new Promise(resolve => {
-            const body = String(options.extraData || '');
             const kind = state.pending ? state.pending.kind : '';
             httpPosts.push(kind);
+            if (kind === 'poll') {
+              // Deliberately allow a late callback after destroy().
+              poll = state.poll = {destroyed:false, reply:()=>resolve({responseCode:200,result:'{}'})};
+              return;
+            }
             if (kind === 'sms_verify') {
               // What the page would render at the moment the verification is in flight.
               state.observed.push({ needs: client.smsLoginNeedsDevices(), loggedIn: client.view.loggedIn });
@@ -163,20 +206,35 @@ function load({ verify = 'success', devices = 'ok', verifyResponse = null } = {}
             resolve({ responseCode: 200, result: JSON.stringify({ code: 0 }) });
           });
         },
-        destroy() {},
+        destroy() { if (poll) poll.destroyed = true; },
       };
     },
   };
 
-  const code = stripTypeScriptTypes(arkCode('AuthClient.ets') + arkCode('SmsLoginModel.ts') + '\n({ AuthClient, client, emptyView, smsSubmitEnabled, smsSendEnabled, smsSubmitStateOpen });');
+  const controller = arkCode('Index.ets').split(/  build\(\)\s*\{/)[0]
+    .replace(/@Entry|@Component|@State|@StorageLink\([^)]+\)/g,'').replace('struct Index','class Index') + '\n}';
+  const code = stripTypeScriptTypes([arkCode('AuthClient.ets'), arkCode('SmsLoginModel.ts'), controller,
+    '({ Index, client, emptyView, smsSubmitEnabled, smsSendEnabled, smsSubmitStateOpen });'].join('\n'));
   const api = vm.runInNewContext(code, {
     http, invoke, hilog: { info() {}, warn() {}, error() {} },
     preferences: { getPreferencesSync: () => { throw new Error('unused'); } },
     emptyClientVersionOverride: () => ({ version: '', build: '' }),
-    validatedLocalName: () => '', setTimeout, clearTimeout, Date, JSON, Math, Promise,
+    validatedLocalName: () => '', Date, JSON, Math, Promise,
+    setTimeout(fn,ms){ timers.set(++timerId,{fn,ms}); return timerId; },
+    clearTimeout(id){ timers.delete(id); }, setInterval:()=>1, clearInterval(){},
+    deviceInfo:{deviceType:'phone'}, Scroller:class {}, MainWindowChrome:class { show(){} hide(){} }, takeLoginSlot:()=>-1,
+    accounts:{bootAll:()=>client.boot(), activateDefault(){}, completeLogin:async ()=>'ok', logout:()=>client.logout()},
   });
-  const client = new api.AuthClient();
-  return { client, model: api, state, httpPosts };
+  const client = api.client.slotClient(0);
+  const index = new api.Index();
+  index.getUIContext = () => ({getRouter:()=>({replaceUrl: async ({url})=>{state.route=url;}})});
+  const firePoll = () => {
+    const delay = [...timers].find(([,timer])=>timer.ms===350);
+    assert.ok(delay,'QR is waiting to poll');
+    timers.delete(delay[0]);
+    delay[1].fn();
+  };
+  return { client, model: api, state, httpPosts, index, firePoll, timers };
 }
 
 async function beginAndSend(client) {
@@ -185,6 +243,177 @@ async function beginAndSend(client) {
   await client.smsSend(PHONE);
   assert.equal(client.view.smsState, 'awaiting_code');
 }
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+async function openLogin(options) {
+  const harness = load(options);
+  harness.index.aboutToAppear();
+  harness.index.onPageShow();
+  await tick();
+  return harness;
+}
+
+test('cold start and restored QR both enter working SMS without a QR request or poll', async () => {
+  for (const restoredQr of [false,true]) {
+    const {index,state,httpPosts,client,timers} = await openLogin({restoredQr});
+    assert.equal(index.qrSelected,false);
+    assert.equal(index.smsReady(),true);
+    assert.equal(index.view.qr,'');
+    assert.equal(index.view.canResume,false);
+    assert.equal(client.busy,false);
+    assert.equal(timers.size,0);
+    assert.deepEqual(httpPosts,[]);
+    assert.deepEqual(state.ops,restoredQr?['boot','sms_begin','resume']:['boot','sms_begin']);
+    index.smsPhone=PHONE;
+    assert.equal(index.canSendSms(),true);
+    await index.sendSmsCode();
+    assert.equal(index.canSendSms(),false);
+    index.smsCode=CODE;
+    assert.equal(index.canSubmitSms(),true,'the resend cooldown does not block a live code');
+    await index.submitSmsCode();
+    assert.deepEqual(httpPosts,['sms_code','sms_verify','devices']);
+    assert.equal(state.route,'pages/Devices');
+    index.aboutToDisappear();
+  }
+});
+
+test('switching out of a pending poll allows SMS before the old reply, preserving a verification error', async () => {
+  const {index,client,state,httpPosts,firePoll,timers}=await openLogin({verify:'rejected'});
+  const qr=index.switchToQr();
+  await tick();
+  assert.deepEqual(httpPosts,['generate']);
+  assert.equal(index.view.qr,'synthetic-qr');
+  firePoll();
+  await tick();
+  assert.equal(index.view.pending,true);
+  assert.equal(client.busy,true);
+  assert.deepEqual(httpPosts,['generate','poll']);
+  const sms=index.switchToSms();
+  assert.equal(index.qrSelected,false);
+  assert.equal(state.poll.destroyed,true,'abort is synchronous');
+  await sms;
+  assert.equal(timers.size,0);
+  assert.equal(client.busy,false);
+  assert.equal(index.view.pending,false);
+  assert.equal(index.view.qr,'');
+  index.smsPhone=PHONE;
+  assert.equal(index.canSendSms(),true);
+  await index.sendSmsCode();
+  index.smsCode=CODE;
+  assert.equal(index.canSubmitSms(),true);
+  await index.submitSmsCode();
+  const before=state.ops.slice();
+  state.poll.reply();
+  await qr;
+  assert.deepEqual(state.ops,before,'late poll must not reach the core');
+  assert.equal(index.view.smsState,'rejected');
+  assert.match(index.view.smsMessage,/验证码无效/);
+  assert.equal(index.smsReady(),true);
+  index.smsCode='246802';
+  assert.equal(index.canSubmitSms(),true);
+  assert.equal(state.route,undefined);
+  index.aboutToDisappear();
+});
+
+test('rapid back-switch invalidates a QR start before boot completes and cancels a scheduled poll', async () => {
+  const {index,client,httpPosts,timers}=await openLogin();
+  const first=index.switchToQr();
+  await index.switchToSms();
+  await first;
+  assert.deepEqual(httpPosts,[]);
+  const next=index.switchToQr();
+  await tick();
+  await index.switchToSms();
+  await next;
+  assert.equal(timers.size,0);
+  assert.deepEqual(httpPosts,['generate']);
+  assert.equal(client.busy,false);
+  assert.equal(index.smsReady(),true);
+  index.aboutToDisappear();
+});
+
+test('hide, disappear and a foreground cycle retire the QR generation even during a long poll', async () => {
+  for(const event of ['onPageHide','aboutToDisappear','foreground']){
+    const {index,client,model,state,firePoll,httpPosts,timers}=await openLogin();
+    const qr=index.switchToQr();
+    await tick();
+    firePoll();
+    await tick();
+    if(event==='foreground'){
+      model.client.suspend();
+      assert.equal(index.qrSelected,false);
+      await model.client.resume();
+    }else{
+      index[event]();
+      if(event==='onPageHide')index.onPageShow();
+    }
+    await tick();
+    assert.equal(state.poll.destroyed,true,event);
+    assert.equal(timers.size,0,event);
+    assert.equal(index.qrSelected,false,event);
+    assert.equal(client.view.canResume,false,event);
+    assert.equal(client.busy,false,event);
+    if(event!=='aboutToDisappear')assert.equal(index.smsReady(),true,event);
+    const before=state.ops.slice();
+    state.poll.reply();
+    await qr;
+    assert.deepEqual(state.ops,before,event);
+    assert.deepEqual(httpPosts,['generate','poll'],event);
+    if(event!=='aboutToDisappear')index.aboutToDisappear();
+  }
+});
+
+test('a fast background/foreground cycle drops SMS input but preserves the resend deadline', async () => {
+  const {index,model,httpPosts}=await openLogin();
+  index.smsPhone=PHONE;
+  await index.sendSmsCode();
+  index.smsCode=CODE;
+  model.client.suspend();
+  assert.equal(index.smsPhone,'');
+  assert.equal(index.smsCode,'');
+  await model.client.resume();
+  assert.equal(index.smsReady(),true);
+  index.smsPhone=PHONE;
+  assert.equal(index.canSendSms(),false);
+  assert.equal(index.canSubmitSms(),false);
+  assert.deepEqual(httpPosts,['sms_code']);
+  index.aboutToDisappear();
+});
+
+test('exiting device confirmation returns to the SMS form without fetching a QR', async () => {
+  const {index,state,httpPosts}=await openLogin({devices:'fail'});
+  index.smsPhone=PHONE;
+  await index.sendSmsCode();
+  index.smsCode=CODE;
+  await index.submitSmsCode();
+  assert.equal(index.smsDevicesPending,true);
+  assert.equal(state.route,undefined);
+  await index.logoutPending();
+  assert.equal(index.smsDevicesPending,false);
+  assert.equal(index.smsReady(),true);
+  assert.equal(index.smsPhone,'');
+  assert.deepEqual(httpPosts,['sms_code','sms_verify','devices']);
+  index.aboutToDisappear();
+});
+
+test('expiry during own-device confirmation reopens SMS with an error and a working send button', async () => {
+  const {index,client,state,httpPosts}=await openLogin({devices:'expired'});
+  index.smsPhone=PHONE;
+  await index.sendSmsCode();
+  index.smsCode=CODE;
+  await index.submitSmsCode();
+  await tick();
+  assert.equal(state.route,undefined);
+  assert.equal(index.smsSessionExpired,true);
+  assert.equal(index.smsDevicesPending,false);
+  assert.equal(client.busy,false);
+  index.smsPhone=PHONE;
+  assert.equal(index.canSendSms(),true);
+  await index.sendSmsCode();
+  assert.equal(index.smsSessionExpired,false);
+  assert.deepEqual(httpPosts,['sms_code','sms_verify','devices','sms_code']);
+  index.aboutToDisappear();
+});
 
 test('the reported repro: a challenge or a limit must disable the submit button', () => {
   // Exactly the reported call: a well-formed synthetic code with a live TTL.

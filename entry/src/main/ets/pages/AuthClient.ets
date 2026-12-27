@@ -186,7 +186,7 @@ export class AuthClient {
   }
   private armExpiry(v: AuthView): void {
     if (this.expiryTimer >= 0) { clearTimeout(this.expiryTimer); this.expiryTimer = -1; }
-    if (!this.foreground || !v.canResume || v.qrExpiresAtMs <= 0) { return; }
+    if (!this.foreground || v.suspended || !v.canResume || v.qrExpiresAtMs <= 0) { return; }
     this.expiryTimer = setTimeout(() => { this.expiryTimer = -1; this.expire(); }, Math.max(1, v.qrExpiresAtMs - Date.now()));
   }
   private async expire(): Promise<void> {
@@ -216,11 +216,11 @@ export class AuthClient {
       this.view=emptyView();this.show(this.view);
       await this.boot();
       if(run!==this.epoch||!this.ready||!this.foreground){return;}
-      await this.drive('begin');
+      await this.smsBegin();
     }catch(_){if(run===this.epoch){this.storageError();}}
   }
   private release(): void {
-    if (this.active) { this.active.destroy(); this.active = undefined; }
+    if (this.active) { try { this.active.destroy(); } catch (_) {} this.active = undefined; }
     if (this.timer >= 0) { clearTimeout(this.timer); this.timer = -1; }
     if (this.expiryTimer >= 0) { clearTimeout(this.expiryTimer); this.expiryTimer = -1; }
     if (this.wake) { const fn = this.wake; this.wake = undefined; fn(); }
@@ -243,14 +243,23 @@ export class AuthClient {
     if(this.ready){this.pauseCore(run);}
   }
   private async pauseCore(run: number): Promise<void> {
-    try { const e = await this.command({ op: 'suspend' }); if (run === this.epoch) { this.show(e.view); } }
+    try {
+      let e = await this.command({ op: 'suspend' });
+      if (run === this.epoch && e.view.canResume) { e = await this.command({ op: 'cancel' }); }
+      if (run === this.epoch) { this.show(e.view); }
+    }
     catch (_) { if (run === this.epoch) { this.storageError(); } }
   }
-  async resume(): Promise<void> {
+  async resume(retryQr:boolean=false): Promise<void> {
     this.foreground = true;
     const observed = this.epoch;
     await this.boot();
     if (observed !== this.epoch || !this.ready || !this.foreground || this.busy) { return; }
+    // An ordinary foreground event must never poll a ticket restored from storage.
+    if (!this.view.loggedIn && !(retryQr && this.view.canResume && !this.view.suspended)) {
+      await this.smsBegin();
+      return;
+    }
     await this.drive('resume');
   }
   async logout(): Promise<void> {
@@ -275,7 +284,8 @@ export class AuthClient {
     if (op !== 'begin' && op !== 'refresh') { return; }
     const observed = this.epoch;
     await this.boot();
-    if (observed !== this.epoch || !this.ready || !this.foreground || this.busy) { return; }
+    if (observed !== this.epoch || !this.ready || !this.foreground) { return; }
+    if (op === 'begin' ? this.view.loggedIn : this.busy) { return; }
     await this.drive(op);
   }
   // Page/return/timer/connection callers share one real refresh; none cancels another.
@@ -332,12 +342,27 @@ export class AuthClient {
   // Manual SMS-code sign-in. The phone number and the code are used once: never stored,
   // never logged and never placed in a URL (both steps are POST bodies).
   async smsBegin():Promise<void>{
-    await this.boot();
-    if(!this.ready||!this.foreground||this.busy||!this.view.smsSupported||this.view.loggedIn){return;}
-    await this.smsStep({op:'sms_begin'});
+    if(!this.ready){
+      const observed=this.epoch;
+      await this.boot();
+      if(observed!==this.epoch||!this.ready){return;}
+    }
+    if(!this.foreground||this.view.loggedIn){return;}
+    // Switching methods owns a new generation, even during a long poll. The
+    // native sms_begin clears both the pending request and the stored ticket.
+    const run=++this.epoch;
+    this.release();this.busy=true;this.smsLoginRefreshes=-1;
+    this.view.qr='';this.view.canResume=false;this.view.qrExportAllowed=false;
+    try{
+      let e=await this.command(this.view.smsSupported?{op:'sms_begin'}:{op:'cancel'});
+      // sms_begin alone leaves a suspended core unable to accept HTTP replies.
+      // Only resume after the ticket is gone, otherwise resume itself polls.
+      if(run===this.epoch&&e.view.suspended&&!e.view.canResume){e=await this.command({op:'resume'});}
+      if(run===this.epoch){this.busy=false;this.show(e.view);}
+    }catch(_){if(run===this.epoch){this.storageError();}}
   }
   async smsSend(phone:string):Promise<void>{
-    if(!this.ready||!this.foreground||!this.view.smsSupported||this.view.loggedIn){return;}
+    if(!this.ready||!this.foreground||this.view.suspended||this.view.authMode!=='sms'||!this.view.smsSupported||this.view.loggedIn){return;}
     await this.smsStep({op:'sms_send',phone:phone,confirmed:true});
   }
   // A token alone is not success: the account's own device list must load from a
@@ -355,7 +380,7 @@ export class AuthClient {
     return loaded;
   }
   async smsSubmit(code:string):Promise<boolean>{
-    if(!this.ready||!this.foreground||!this.view.smsSupported||this.view.loggedIn){return false;}
+    if(!this.ready||!this.foreground||this.view.suspended||this.view.authMode!=='sms'||!this.view.smsSupported||this.view.loggedIn){return false;}
     // One submission at a time: a second tap must neither start a second verification
     // nor overwrite the mark of the submission already in flight.
     if(this.smsSubmitting){return false;}
@@ -391,7 +416,8 @@ export class AuthClient {
   }
   private devicesConfirmed():boolean{const age=Date.now()-this.view.devicesUpdatedAtMs;return this.view.loggedIn&&!this.view.suspended&&!this.view.pending&&!this.view.devicesRefreshFailed&&this.view.devicesUpdatedAtMs>0&&age>=0&&age<45000;}
   private drive(op:string):Promise<void>{
-    if(this.operation&&this.operationEpoch===this.epoch){return this.operation;}
+    // Explicit QR start/replacement abandons SMS and the old QR in one core command.
+    if(op!=='begin'&&this.operation&&this.operationEpoch===this.epoch){return this.operation;}
     const task=this.execute(op);this.operation=task;this.operationEpoch=this.epoch;
     task.finally(()=>{if(this.operation===task){this.operation=undefined;}}).catch(()=>{});
     return task;
@@ -503,15 +529,20 @@ class AuthRouter {
   boot():Promise<void>{return this.slots[this.activeIndex].boot();}
   bootSlot(slot:number):Promise<void>{return this.slotClient(slot).boot();}
   async resume():Promise<void>{
-    // Only resume QR polling for the foreground login. The other account
-    // must still accept list refreshes when returning from the background.
+    // Restore the foreground login without changing the account hosting a share.
+    // Other slots must still accept list refreshes after backgrounding.
     const current=this.loginPage?this.loginPage.slot:this.activeIndex;
     this.slots.forEach((item:AuthClient)=>item.setForegroundFlag(true));
     if(current!==0){await this.slots[0].boot();}
     if(current===(this.loginPage?this.loginPage.slot:this.activeIndex)){await this.slots[current].resume();}
   }
   resumeSlot(slot:number):Promise<void>{return this.slotClient(slot).resume();}
-  suspend():void{this.slots.forEach((item:AuthClient)=>{item.suspend();});}
+  suspend():void{
+    this.slots.forEach((item:AuthClient)=>{item.suspend();});
+    // Directed logins observe their slot synchronously. Notify the default
+    // login too, before a quick resume can supersede the native suspend reply.
+    if(this.observer){this.observer(this.view);}
+  }
   logout():Promise<void>{return this.slots[this.activeIndex].logout();}
   start(op:string):Promise<void>{return this.slots[this.activeIndex].start(op);}
   cancel():Promise<void>{return this.slots[this.activeIndex].cancel();}

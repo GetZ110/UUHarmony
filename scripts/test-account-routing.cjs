@@ -21,7 +21,15 @@ function harness() {
     ops[slot].push(command.op);
     const view = views[slot];
     let request = null;
-    if (command.op === 'refresh') {
+    if (command.op === 'suspend') {
+      view.suspended = true;
+    } else if (command.op === 'resume') {
+      view.suspended = false;
+      if (view.canResume) ops[slot].push('unexpected_poll');
+    } else if (command.op === 'cancel' || command.op === 'sms_begin') {
+      Object.assign(view, {pending:false, canResume:false, qr:''});
+      if (command.op === 'sms_begin') view.authMode = 'sms';
+    } else if (command.op === 'refresh') {
       view.pending = true;
       request = { id: 1, kind: 'devices', url: String(slot), method: 'GET', headers: {}, body: '', timeoutMs: 1000 };
     } else if (command.op === 'logout' || command.httpStatus === 401) {
@@ -188,18 +196,20 @@ test('account list filter defaults to all and persists across restarts', () => {
   assert.equal(restored.filterAllAccounts(), false, 'the display-only filter survives a restart');
   assert.equal(restored.defaultSlot(), 0, 'the filter never changes the controlled account');
 });
-test('foreground resumes the directed login while sharing stays on the active slot', async () => {
+test('foreground clears the directed ticket before waking SMS, keeping the share on the active slot', async () => {
   const {client,accounts,ops,views}=harness();
   views[0].devicesUpdatedAtMs=Date.now();
-  Object.assign(views[1],{loggedIn:false,state:"signed_out"});
+  Object.assign(views[1],{loggedIn:false,state:'waiting_scan',authMode:'qr',smsSupported:true,canResume:true});
   await accounts.bootAll();
   const off=client.observeLogin(client.slotClient(1),()=>{});
   client.suspend();
   await tick();
   await client.resume();
   assert.equal(client.activeSlot(),0);
-  assert.equal(ops[1].at(-1),'resume');
-  assert.ok(!ops[0].includes('resume'));
+  assert.deepEqual(ops[1],['boot','suspend','cancel','sms_begin','resume']);
+  assert.equal(client.viewSlot(1).authMode,'sms');
+  assert.equal(client.viewSlot(1).suspended,false);
+  assert.deepEqual(ops[0],['boot','suspend']);
   off();
   await client.resume();
   assert.equal(ops[0].at(-1),'resume');

@@ -119,3 +119,112 @@ fn one_based_sender_can_wait_for_first_block_ack() {
  let mut f=FileState::default();let out=f.prepare(&json!({"op":"list","path":"/missing","foreground":true,"confirmed":true}),0).unwrap();let mut b=id(f.task,0);wire::int(4,9,&mut b);response(&mut f,&out,7,b);assert_eq!(f.state,"failed");assert!(!f.requires_reconnect);
  let out=f.prepare(&json!({"op":"list","path":"/safe","foreground":true,"confirmed":true}),102).unwrap();let mut b=id(f.task,0);wire::int(4,1,&mut b);wire::bytes(2,b"/safe",&mut b);wire::bytes(3,&row(4,"a.bin","/safe/a.bin",1),&mut b);wire::bytes(99,&vec![42;70*1024],&mut b);response(&mut f,&out,7,b);assert_eq!(f.state,"complete");assert_eq!(f.entries.len(),1);
 }
+#[test]
+fn mac_posix_paths_roots_and_traversal_guards(){
+ assert!(mac_path("/").is_ok());assert!(mac_path("~/").is_ok());assert!(mac_path("~/Desktop/a b.txt").is_ok());assert!(mac_path("/Users/test/文档").is_ok());
+ for p in ["../etc/passwd","/Users/../etc","~/../other","/./a","C:\\Users\\a","C:/Users/a","C:/","C:",":/","//Volumes/x","\\\\host\\share","~other/a","relative/a","/a/./b","/a/../b","/a:b","/a\\b","/a\0b"]{
+  assert!(mac_path(p).is_err(),"{p:?} must be rejected");
+ }
+ assert_eq!(mac_join("/","a.txt").unwrap(),"/a.txt");
+ assert_eq!(mac_join("~/Downloads/","a.txt").unwrap(),"~/Downloads/a.txt");
+ assert_eq!(mac_join("~/Desktop","a:b.txt").unwrap_err(),"unsafe_remote_name");
+ assert!(mac_join("~/../etc","a").is_err());
+ assert!(mac_same_path("/","/"));assert!(mac_same_path("~/","~"));assert!(mac_same_path("~/Desktop/","~/Desktop"));assert!(!mac_same_path("~/desktop","~/Desktop"));
+
+ let mut m=FileState::default();m.set_mac_posix(true);
+ let out=m.prepare(&json!({"op":"list","path":"","foreground":true,"confirmed":true}),0).unwrap();
+ assert_eq!(text(blob(blob(&out[0].data,21).unwrap(),8).and_then(|b|blob(b,10)).unwrap(),2).unwrap(),"~/");
+ m.sent(out[0].request_id,true,1);
+ let mut reply=id(m.task,0);wire::bytes(2,b"/Users/test",&mut reply);wire::int(4,1,&mut reply);
+ wire::bytes(3,&row(0,".ssh","/Users/test/.ssh",0),&mut reply);
+ wire::bytes(3,&row(4,"a.txt","/Users/test/a.txt",4),&mut reply);
+ m.on_packet(FILE,&rpc(out[0].request_id,true,7,&reply),2).unwrap();
+ assert_eq!(m.state,"complete");assert_eq!(m.listed,"/Users/test");assert_eq!(m.entries.len(),2);
+ // Uploads accept a POSIX name and require the exact listed POSIX directory.
+ let _=m.prepare(&json!({"op":"upload","directory":"/Users/test","name":"新 文件.txt","size":4,"modified":1,"foreground":true,"confirmed":true}),3).unwrap();
+ assert_eq!(m.state,"upload_preflight");
+ m.abort(4);m.cleanup=None;m.state="complete";
+ assert_eq!(m.prepare(&json!({"op":"upload","directory":"/users/test","name":"b.txt","size":1,"modified":1,"foreground":true,"confirmed":true}),5).unwrap_err(),"upload_requires_listed_directory");
+ // Traversal and Windows drive paths are rejected before any request is built.
+ for p in ["/Users/test/../../etc","C:/Users/test","~/..","../x"]{
+  assert!(m.prepare(&json!({"op":"list","path":p,"foreground":true,"confirmed":true}),6).is_err());
+ }
+ // Windows state machine keeps its drive-root behavior unchanged.
+ let mut w=FileState::default();
+ let out=w.prepare(&json!({"op":"list","path":"","foreground":true,"confirmed":true}),0).unwrap();
+ assert_eq!(text(blob(blob(&out[0].data,21).unwrap(),8).and_then(|b|blob(b,10)).unwrap(),2).unwrap(),":/");
+ assert_eq!(w.snapshot()["macPosix"],false);
+}
+#[test]
+fn mac_tcc_permission_denial_is_terminal_and_recoverable_by_relisting(){
+ let mut m=FileState::default();m.set_mac_posix(true);
+ let out=m.prepare(&json!({"op":"list","path":"~/Library/Application Support","foreground":true,"confirmed":true}),0).unwrap();
+ let mut b=id(m.task,0);wire::int(4,4,&mut b); // FT_PERMISSION=4
+ m.sent(out[0].request_id,true,1);
+ assert!(m.on_packet(FILE,&rpc(out[0].request_id,true,7,&b),2).unwrap().is_empty());
+ assert_eq!(m.state,"failed");assert_eq!(m.snapshot()["error"],"remote_file_error_4");
+ assert_eq!(m.snapshot()["requiresReconnect"],false);
+ // TCC refusal is non-fatal to the session and never marks the file channel broken.
+ assert!(m.prepare(&json!({"op":"list","path":"/","foreground":true,"confirmed":true}),3).is_ok());
+ assert_eq!(m.state,"listing");
+}
+#[test]
+fn mac_upload_preflight_accepts_home_expansion_but_not_other_directories(){
+ assert!(!mac_upload_dir_match("~/","/Users/alice/Documents"));
+ assert!(mac_upload_dir_match("~/Documents/Nested/","/Users/alice/Documents/Nested"));
+ assert!(!mac_upload_dir_match("~/Documents/Nested/","/Users/alice/Documents"));
+ assert!(!mac_upload_dir_match("~/","/Users/.."));
+ assert!(mac_upload_dir_match("~/Downloads/","/Users/alice/Downloads/"));
+ assert!(mac_upload_dir_match("~/","/Users/alice"));
+ assert!(!mac_upload_dir_match("~/Downloads/","/Users/alice/other/Downloads/"));
+ assert!(mac_upload_dir_match("/Users/alice/Downloads/","/Users/alice/Downloads"));
+ assert!(!mac_upload_dir_match("~/Downloads/","/Users/bob/Documents/"));
+ assert!(!mac_upload_dir_match("/Users/alice/Downloads/","/Users/bob/Downloads/"));
+}
+
+#[test]
+fn mac_watch_revokes_file_sends_and_blocks_late_packets_until_cleanup_ack(){
+ let mut f=downloading(4);f.set_mac_posix(true);
+ let stale=f.reply(8,4,vec![]);
+ block(&mut f,0,b"data");
+ assert_eq!(f.read_chunk()["available"],true);
+ let cancel=f.set_tools_blocked(true,211);
+ assert!(stale.revoked.has_changed().unwrap());
+ assert!(!f.tools_allowed());
+ assert_eq!(f.read_chunk()["available"],false);
+ let end=cancel.last().unwrap();
+ assert!(!end.revoked.has_changed().unwrap());
+ assert!(blob(blob(blob(&end.data,21).unwrap(),8).unwrap(),9).is_some());
+ assert!(f.prepare(&json!({"op":"list","path":"/","confirmed":true,"foreground":true}),212).is_err());
+ for ch in [FILE,CONTROL,TEXT]{
+  assert!(f.on_packet(ch,&wire::envelope(1,26,&nested(1,b"/Users/test")),213).unwrap().is_empty());
+  assert_eq!(f.snapshot()["remoteDownloadPath"],"");
+ }
+ let mut ack=id(f.task,1);wire::int(2,7,&mut ack);
+ f.on_packet(FILE,&rpc(end.request_id,true,6,&ack),214).unwrap();
+ f.set_tools_blocked(false,215);
+ assert!(f.prepare(&json!({"op":"list","path":"/","confirmed":true,"foreground":true}),216).is_ok());
+ assert!(stale.revoked.has_changed().unwrap());
+}
+
+#[test]
+fn mac_rejects_misdirected_home_replies_unsafe_aliases_and_metadata(){
+ let mut m=FileState::default();m.set_mac_posix(true);
+ m.observe_metadata(&wire::envelope(1,26,&nested(1,b"C:\\Windows")));
+ assert!(m.download_path.is_empty());
+ for (kind,name,path,reported,ok) in [
+  (4,"x","/Users/u/Docs/Sub/x","~/Docs/Sub",true),
+  (4,"x","~/Docs/Sub/x","/Users/u/Docs/Sub",true),
+  (4,"x","/Users/v/Docs/Sub/x","/Users/v/Docs/Sub",false),
+  (5,"x","/etc/x","~/Docs/Sub",false),
+  (2,"x","C:/x","~/Docs/Sub",false),
+  (4,"..\\x","~/Docs/Sub/..\\x","~/Docs/Sub",false),
+  (4,"x","/tmp/x","/tmp/",false),
+  (4,"x","~/Docs/Sub/x","~/Docs/Sub",true)
+ ]{
+  let out=m.prepare(&json!({"op":"list","path":"~/Docs/Sub/","confirmed":true,"foreground":true}),1).unwrap();
+  let mut b=id(m.task,0);wire::int(4,1,&mut b);wire::bytes(2,reported.as_bytes(),&mut b);
+  wire::bytes(3,&row(kind,name,path,1),&mut b);response(&mut m,&out,7,b);
+  assert_eq!(m.state=="complete",ok,"{path}");
+ }
+}

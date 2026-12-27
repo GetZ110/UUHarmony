@@ -9,6 +9,7 @@ import { FileEntry, FilesCommand, FilesStatus, RemoteFiles } from './RemoteFiles
 import { session } from './SessionClient';
 import { UiColor, UiSpace, UiFont } from './UiFoundation';
 import { PcTransferHistory } from './TransferHistory';
+import { macParentDirectory, normalizeMacRemotePath } from './RemoteFilesModel';
 
 @Entry
 @Component
@@ -43,13 +44,14 @@ struct PcFileWindow {
   private permittedRoots: string[] = [];
   private writableRoots: string[] = [];
   private files: RemoteFiles = new RemoteFiles((command: FilesCommand): Promise<string> => {
+    if (session.macTarget && !session.ownedMacToolsAllowed) { return Promise.resolve('{"error":"mac_desktop_only"}'); }
     const route = this.route;
     if (!route || this.generation !== session.generation || route.deviceKey !== session.selected) {
       return Promise.resolve('{"error":"session_changed"}');
     }
     const request: AdvancedCommand = {op: command.op, event: command.event};
     return route.borrowed ? session.advancedCommand(request) : session.filesCommand(request);
-  });
+  }, () => session.macTarget);
 
   aboutToAppear(): void {
     this.route = pcFileWindows.route;
@@ -82,6 +84,7 @@ struct PcFileWindow {
         return;
       }
       if (!this.live) { return; }
+      if (session.macTarget) { this.statusText = '请从自有 Mac 桌面会话中打开文件传输。'; return; }
       session.joinFilesConfirmed(route.deviceKey);
       this.generation = session.generation;
       this.remoteFolder = '';
@@ -256,7 +259,12 @@ struct PcFileWindow {
 
   private goRemote(path: string): void {
     if (this.remoteBusy || !this.connected) { return; }
-    const target = path.trim();
+    let target = session.macTarget ? path : path.trim();
+    if (session.macTarget) {
+      const normalized = normalizeMacRemotePath(target);
+      if (!normalized) { this.localMessage = ''; this.statusText = '远端路径无效：仅支持以 / 或 ~/ 开头的路径，不能包含 .. 或盘符。'; return; }
+      target = normalized;
+    }
     if (target === this.remoteFolder) { this.files.list(target); return; }
     this.right = '';
     this.files.list(target);
@@ -274,6 +282,7 @@ struct PcFileWindow {
   }
 
   private parentRemote(): void {
+    if (session.macTarget) { this.goRemote(macParentDirectory(this.remoteFolder)); return; }
     const path = this.remoteFolder.replace(/[\\/]+$/, '');
     const separator = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
     if (separator < 0) { this.goRemote(''); return; }
@@ -326,7 +335,7 @@ struct PcFileWindow {
         }
       }.width('100%')
       Row({space: 8}) {
-        TextInput({text: local ? this.localAddress : this.remoteAddress, placeholder: local ? '本机路径' : '此电脑'})
+        TextInput({text: local ? this.localAddress : this.remoteAddress, placeholder: local ? '本机路径' : (session.macTarget ? '~/ 或 / 开头的路径' : '此电脑')})
           .accessibilityText(local ? '本机路径' : '远端路径')
           .layoutWeight(1).height(38).fontSize(UiFont.caption).enterKeyType(EnterKeyType.Go)
           .enabled(!this.remoteBusy && (local ? !this.localLoading : this.connected))

@@ -204,6 +204,36 @@ pub fn request_video_track()->Vec<u8>{
 }
 /// Explicit registration of the one negotiated video transceiver, on TEXT/text PPID.
 pub fn register_video_track_zero(seq:u64)->Vec<u8>{let mut h=vec![];int(1,seq,&mut h);let mut tracks=vec![];bytes(1,&[0],&mut tracks);let mut rpc=vec![];bytes(1,&h,&mut rpc);bytes(15,&tracks,&mut rpc);envelope(seq,21,&rpc)}
+/// Terminal environment check RPC (Message 21 field 28) sent before opening a Mac terminal.
+pub const TERMINAL_CHECK_ENV_ID:u64=1;
+pub fn terminal_check_env_request(seq:u64)->Vec<u8>{
+ let mut header=Vec::new();int(1,TERMINAL_CHECK_ENV_ID,&mut header);
+ let mut rpc=Vec::new();bytes(1,&header,&mut rpc);bytes(28,&[],&mut rpc);
+ envelope(seq,21,&rpc)
+}
+/// Accepts the Mac host's BINARY (or CONTROL) RpcResponse field 24 CheckEnvResp body.
+pub fn terminal_check_env_result(data:&[u8])->Option<Result<(),String>>{
+ fn unique_blob(data:&[u8],tag:u32)->Option<&[u8]>{
+  let mut found=None;
+  for field in decode_wire(data).ok()?.into_iter().filter(|f|f.number==tag){
+   let WireValue::Bytes(bytes)=field.value else{return None};
+   if found.replace(bytes).is_some(){return None}
+  }
+  found
+ }
+ let rpc=unique_blob(data,22)?;
+ let header=decode_wire(unique_blob(rpc,1)?).ok()?;
+ let mut ids=header.iter().filter(|f|f.number==1);
+ if !matches!(ids.next()?.value,WireValue::Varint(TERMINAL_CHECK_ENV_ID))||ids.next().is_some(){return None}
+ let fields=decode_wire(unique_blob(rpc,24)?).ok()?;
+ let mut codes=fields.iter().filter(|f|f.number==1);
+ let code=match codes.next().map(|f|&f.value){
+  None=>0,Some(WireValue::Varint(v)) if codes.next().is_none()=>*v,_=>return None,
+ };
+ if code==0{return Some(Ok(()))}
+ let message=fields.iter().find_map(|f|match(f.number,&f.value){(2,WireValue::Bytes(b))=>Some(String::from_utf8_lossy(b).chars().take(80).collect::<String>()),_=>None}).unwrap_or_default();
+ Some(Err(message))
+}
 
 // Alter only the transmitted copy after set_local_description, as upstream rtc.rs does.
 pub fn offer_copy(sdp:&str)->String {
@@ -226,7 +256,32 @@ pub fn offer_copy(sdp:&str)->String {
   let header=shape.control("client","synthetic-app","synthetic-proposal").unwrap();let streamer:Value=serde_json::from_str(header["streamer_data"].as_str().unwrap()).unwrap();
   assert_eq!(streamer["control_id"],header["app_control_id"]);assert_eq!(streamer["device_capability"]["ice_id"],"");assert_eq!(streamer["device_capability"]["video_codec_capability"][0]["video_codec"],1);
  }
- #[test]fn echo_and_video_request_are_correlated_protobuf(){assert_eq!(echo_request_seq(&echo_request(7)),Some(7));assert!(echo_matches(&echo_response(99,7),7));assert!(!echo_matches(&echo_response(99,7),99));let msg=request_video_track();let rpc=decode_wire(&msg).unwrap().into_iter().find_map(|f|match(f.number,f.value){(21,WireValue::Bytes(b))=>Some(b),_=>None}).unwrap();assert!(decode_wire(rpc).unwrap().iter().any(|f|matches!((f.number,&f.value),(15,WireValue::Bytes(b))if b.is_empty())));}
+  #[test]fn echo_and_video_request_are_correlated_protobuf(){assert_eq!(echo_request_seq(&echo_request(7)),Some(7));assert!(echo_matches(&echo_response(99,7),7));assert!(!echo_matches(&echo_response(99,7),99));let msg=request_video_track();let rpc=decode_wire(&msg).unwrap().into_iter().find_map(|f|match(f.number,f.value){(21,WireValue::Bytes(b))=>Some(b),_=>None}).unwrap();assert!(decode_wire(rpc).unwrap().iter().any(|f|matches!((f.number,&f.value),(15,WireValue::Bytes(b))if b.is_empty())));}
+  #[test]fn terminal_check_env_round_trips_and_ignores_foreign_ids(){
+   let request=terminal_check_env_request(2_000_002);
+   let outer=decode_wire(&request).unwrap();
+   let rpc=outer.iter().find_map(|f|match(f.number,&f.value){(21,WireValue::Bytes(b))=>Some(*b),_=>None}).unwrap();
+   let rpc=decode_wire(rpc).unwrap();
+   assert!(rpc.iter().any(|f|f.number==28&&matches!(f.value,WireValue::Bytes(ref b)if b.is_empty())));
+   let response=|id:u64,code:Option<u64>,msg:&str|{
+    let mut header=Vec::new();int(1,id,&mut header);
+    let mut body=Vec::new();if let Some(code)=code{int(1,code,&mut body);}bytes(2,msg.as_bytes(),&mut body);
+    let mut rsp=Vec::new();bytes(1,&header,&mut rsp);bytes(24,&body,&mut rsp);
+    envelope(9,22,&rsp)
+   };
+   assert_eq!(terminal_check_env_result(&response(1,None,"ok")),Some(Ok(())));
+   assert_eq!(terminal_check_env_result(&response(1,Some(0),"ok")),Some(Ok(())));
+   assert_eq!(terminal_check_env_result(&response(1,Some(1),"Terminal is unavailable")),Some(Err("Terminal is unavailable".into())));
+   assert_eq!(terminal_check_env_result(&response(2,Some(1),"other")),None);
+   assert_eq!(terminal_check_env_result(&echo_response(9,7)),None);
+   let mut h=vec![];int(1,1,&mut h);
+   for malformed in [&[8,0,8,1][..],&[10,1,0][..],&[8,128][..]] {
+    let mut rpc=vec![];bytes(1,&h,&mut rpc);bytes(24,malformed,&mut rpc);
+    assert_eq!(terminal_check_env_result(&envelope(8,22,&rpc)),None);
+   }
+   let mut duplicate=response(1,Some(0),"ok");duplicate.extend(response(1,Some(1),"no"));
+   assert_eq!(terminal_check_env_result(&duplicate),None);
+  }
  #[test]fn sent_offer_uses_real_crlf_and_idempotent_attributes(){let s="v=0\r\na=group:BUNDLE 0 1 2\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=sctp-port:5000\r\n";let out=offer_copy(s);assert!(out.contains("a=x-uuremote-quic\r\na=group:BUNDLE"));assert!(out.contains("a=sctp-port:5000\r\na=max-message-size:524288\r\n"));assert!(!out.contains("\\r\\n"));assert_eq!(offer_copy(&out),out);}
 }
 pub(crate) const CLIENT_VERSION: &str = "4.48.4";

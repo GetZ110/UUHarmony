@@ -13,7 +13,7 @@ import { showUiThemeDialog } from './UiThemeDialog';
 import { deviceCards, selectionMatches } from './DeviceListModel';
 import { TerminalDrafts } from './TerminalDrafts';
 import { windowPolicy } from './WindowPolicy';
-import { TerminalItem, TerminalNames, terminalCanEnter, terminalCanKill } from './TerminalSessionModel';
+import { TerminalItem, TerminalNames, terminalCanEnter, terminalCanKill, terminalCommandErrorText, terminalFailureText } from './TerminalSessionModel';
 
 interface TerminalReply {rawStreamEpoch?:string;phase?:string;output?:string;sent?:boolean;error?:string;session?:number;selectedToken?:number;sessions?:TerminalItem[];opening?:boolean;openQuarantined?:boolean;errorDetail?:string;listState?:string;killState?:string;killTarget?:number;}
 
@@ -88,14 +88,14 @@ struct Terminal {
   aboutToAppear():void {
     this.visible=true;
     const route=this.getUIContext().getRouter().getParams() as TuiRoute;
-    if(!route||!route.confirmed||route.deviceKey!==session.selected||session.busy||session.isClosing){this.phase='failed';this.status='设备选择已变化，请返回设备列表。';return;}
+    if(!route||!route.confirmed||route.deviceKey!==session.selected||session.busy||session.isClosing||(session.macTarget&&!session.ownedMacToolsAllowed)){this.phase='failed';this.status='设备选择已变化，请返回设备列表。';return;}
     this.deviceKey=route.deviceKey;this.deviceName=session.deviceName;this.accountKey=client.view.wallpaperAccountKey||'';this.accountLabel=client.view.accountLabel;this.started=Date.now();
     this.agent=route.agent==='codex'?'codex':'ordinary';
     if(!this.accountKey||!this.deviceKey){this.phase='failed';this.status='账号或设备身份尚未确认，未连接终端。';return;}try{this.store.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext,this.accountKey,this.deviceKey);this.retained=this.store.load();this.storageReady=true;}catch(_){this.phase='failed';this.status='会话保留存储不可用，未连接终端。';return;}
     this.generation=session.generation;
     this.timer=setInterval(()=>this.poll(),100);
   }
-  aboutToDisappear():void {this.releaseSurface();this.visible=false;this.operation++;this.setLive(false);if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}const generation=this.generation;const refs=this.sessions.filter((x:TerminalItem)=>x.attached);this.inputTail.then(async()=>{await this.store.save(this.retained);if(session.terminalOnly&&session.generation===generation&&session.selected===this.deviceKey){for(const item of refs){await session.terminalCommand({action:'detach',session:item.session,sessionToken:item.sessionToken},true,()=>session.terminalOnly&&session.generation===generation&&session.selected===this.deviceKey);}await session.cancel('user_disconnect');}}).catch(()=>{});}
+  aboutToDisappear():void {this.releaseSurface();this.visible=false;this.operation++;this.setLive(false);if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}const generation=this.generation;const refs=this.sessions.filter((x:TerminalItem)=>x.attached);this.inputTail.catch(()=>{}).then(async()=>{try{await this.store.save(this.retained);}catch(_){}if(session.terminalOnly&&session.generation===generation&&session.selected===this.deviceKey){for(const item of refs){await session.terminalCommand({action:'detach',session:item.session,sessionToken:item.sessionToken},true,()=>session.terminalOnly&&session.generation===generation&&session.selected===this.deviceKey);}await session.cancel('user_disconnect');}}).catch(()=>{});}
   onPageShow():void {this.chrome.show();this.visible=true;try{this.keyboardMode=this.getUIContext().getKeyboardAvoidMode();this.getUIContext().setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);}catch(_){}if(!this.terminalSurfaceOwner){this.terminalSurfaceOwner=windowPolicy.acquireTerminalSurface();}this.inputActive=this.valid();}
   onPageHide():void {this.chrome.hide();this.releaseSurface();this.visible=false;this.inputActive=false;}
   private releaseSurface():void {try{if(this.keyboardMode!==undefined){this.getUIContext().setKeyboardAvoidMode(this.keyboardMode);}}catch(_){}this.keyboardMode=undefined;const owner=this.terminalSurfaceOwner;this.terminalSurfaceOwner=0;if(owner){windowPolicy.releaseTerminalSurface(owner);}}
@@ -104,7 +104,11 @@ struct Terminal {
   private valid():boolean{return this.visible&&this.sameAccount()&&session.appForeground&&session.windowFocused&&session.terminalOnly&&session.busy&&!session.isClosing&&session.generation===this.generation&&session.selected===this.deviceKey;}
   private apply(raw:string):void {
     const value=JSON.parse(raw) as TerminalReply;
-    if(value.error){if(value.error!=='terminal_channel_not_ready'){this.status='终端操作未完成，请检查会话状态。';}return;}
+    if(value.error){if(value.error==='terminal_channel_not_ready'){return;}if(value.error==='mac_terminal_unavailable'){
+      this.phase='failed';this.inputActive=false;this.setLive(false);
+      if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}
+      if(session.terminalOnly&&session.generation===this.generation&&session.selected===this.deviceKey){session.cancel('terminal_unavailable');}
+    }this.status=terminalCommandErrorText(value.error,session.macTarget);return;}
     if(value.killState==='confirmed'&&value.killTarget!==undefined&&(this.retained.some((r:RetainedTerminal)=>r.id===value.killTarget)||this.managed.has(value.killTarget))){this.retained=this.retained.filter((r:RetainedTerminal)=>r.id!==value.killTarget);this.managed.delete(value.killTarget);this.store.save(this.retained);}
     const incoming=value.sessions||[];
     for(const old of this.sessions){if(!incoming.some((item:TerminalItem)=>item.sessionToken===old.sessionToken)){this.drafts.forget(old.sessionToken);if(this.selectedToken===old.sessionToken){this.draft='';this.list=true;}}}
@@ -116,7 +120,7 @@ struct Terminal {
     this.phase=value.phase||'failed';if(this.phase==='open'){this.viewportMounted=true;}
     if(this.pendingNavigation&&!this.opening){if(this.phase==='open'&&this.selectedSession>=0&&(this.pendingSession<0||this.pendingSession===this.selectedSession)){this.list=false;}this.pendingNavigation=false;this.pendingSession=-1;}
     this.serverEpoch=value.rawStreamEpoch||'';
-    this.status=this.openQuarantined?'新建结果不确定；请重新连接后再新建。':this.phase==='open'?'终端已连接 · 80×24':this.phase==='opening'?'正在打开终端…':this.phase==='exited'?'该终端已退出':this.phase==='available'?'点击会话以连接':this.phase==='failed'?'终端请求未完成':'选择或新建会话';
+    this.status=this.openQuarantined?'新建结果不确定；请重新连接后再新建。':this.phase==='open'?'终端已连接 · 80×24':this.phase==='opening'?'正在打开终端…':this.phase==='exited'?'该终端已退出':this.phase==='available'?'点击会话以连接':this.phase==='failed'?terminalFailureText(value.errorDetail||'',session.macTarget):'选择或新建会话';
     if(this.killState==='pending'){this.status='正在请求终止会话…';}else if(this.killState==='confirmed'){this.status='电脑已确认终止会话。';}else if(this.killState==='unknown'){this.status='终止结果未知。';}else if(this.killState==='rejected'){this.status='电脑未确认终止会话。';}
   }
   private async poll():Promise<void> {

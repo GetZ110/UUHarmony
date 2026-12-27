@@ -21,7 +21,7 @@ pub fn rpc(rid:u64,response:bool,case:u32,body:&[u8])->Vec<u8>{let mut h=vec![];
 pub fn compressed(b:&[u8])->Result<Vec<u8>,String>{let mut z=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::default());z.write_all(b).map_err(|_|"compression_failed")?;z.finish().map_err(|_|"compression_failed".into())}
 pub fn expanded(b:&[u8])->Result<Vec<u8>,String>{let mut o=vec![];flate2::read::ZlibDecoder::new(b).take(1024*1024+1).read_to_end(&mut o).map_err(|_|"invalid_directory_compression")?;if o.len()>1024*1024{return Err("directory_expansion_limit".into())}Ok(o)}
 pub fn name(s:&str)->Result<(),String>{
- if s.is_empty()||s.len()>255||s=="."||s==".."||s.ends_with(['.',' '])||s.chars().any(|c|c<' '||"/\\:*?\"<>|".contains(c)){return Err("unsafe_remote_name".into())}
+ if s.is_empty()||s.len()>255||s=="."||s==".."||s.ends_with(['.',' '])||s.chars().any(|c|c.is_control()||"/\\:*?\"<>|".contains(c)){return Err("unsafe_remote_name".into())}
  let base=s.split('.').next().unwrap_or("").to_ascii_uppercase();
  if ["CON","PRN","AUX","NUL","CLOCK$"].contains(&base.as_str())||((base.starts_with("COM")||base.starts_with("LPT"))&&base.len()==4&&matches!(base.as_bytes()[3],b'1'..=b'9')){return Err("reserved_remote_name".into())}Ok(())
 }
@@ -36,3 +36,34 @@ pub fn path(s:&str)->Result<(),String>{
 }
 pub fn join(dir:&str,n:&str)->Result<String,String>{path(dir)?;name(n)?;for (i,part) in dir.replace('\\',"/").split('/').filter(|s|!s.is_empty()).enumerate(){if !(i==0&&(part=="~"||(part.len()==2&&part.ends_with(':')))){name(part)?;}}let sep=if dir.contains('\\'){'\\'}else{'/'};Ok(format!("{}{}{}",dir,if dir.ends_with(['/','\\']){String::new()}else{sep.to_string()},n))}
 pub fn same_path(a:&str,b:&str)->bool{let norm=|s:&str|s.replace('\\',"/").trim_end_matches('/').to_string();let(a,b)=(norm(a),norm(b));if a.as_bytes().get(1)==Some(&b':')||b.as_bytes().get(1)==Some(&b':'){a.eq_ignore_ascii_case(&b)}else{a==b}}
+/// POSIX path for a Mac target: rooted at `/` or `~/`. Backslashes, drive
+/// letters, UNC roots and any `.`/`..` component are rejected before any RPC.
+pub fn mac_path(s:&str)->Result<(),String>{
+ if s.is_empty()||s.len()>4096||s.contains('\\')||s.contains("//")||s.chars().any(|c|c.is_control()||"*?\"<>|:".contains(c)){return Err("unsafe_remote_path".into())}
+ if s!="~"&&!s.starts_with("~/")&&!s.starts_with('/'){return Err("mac_absolute_path_required".into())}
+ for part in s.split('/').filter(|s|!s.is_empty()){if part=="."||part==".."{return Err("remote_traversal_rejected".into())}}
+ Ok(())
+}
+pub fn mac_join(dir:&str,n:&str)->Result<String,String>{
+ mac_path(dir)?;
+ name(n)?;
+ let target=format!("{}/{n}",dir.trim_end_matches('/'));
+ mac_path(&target)?;
+ Ok(target)
+}
+pub fn mac_same_path(a:&str,b:&str)->bool{
+ mac_path(a).is_ok() && mac_path(b).is_ok() && a.trim_end_matches('/')==b.trim_end_matches('/')
+}
+/// Only an exact suffix under one account may replace the requested home.
+pub fn mac_expanded_home<'a>(expected:&str,reported:&'a str)->Option<&'a str>{
+ mac_path(expected).ok()?;
+ mac_path(reported).ok()?;
+ let tail=expected.trim_end_matches('/').strip_prefix('~')?;
+ let absolute=reported.trim_end_matches('/');
+ let home=absolute.strip_suffix(tail)?;
+ let user=home.strip_prefix("/Users/")?;
+ (!user.is_empty()&&!user.contains('/')).then_some(home)
+}
+pub fn mac_upload_dir_match(expected:&str,reported:&str)->bool{
+ mac_same_path(expected,reported)||mac_expanded_home(expected,reported).is_some()
+}

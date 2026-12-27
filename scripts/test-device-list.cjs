@@ -9,8 +9,8 @@ const vm = require('node:vm');
 
 const read = name => fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages', name), 'utf8');
 const model = read('DeviceListModel.ts') + '\n' + read('LivePreviewModel.ts');
-const { deviceCards, visibleDeviceCards, detailSessionInvalidated, createTakeoverBinding, takeoverBindingMatches } = vm.runInNewContext(
-  stripTypeScriptTypes(model.replace(/^export /gm, '') + '\n({deviceCards, visibleDeviceCards, detailSessionInvalidated, createTakeoverBinding, takeoverBindingMatches})'));
+const { deviceCards, visibleDeviceCards, detailSessionInvalidated, createTakeoverBinding, takeoverBindingMatches, ownedMacToolAllowed } = vm.runInNewContext(
+  stripTypeScriptTypes(model.replace(/^export /gm, '') + '\n({deviceCards, visibleDeviceCards, detailSessionInvalidated, createTakeoverBinding, takeoverBindingMatches, ownedMacToolAllowed})'));
 const key = 'a'.repeat(64);
 const card = (fields, current = false) => deviceCards([{
   key, current, fields: { status: 'CONNECTED', name: '测试设备', ...fields }
@@ -260,6 +260,31 @@ test('device views share a themed system symbol and never gate desktop actions o
     assert.doesNotMatch(source, /platformLabel\s*[!=]==?\s*['"]Windows/);
     assert.match(source, /\.windowsProtocol/);
   }
+});
+
+test('owned online Mac opens terminal and port mapping entries while other Mac tools stay closed', () => {
+  const online = card({ platform: 4, os: 'macOS' });
+  assert.equal(ownedMacToolAllowed(online, 'terminal'), true);
+  assert.equal(ownedMacToolAllowed(online, 'port_mapping'), true);
+  assert.equal(ownedMacToolAllowed(online, 'files'), true);
+  for (const tool of ['more', 'lock_now', 'wake', 'watch']) {
+    assert.equal(ownedMacToolAllowed(online, tool), false, tool);
+  }
+  for (const fields of [{ os: 'macOS', platform: undefined }, { platform: 4, status: 'DISCONNECTED' }, { platform: 4, status: 'UNKNOWN' },
+    { platform: 4, previousMobile: true }, { platform: 4, localMobile: true }, { platform: 2, os: 'macOS' }]) {
+    const cardRow = card(fields);
+    assert.equal(ownedMacToolAllowed(cardRow, 'files'), false, JSON.stringify(fields));
+    assert.equal(ownedMacToolAllowed(cardRow, 'terminal'), false, JSON.stringify(fields));
+    assert.equal(ownedMacToolAllowed(cardRow, 'port_mapping'), false, JSON.stringify(fields));
+  }
+  assert.equal(ownedMacToolAllowed(card({ platform: 4 }, true), 'terminal'), false);
+  const windows = card({ platform: 1, os: 'Windows 11' });
+  assert.equal(ownedMacToolAllowed(windows, 'terminal'), false);
+  assert.equal(ownedMacToolAllowed(windows, 'port_mapping'), false);
+  const devices = read('Devices.ets');
+  assert.match(devices, /if\(card\.windowsProtocol\|\|ownedMacToolAllowed\(card,'terminal'\)\)\{this\.actionRow\(card,\$r\('app\.media\.device_grid'\),'终端'/);
+  assert.match(devices, /if\(pcHost\.supported&&\(card\.windowsProtocol\|\|ownedMacToolAllowed\(card,'port_mapping'\)\)&&!card\.current\)/);
+  assert.doesNotMatch(devices, /if\(card\.macProtocol&&tool!=='watch'\)\{this\.message='Mac 仅支持桌面控制/);
 });
 
 test('takeover refresh is independent and cannot fall back to a cached participant',async()=>{

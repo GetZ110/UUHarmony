@@ -24,6 +24,7 @@ export interface DeviceCard {
   platformLabel: string;
   windowsProtocol: boolean;
   macProtocol: boolean;
+  macTools?: boolean;
   category: string;
   tablet: boolean;
   current: boolean;
@@ -139,13 +140,16 @@ export function deviceCards(rows: DeviceRow[], stale: boolean, checkingEndedDevi
     const participantToken = control.state === 'active' && typeof row.participantToken === 'string' ? row.participantToken : '';
     cards.push({ key: row.key, controlState: control.state, controlLabel: control.label, controllerNames: controllerNames,
       participantToken: participantToken, name: deviceName(row), recordLabel: recordLabel(row, rows), wallpaperRevision: typeof row.wallpaperRevision === 'string' && /^[a-f0-9]{64}$/.test(row.wallpaperRevision) ? row.wallpaperRevision : '', wallpaperState: typeof row.wallpaperState==='string'?row.wallpaperState:'none', presence: presence,
-      statusLabel: statusLabel, platformLabel: platformLabel(row, harmony, macProtocol), windowsProtocol: windowsProtocol, macProtocol: macProtocol, category:category, tablet:kind==='tablet', current: row.current,
+      statusLabel: statusLabel, platformLabel: platformLabel(row, harmony, macProtocol), windowsProtocol: windowsProtocol, macProtocol: macProtocol, macTools: macProtocol && platform===4, category:category, tablet:kind==='tablet', current: row.current,
       connectable: connectable, actionLabel: row.current ? '本机身份，无需连接' : !desktop ? '暂不支持此设备' : presence === 'offline' ? '设备离线' : presence === 'unknown' ? '等待状态确认' : '进入远程桌面',
       rank: row.current ? 4 : presence === 'online' ? (desktop ? 0 : 1) : presence === 'unknown' ? 2 : 3 });
   }
   return cards.sort((a: DeviceCard, b: DeviceCard) => a.rank - b.rank || a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
 }
 export function visibleDeviceCards(cards:DeviceCard[],allDevices:boolean):DeviceCard[]{return allDevices?cards:cards.filter((card:DeviceCard)=>card.category==='computer'&&!card.current);}
+export function ownedMacToolAllowed(card:DeviceCard,tool:string):boolean {
+  return card.macProtocol&&card.macTools===true&&card.connectable&&!card.current&&(tool==='terminal'||tool==='port_mapping'||tool==='files');
+}
 export function selectionMatches(cards: DeviceCard[], key: string, name: string): boolean {
   return cards.some((card: DeviceCard) => card.key === key && card.name === name && card.connectable);
 }

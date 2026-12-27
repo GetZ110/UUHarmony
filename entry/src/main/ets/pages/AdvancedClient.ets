@@ -25,7 +25,7 @@ export function displayModeErrorText(code:string):string {
  if(code==='mac_dpi_unsupported'){return 'Mac 暂不支持独立缩放调节。';}
  if(code==='mac_resolution_tier_required'){return '请选择电脑已公布的分辨率档位。';}
  if(code==='mac_logical_size_required'){return '电脑未公布该档位的逻辑尺寸，已保持原分辨率。';}
- if(code==='mac_screen_unsupported'){return 'Mac 暂不支持虚拟屏或超级屏。';}
+ if(code==='mac_screen_unsupported'){return 'Mac 仅支持切换物理屏和普通虚拟屏。';}
  if(code==='mac_super_screen_disabled'){return 'Mac 暂不支持超级屏。';}
  if(code==='resolution_not_published'){return '电脑未公布该分辨率档位，已保持原分辨率。';}
  if(code==='screen_inventory_empty'){return '电脑未报告可用的显示器。';}
@@ -53,7 +53,7 @@ export class AdvancedClient {
  lastDisplayModeSeq:number=0;
  private macTarget:()=>boolean;
  get clipboardHost():string{return this.macTarget()?'Mac':'Windows';}
- constructor(send:(c:AdvancedCommand)=>Promise<string>,macTarget:()=>boolean=()=>false){this.macTarget=macTarget;this.send=send;this.files=new RemoteFiles((c:FilesCommand)=>{const command:AdvancedCommand={op:c.op,event:c.event};return send(command);});}
+ constructor(send:(c:AdvancedCommand)=>Promise<string>,macTarget:()=>boolean=()=>false){this.macTarget=macTarget;this.send=send;this.files=new RemoteFiles((c:FilesCommand)=>{const command:AdvancedCommand={op:c.op,event:c.event};return send(command);},macTarget);}
  observe(fn:((v:AdvancedView)=>void)|undefined):void{this.notify=fn;this.show();}
   private show():void {if(this.notify){const v=new AdvancedView();v.controls=this.view.controls;v.screenText=this.view.screenText;v.screenBusy=this.view.screenBusy;v.displayModeText=this.view.displayModeText;v.superScreenText=this.view.superScreenText;v.clipText=this.view.clipText;v.clipDraftBytes=this.view.clipDraftBytes;v.clipHasDraft=this.view.clipHasDraft;v.autoClipboard=(this.autoPreference??this.autoDefault);v.audioText=this.view.audioText;v.audioEnabled=this.view.audioEnabled;v.audioMuted=this.view.audioMuted;v.volume=this.view.volume;this.notify(v);}}
  async switchScreen(id:number):Promise<DisplayState|undefined>{

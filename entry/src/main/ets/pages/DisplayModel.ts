@@ -26,8 +26,12 @@ export function currentFrameReady(rendered:number,renderedEpoch:number|undefined
 export function isPhysicalScreen(screen:ScreenRow|undefined|null):boolean {
   return !!screen&&screen.screenType===0;
 }
+export function isMacSupportedScreen(screen:ScreenRow|undefined|null):boolean {
+  return !!screen&&(screen.screenType===0||screen.screenType===1);
+}
+export const MAC_VIRTUAL_SCREEN_HINT:string='Mac 仅支持普通虚拟屏，最高 4K60 无 HDR';
 export function macScreenRows(screens:ScreenRow[]|undefined|null):ScreenRow[] {
-  return (screens||[]).filter((screen:ScreenRow)=>isPhysicalScreen(screen));
+  return (screens||[]).filter((screen:ScreenRow)=>isMacSupportedScreen(screen));
 }
 export function activeScreen(state:DisplayState|undefined):ScreenRow|undefined {
   if(!state||state.selectedScreen===null||state.selectedScreen===undefined){return undefined;}
@@ -57,7 +61,7 @@ export function displayErrorText(code:string):string {
   if(code==='mac_dpi_unsupported'){return 'Mac 暂不支持独立缩放调节。';}
   if(code==='mac_resolution_tier_required'){return '请选择电脑已公布的分辨率档位。';}
   if(code==='mac_logical_size_required'){return '电脑未公布该档位的逻辑尺寸，已保持原分辨率。';}
-  if(code==='mac_screen_unsupported'){return 'Mac 暂不支持虚拟屏或超级屏。';}
+  if(code==='mac_screen_unsupported'){return 'Mac 仅支持切换物理屏和普通虚拟屏。';}
   if(code==='mac_super_screen_disabled'){return 'Mac 暂不支持超级屏。';}
   if(code==='resolution_not_published'){return '电脑未公布该分辨率档位，已保持原分辨率。';}
   if(code==='screen_inventory_empty'){return '电脑未报告可用的显示器。';}

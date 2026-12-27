@@ -7,6 +7,34 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
+pub struct TerminalEnv {
+    sent: Option<Instant>,
+    available: Option<bool>,
+}
+impl TerminalEnv {
+    pub fn begin(&mut self) -> bool {
+        if self.sent.is_some() { return false; }
+        self.sent = Some(Instant::now());
+        true
+    }
+    pub fn observe(&mut self, result: Result<(), String>) {
+        if self.sent.is_some() && self.ready()!=Err("mac_terminal_unavailable") {
+            self.available = Some(result.is_ok());
+        }
+    }
+    pub fn ready(&mut self) -> Result<(), &'static str> {
+        if self.available.is_none() && self.sent.is_some_and(|at| at.elapsed() >= Duration::from_secs(3)) {
+            self.available = Some(false);
+        }
+        match self.available {
+            Some(true) => Ok(()),
+            Some(false) => Err("mac_terminal_unavailable"),
+            None => Err("terminal_channel_not_ready"),
+        }
+    }
+}
+
 const LIMIT: usize = 64 * 1024;
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -65,6 +93,19 @@ pub struct TerminalClient {
 impl TerminalClient {
     fn id(e: &Value) -> Option<u32> {
         e["session"].as_u64().and_then(|n| u32::try_from(n).ok())
+    }
+
+    fn session_id(v: &Value) -> Option<u32> {
+        let parse = |raw: &Value| {
+            raw.as_u64().and_then(|n| u32::try_from(n).ok()).or_else(|| {
+                let digits = raw.as_str()?.trim();
+                if !digits.bytes().all(|c| c.is_ascii_digit()) { return None; }
+                digits.parse::<u32>().ok()
+            })
+        };
+        let id = parse(v.get("session_id").or_else(|| v.get("sessionId"))?)?;
+        if v.get("sessionId").is_some_and(|other| parse(other) != Some(id)) { return None; }
+        Some(id)
     }
 
     fn target(&self, e: &Value) -> Result<u32, &'static str> {
@@ -318,13 +359,18 @@ impl TerminalClient {
             self.revision += 1;
             return;
         }
-        let body = v["session_id"].as_u64().or_else(|| v["session_id"].as_str().and_then(|s| s.parse().ok()));
-        if body.is_some_and(|n| n > u32::MAX as u64) {
+        let body = Self::session_id(&v);
+        if (v.get("session_id").is_some() || v.get("sessionId").is_some()) && body.is_none() {
             self.open_quarantined = true;
             self.last_error = "invalid_open_id";
             return;
         }
-        let actual = if id != 0 { id } else if let Some(n) = body { n as u32 } else { 0 };
+        if id != 0 && body.is_some_and(|n| n != 0 && n != id) {
+            self.open_quarantined = true;
+            self.last_error = "ambiguous_open_id";
+            return;
+        }
+        let actual = if id != 0 { id } else { body.unwrap_or(0) };
         if open.target.is_some_and(|target| actual != target) || open.target.is_none() && self.sessions.contains_key(&actual) {
             self.open_quarantined = true;
             self.last_error = "ambiguous_open_id";
@@ -363,10 +409,10 @@ impl TerminalClient {
         };
         if items.len() > 256 { self.list_state = "failed"; return; }
         let mut ids=BTreeSet::new();
-        if items.iter().any(|v|v["session_id"].as_u64().and_then(|n|u32::try_from(n).ok()).is_none_or(|id|!ids.insert(id))){self.list_state="failed";return;}
+        if items.iter().any(|v|Self::session_id(v).is_none_or(|id|!ids.insert(id))){self.list_state="failed";return;}
         for s in self.sessions.values_mut() { s.listed = false; }
         for v in items {
-            let Some(sid) = v["session_id"].as_u64().and_then(|n| u32::try_from(n).ok()) else { continue };
+            let Some(sid) = Self::session_id(&v) else { continue };
             let name = v["name"].as_str().unwrap_or("").chars().take(80).filter(|c| !c.is_control()).collect::<String>();
             if !self.sessions.contains_key(&sid) {
                 if self.sessions.len() >= 256 { continue; }
@@ -696,5 +742,66 @@ mod tests {
         let mut t=TerminalClient::default();t.prepare(&json!({"action":"open","confirmed":true})).unwrap();ack(&mut t,7);
         t.prepare(&json!({"action":"list"})).unwrap();t.observe(&frame(10,0,b"invalid"));
         assert_eq!(t.snapshot()["listState"],"failed");assert_eq!(t.snapshot()["sessions"].as_array().unwrap().len(),1);
+    }
+    #[test]
+    fn mac_env_never_grants_on_timeout_refusal_or_unsolicited_result() {
+        let mut env = TerminalEnv::default();
+        env.observe(Ok(()));
+        assert!(env.begin());
+        assert!(!env.begin());
+        assert_eq!(env.ready(), Err("terminal_channel_not_ready"));
+        env.sent = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(env.ready(), Err("mac_terminal_unavailable"));
+        env.observe(Ok(()));
+        assert!(env.ready().is_err());
+        let mut env = TerminalEnv::default();
+        env.begin();
+        env.observe(Err(String::new()));
+        env.observe(Ok(()));
+        assert!(env.ready().is_err());
+    }
+
+    #[test]
+    fn conflicting_or_malformed_session_ids_never_attach() {
+        for body in [json!({"session_id":7,"sessionId":"9"}),json!({"sessionId":7}),
+                     json!({"sessionId":"+9"}),json!({"sessionId":4294967296u64}),json!({"sessionId":null})] {
+            let mut t = TerminalClient::default();
+            t.prepare(&json!({"action":"open","confirmed":true})).unwrap();
+            let mut response=body;
+            response["code"]=json!(0);
+            t.observe(&frame(13,9,response.to_string().as_bytes()));
+            assert_eq!(t.snapshot()["openQuarantined"],true);
+            assert!(t.sessions.is_empty());
+        }
+    }
+    #[test]
+    fn mac_open_and_list_accept_body_or_header_session_ids() {
+        let mut t=TerminalClient::default();
+        t.prepare(&json!({"action":"open","confirmed":true})).unwrap();
+        t.observe(&frame(13,0,br#"{"code":0,"session_id":"37"}"#));
+        assert_eq!(t.snapshot()["session"],37);
+        t.observe(&frame(5,37,b"ok"));
+        assert_eq!(t.snapshot()["output"],"ok");
+        let mut t=TerminalClient::default();
+        t.prepare(&json!({"action":"open","confirmed":true})).unwrap();
+        t.observe(&frame(13,9,br#"{"code":0,"session_id":9,"sessionId":"9"}"#));
+        assert_eq!(t.snapshot()["session"],9);
+        t.prepare(&json!({"action":"list"})).unwrap();
+        t.observe(&frame(10,0,br#"[{"session_id":"9","state":"running","created_at_ms":100},{"sessionId":12,"state":"detached"}]"#));
+        assert_eq!(t.snapshot()["listState"],"confirmed");
+        assert_eq!(t.snapshot()["sessions"].as_array().unwrap().len(),2);
+        assert!(t.prepare(&json!({"action":"attach","session":12,"sessionToken":2,"confirmed":true})).is_ok());
+        let mut t=TerminalClient::default();
+        t.prepare(&json!({"action":"open","confirmed":true})).unwrap();
+        t.observe(&frame(13,0,br#"{"code":0,"session_id":"not-a-number"}"#));
+        assert_eq!(t.snapshot()["openQuarantined"],true);
+        assert_eq!(t.snapshot()["errorDetail"],"invalid_open_id");
+        assert!(t.snapshot()["sessions"].as_array().unwrap().is_empty());
+        let mut t=TerminalClient::default();
+        t.prepare(&json!({"action":"open","confirmed":true})).unwrap();
+        t.observe(&frame(13,0,br#"{"code":1,"message":"terminal locked"}"#));
+        assert_eq!(t.snapshot()["phase"],"failed");
+        assert_eq!(t.snapshot()["errorDetail"],"open_rejected");
+        assert!(t.snapshot()["sessions"].as_array().unwrap().is_empty());
     }
 }

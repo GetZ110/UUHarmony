@@ -9,7 +9,7 @@ const pageDir=path.join(__dirname,'../entry/src/main/ets/pages');
 const model=fs.readFileSync(path.join(pageDir,'PortMappingRules.ts'),'utf8').replace(/^export /gm,'');
 const source=fs.readFileSync(path.join(pageDir,'PortMapping.ets'),'utf8');
 const panel=source.slice(source.indexOf('export struct PortMappingPanel'),source.indexOf('  build(){',source.indexOf('export struct PortMappingPanel'))).replace('export struct','class').replace(/@(State|Prop) /g,'')+'}';
-const code=stripTypeScriptTypes(model+'\n'+panel+'\n({PortMappingPanel,mappingRule,readMappingRule});');
+const code=stripTypeScriptTypes(model+'\n'+panel+'\n({PortMappingPanel,mappingRule,readMappingRule,portMappingErrorText});');
 function setup(){
   const prefs=new Map(); const key='a'.repeat(64);
   const client={view:{loggedIn:true,wallpaperAccountKey:'account1'},monitor:()=>()=>{}};
@@ -49,4 +49,21 @@ test('invalid saved rows and invalid endpoints do not become forwarding rules',(
   const raw=JSON.stringify(mappingRule(2,'1000','localhost','80'));
   assert.equal(readMappingRule('device:1','device:',raw),undefined);assert.equal(readMappingRule('other:2','device:',raw),undefined);
   assert.equal(readMappingRule('device:2','device:',raw).ruleId,2);
+});
+
+test('Mac rejection and missing-capability errors show clear Chinese fallback text',()=>{
+  const {portMappingErrorText}=setup();
+  for(const code of ['mac_desktop_only','port_mapping_desktop_required','port_mapping_requires_pc_and_windows']){
+    const text=portMappingErrorText(code);
+    assert.ok(text.includes('端口映射')&&text.includes('本地监听已清理')&&text.includes('桌面控制不受影响'),code);
+  }
+  assert.ok(portMappingErrorText('Port mapping SYN_ACK timed out').includes('被控端未响应'));
+  assert.ok(portMappingErrorText('connect failed: ConnectionRefused').includes('拒绝连接'));
+  assert.ok(portMappingErrorText('port mapping disabled on this host').includes('不支持'));
+  assert.equal(portMappingErrorText('port_mapping_device_mismatch'),'未能确认目标电脑或映射监听，请刷新设备列表后重试。');
+  assert.match(portMappingErrorText('Mac mapping handshake: error'),/未确认.*已停止/);
+  assert.equal(portMappingErrorText(''),'');
+  const source=fs.readFileSync(path.join(pageDir,'PortMapping.ets'),'utf8');
+  assert.match(source,/portMappingErrorText\(this\.status\(rule\.ruleId\)\.lastError\)/);
+  assert.match(source,/d\.connectable&&\(d\.windowsProtocol\|\|ownedMacToolAllowed\(d,'port_mapping'\)\)/);
 });

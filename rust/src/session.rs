@@ -6,6 +6,15 @@ use crate::signal::SignalCore;
 struct Lab { assistance:bool, takeover_token:Option<String>, room_generation:u64, peer_config:Option<Value>, retry_leave:Option<(u64,RoomLeave)>, mac_target:bool, mac_watch:bool, client_type:Option<u32>,multi_video:bool,primary_generation:u32,preferred_fps:Option<u64>,cursor_capture:Option<bool>,decoder_envelope:Option<(u32,u32,u32,u32,u32)>,capture_type:u32, signal:SignalCore, desktop:crate::unlock_binding::BoundDesktop, targets:Vec<Value>, selected:Option<String>, offline:bool, offer_delay:u64, assist_fallback:bool, assist_v2:bool, leave:Option<RoomLeave>, port_mapping:Option<BoundMapping>, borrowed_mapping:bool, mapping_stopping:bool }
 impl Lab {
  fn joined(&self)->bool { self.room_generation!=0 || self.signal.active() }
+ fn mac_tool_room(&self,c:&Core)->bool{
+  self.mac_target && !self.assistance && !self.mac_watch && !self.mapping_stopping
+    && self.room_generation!=0 && self.signal.active() && c.logged() && !c.suspended
+    && self.leave.as_ref().is_some_and(|room|room.accepted && room.source==LeaveSource::Owned
+      && room.owner==c.account.user_id && room.client==c.id.client_id
+      && self.targets.iter().any(|dev|dev["device_id"].as_str()==Some(&room.device)
+        && dev["platform"]==4 && crate::devices::mac_desktop(dev)
+        && desktop_allowed(dev,&c.id.device_id,&c.id.previous_mobile_device_id)))
+ }
  fn accept_room(&mut self) {
   static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
   self.room_generation=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -125,7 +134,7 @@ fn room_mac(selected_mac:bool, publisher:&Value, assistance:bool)->Result<bool,&
         _ => Err("publisher_platform_mismatch"),
     }
 }
-#[derive(Clone,Copy,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum MacRole { Desktop, Watch, Assist }
 pub(crate) fn mac_role(watch:bool,assist:bool)->MacRole { if watch {MacRole::Watch} else if assist {MacRole::Assist} else {MacRole::Desktop} }
 pub(crate) fn mac_operation_role(v:&Value,role:MacRole)->bool {
@@ -133,6 +142,8 @@ pub(crate) fn mac_operation_role(v:&Value,role:MacRole)->bool {
     match v["op"].as_str() {
         Some("peer_poll"|"peer_receive"|"peer_close"|"peer_end_media"|"peer_video_request"
             |"peer_input"|"peer_input_batch"|"peer_release_all"|"peer_metrics") => true,
+        // Owned, non-watch, non-assist Mac desktop only: TERM and Message 27 port mapping.
+        Some("peer_terminal"|"peer_port_mapping_attach"|"peer_port_mapping_stop") => role==MacRole::Desktop,
         Some("peer_clipboard") => !watching || matches!(v["event"]["action"].as_str(),Some("disable"|"status")),
         Some("peer_setting") => match v["event"]["kind"].as_str() {
             // Independent role allowlist: lock/auto-lock 10/19 are owned-desktop only.
@@ -143,6 +154,7 @@ pub(crate) fn mac_operation_role(v:&Value,role:MacRole)->bool {
             _ => false,
         },
         Some("peer_advanced") => matches!(v["event"]["action"].as_str(),Some("status"|"switch_screen"|"set_display_mode")),
+        Some("peer_files_prepare"|"peer_files_status"|"peer_files_read") => role==MacRole::Desktop,
         _ => false,
     }
 }
@@ -168,8 +180,9 @@ fn windows_cursor_capture(dev:&Value,client_type:u32,requested:&Value)->(Option<
     if os=="windows" || os.starts_with("windows ") { (Some(enabled),"windows") }
     else { (None,"os_unrecognized") }
 }
-fn bind_port_mapping(c: &Core, dev: &Value, options: &Value) -> Result<BoundMapping, Value> {
- if dev["platform"]!=1 || session_client_type(c) != Ok(3) || c.suspended || harmony_host(dev) {
+fn bind_port_mapping(c: &Core, dev: &Value, options: &Value, allow_mac: bool) -> Result<BoundMapping, Value> {
+ let target=dev["platform"]==1 || (allow_mac && crate::devices::mac_desktop(dev));
+ if !target || session_client_type(c) != Ok(3) || c.suspended || harmony_host(dev) {
   return Err(err("port_mapping_requires_pc_and_windows"));
  }
  let config = PortMappingConfig::parse(options).map_err(err)?;
@@ -232,13 +245,23 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         let assist=l.assistance;
         if assist && (v["multiVideo"]==true || l.multi_video) {return err("assistance_multi_video_unsupported")}
         if !c.logged() || !l.authorize_peer(&v) {return err("unverified_peer_generation")}
-        if l.mac_target && (["filesOnly","catalogOnly","lockOnly","terminalOnly","multiVideo"].iter().any(|k|v[*k]==true)
-            || l.capture_type!=1 || !l.signal.active()) {return err("mac_desktop_only")}
+        if l.mac_target && matches!(l.capture_type,8|PORT_MAPPING) && !l.mac_tool_room(c){return err("mac_desktop_only")}
+        if l.mac_target && (["filesOnly","catalogOnly","lockOnly","multiVideo"].iter().any(|k|v[*k]==true)
+            || !matches!(l.capture_type,1|8|PORT_MAPPING)
+            || (l.capture_type==8)!=(v["terminalOnly"]==true)
+            || ((l.capture_type==8 || l.capture_type==PORT_MAPPING || v["terminalOnly"]==true) && (l.mac_watch || l.assistance))
+            || !l.signal.active()) {return err("mac_desktop_only")}
         if l.capture_type == PORT_MAPPING {
           if !c.logged() || !l.signal.active() { return err("port_mapping_room_required"); }
           let Some(mapping) = l.port_mapping.take() else { return err("port_mapping_listener_required"); };
           #[cfg(target_env="ohos")]
-          return crate::peer::start_mapping(v, mapping);
+          {
+           let mut request=v;
+           request["macTarget"]=json!(l.mac_target);
+           request["macWatch"]=json!(false);
+           request["assist"]=json!(false);
+           return crate::peer::start_mapping(request,mapping);
+          }
           #[cfg(not(target_env="ohos"))]
           { drop(mapping); return err("port_mapping_peer_unavailable"); }
         }
@@ -273,7 +296,33 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
         } else {l.desktop=Default::default()}
         return result;
       }
-      "peer_close"|"peer_end_media" => account_lab(c.slot).lock().unwrap().desktop=Default::default(),
+      "peer_terminal"|"peer_files_prepare"|"peer_files_status"|"peer_files_read"=>{
+        let handle=account_lab(c.slot);let l=handle.lock().unwrap();
+        let mut request=v;
+        // The peer worker is shared by slots. Never trust a bridge-supplied generation.
+        request["toolRoom"]=json!(if l.mac_tool_room(c){l.room_generation}else{0});
+        if l.mac_target && (request["toolRoom"]==0 ||
+            !(l.capture_type==1 || (request["op"]=="peer_terminal"&&l.capture_type==8))){
+         return err("mac_desktop_only")
+        }
+        return crate::peer::call(request);
+      }
+      "peer_setting" if v["event"]["kind"]=="watch"=>{
+        let handle=account_lab(c.slot);let mut l=handle.lock().unwrap();
+        let mut request=v;
+        request["toolRoom"]=json!(l.room_generation);
+        let result=crate::peer::call(request);
+        if l.mac_target && result["localApplied"]==true{
+         l.mac_watch=result["watch"]==true;
+         if l.mac_watch{l.borrowed_mapping=false;}
+        }
+        return result;
+      }
+      "peer_close"|"peer_end_media" => {
+        let handle=account_lab(c.slot);let mut l=handle.lock().unwrap();
+        l.desktop=Default::default();
+        if l.mac_target{l.mapping_stopping=true;}
+      }
       _=>()
     }
     return crate::peer::call(v)
@@ -291,18 +340,23 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
  }
  match op {
   "port_mapping_start"=>{
-   if l.mac_target || (l.capture_type==PORT_MAPPING && l.mapping_stopping) || v["confirmed"]!=true || !c.logged() || !l.signal.active() || !matches!(l.capture_type, 1 | PORT_MAPPING) {
+   let mac_owned=l.mac_tool_room(c);
+   if (l.mac_target && !mac_owned) || ((l.capture_type==PORT_MAPPING || l.mac_target) && l.mapping_stopping) || v["confirmed"]!=true || !c.logged() || !l.signal.active() || !matches!(l.capture_type, 1 | PORT_MAPPING) {
     return err("port_mapping_desktop_required");
    }
-   let Some(room)=l.leave.as_ref().filter(|room|room.accepted && room.owner==c.account.user_id && room.client==c.id.client_id)
+   let Some(room)=l.leave.as_ref().filter(|room|room.accepted && room.owner==c.account.user_id && room.client==c.id.client_id
+       && (!l.mac_target || (room.source==LeaveSource::Owned && !l.assistance)))
     else{return err("port_mapping_desktop_required")};
+   let target_ok=|dev:&Value| if l.mac_target {
+       crate::devices::mac_desktop(dev) && desktop_allowed(dev,&c.id.device_id,&c.id.previous_mobile_device_id)
+   } else { dev["platform"]==1 };
    let Some(dev)=l.targets.iter().find(|dev|v["deviceKey"].is_string() && dev["key"]==v["deviceKey"] &&
-       dev["device_id"].as_str()==Some(&room.device) && dev["platform"]==1)
+       dev["device_id"].as_str()==Some(&room.device) && target_ok(dev))
     else{return err("port_mapping_device_mismatch")};
-   let bound=match bind_port_mapping(c,dev,&v["portMapping"]){Ok(bound)=>bound,Err(reply)=>return reply};
+   let bound=match bind_port_mapping(c,dev,&v["portMapping"],mac_owned){Ok(bound)=>bound,Err(reply)=>return reply};
    #[cfg(target_env="ohos")]
    {
-    let result=crate::peer::attach_mapping(bound);
+    let result=crate::peer::attach_mapping(bound,l.room_generation);
     if l.capture_type==1 && result["portMapping"].is_object(){l.borrowed_mapping=true;}
     result
    }
@@ -344,8 +398,9 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    let Some(device)=l.targets.iter().find(|d|d["key"]==key&&desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))else{return err("select_own_online_windows_required")};
    let harmony=harmony_host(device);
    let mac=crate::devices::mac_desktop(device);
+   let mac_tools=mac&&device["platform"]==4;
    l.takeover_token=v["participantToken"].as_str().map(str::to_owned);
-   l.selected=Some(key.into());json!({"selectedKey":key,"selectionValid":true,"harmonyHost":harmony,"macTarget":mac})
+   l.selected=Some(key.into());json!({"selectedKey":key,"selectionValid":true,"harmonyHost":harmony,"macTarget":mac,"macTools":mac_tools})
   },
   "assist_join"=>{
    if l.joined(){return err("session_already_active")}
@@ -386,7 +441,9 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    if v["deviceKey"].as_str()!=Some(key){return err("selection_confirmation_mismatch")}
    let Some(dev)=l.targets.iter().find(|d|d["key"]==key&&desktop_allowed(d,&c.id.device_id,&c.id.previous_mobile_device_id))else{return err("device_no_longer_online")};
    let mac=crate::devices::mac_desktop(dev);
-   if mac && (data_only || v["multiVideo"]==true) {return err("mac_desktop_only")}
+   if mac&&v.get("watch").is_some_and(|watch|!watch.is_boolean()){return err("invalid_watch")}
+   let mac_tool_ok=dev["platform"]==4&&!c.suspended&&v["watch"]!=true&&(mapping.is_some() || v["terminalOnly"]==true);
+   if mac && ((data_only && !mac_tool_ok) || v["multiVideo"]==true) {return err("mac_desktop_only")}
    let client_type=match session_client_type(c){Ok(t)=>t,Err(e)=>return err(e)};
    // A refresh can land while the renderer is being prepared. Check the projected
    // participant identity at the last local point before creating the join POST.
@@ -399,7 +456,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    let multi=v["multiVideo"]==true&&!data_only;
    let decoder=if !data_only{match decoder_envelope(&v,multi){Ok(d)=>Some(d),Err(e)=>return err(e)}}else{None};
    let port_mapping = if let Some(options) = mapping {
-    match bind_port_mapping(c, dev, options) {
+    match bind_port_mapping(c, dev, options, mac && mac_tool_ok) {
      Ok(bound) => Some(bound),
      Err(reply) => return reply,
     }
@@ -485,7 +542,7 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
    l.peer_config=None;
    let room=l.leave.take();
    if c.pending.as_ref().is_some_and(|(_,k)|["join","assist_join"].contains(&k.as_str())){c.pending=None;}l.assist_fallback=false;l.selected=None;let mut result=l.signal.call(json!({"op":"signal_cancel"}));
-   if l.capture_type==PORT_MAPPING {result["mappingStopped"]=json!(mapping_stopped);}
+   if l.capture_type==PORT_MAPPING||l.mac_target {result["mappingStopped"]=json!(mapping_stopped);}
    if generation!=0 {result["roomJoined"]=json!(true);}
    if let Some(mut room)=room.filter(|r|r.accepted){
     if let Some(request)=room.request(c){result["leaveRequest"]=request;}
@@ -1077,11 +1134,29 @@ pub fn cleanup(){
     assert_eq!(selection["macTarget"],true);
     assert_eq!(selection["harmonyHost"],false);
     let request=json!({"op":"join","deviceKey":key,"confirmed":true,"watch":watch,"captureWindowsCursor":true});
-    for role in ["filesOnly","catalogOnly","lockOnly","terminalOnly","multiVideo","portMapping"] {
+    for role in ["filesOnly","catalogOnly","lockOnly","multiVideo"] {
      let mut tool=request.clone();
-     tool[role]=if role=="portMapping"{json!({})}else{json!(true)};
+     tool[role]=json!(true);
      assert_eq!(dispatch(&mut c,tool)["error"],"mac_desktop_only");
      assert!(c.pending.is_none());
+    }
+    for role in ["terminalOnly","portMapping"] {
+     let mut tool=request.clone();
+     tool[role]=if role=="portMapping"{json!({})}else{json!(true)};
+     if watch {
+      assert_eq!(dispatch(&mut c,tool)["error"],"mac_desktop_only");
+      assert!(c.pending.is_none());
+     } else {
+      if role=="portMapping" {
+       let port={let listener=std::net::TcpListener::bind(("127.0.0.1",0)).unwrap();listener.local_addr().unwrap().port()};
+       tool["portMapping"]=json!({"localPort":port});
+      }
+      let accepted=dispatch(&mut c,tool);
+      assert!(accepted["request"].is_object(),"{role}: {accepted}");
+      assert_eq!(lab().lock().unwrap().capture_type,if role=="portMapping"{PORT_MAPPING}else{8});
+      dispatch(&mut c,json!({"op":"session_cancel"}));
+      assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":key}))["selectionValid"],true);
+     }
     }
     let issued=dispatch(&mut c,request);
     assert_eq!(issued["cursorTarget"],"mac");
@@ -1102,7 +1177,8 @@ pub fn cleanup(){
     }
     assert!(unlock_context(&c).is_none());
     assert_eq!(dispatch(&mut c,json!({"op":"privacy_wallpaper_request","deviceKey":key}))["error"],"owned_desktop_required");
-    assert_eq!(dispatch(&mut c,json!({"op":"port_mapping_start","confirmed":true,"deviceKey":key}))["error"],"port_mapping_desktop_required");
+    let start=dispatch(&mut c,json!({"op":"port_mapping_start","confirmed":true,"deviceKey":key}));
+    assert_eq!(start["error"],if !watch&&publisher!=1{"invalid_port_mapping_options"}else{"port_mapping_desktop_required"});
     let cancelled=dispatch(&mut c,json!({"op":"session_cancel","allowLeaveRetry":true}));
     if publisher==1 {
      assert!(cancelled["leaveRequest"].is_null());
@@ -1222,9 +1298,23 @@ pub fn cleanup(){
   }
   assert!(room_mac(true,&Value::Null,false).is_ok()); // 自有设备缺 publisher_platform 沿用已选设备
   assert!(room_mac(true,&Value::Null,true).is_err());
-  for op in ["peer_catalog","peer_port_mapping_attach","peer_terminal","peer_files_prepare","peer_files_read","peer_multi","peer_microphone"] {
+  for op in ["peer_catalog","peer_multi","peer_microphone"] {
    assert!(!mac_operation(&json!({"op":op}),false));
   }
+  for op in ["peer_terminal","peer_port_mapping_attach","peer_port_mapping_stop"] {
+   assert!(mac_operation(&json!({"op":op}),false),"desktop {op}");
+   for role in [MacRole::Watch,MacRole::Assist] {
+    assert!(!mac_operation_role(&json!({"op":op}),role),"role {op}");
+   }
+  }
+  for op in ["peer_files_prepare","peer_files_status","peer_files_read"] {
+   assert!(mac_operation(&json!({"op":op}),false),"{op}");
+   for role in [MacRole::Watch,MacRole::Assist] {
+    assert!(!mac_operation_role(&json!({"op":op}),role),"{op} role {role:?}");
+   }
+  }
+  assert_eq!(mac_role(false,true),MacRole::Assist);
+  assert_eq!(mac_role(true,true),MacRole::Watch);
   for kind in ["reboot","shutdown","resolution","host_mute","quality","fps","chroma"] {
    assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false),"{kind}");
   }
@@ -1314,9 +1404,112 @@ pub fn cleanup(){
   assert!(dispatch(&mut c, json!({"op":"session_cancel"}))["leaveRequest"].is_null());
   *lab().lock().unwrap() = Lab::default();
  }
- #[cfg(not(target_env="ohos"))]
- #[test]
- fn borrowed_mapping_requires_the_same_accepted_desktop_and_preserves_its_room() {
+  #[test]
+  fn mac_tools_bind_platform_owner_and_live_desktop() {
+   let _scenario=TEST_LAB_SCENARIO.lock().unwrap_or_else(|e|e.into_inner());
+   for platform in [Value::Null,json!(4)]{
+    *lab().lock().unwrap()=Lab::default();
+    let mut c=core();
+    let mut dev=json!({"device_id":"mac-scope","status":"CONNECTED","os":"macOS"});
+    if !platform.is_null(){dev["platform"]=platform.clone();}
+    c.pending=Some((1234,"devices".into()));
+    dispatch(&mut c,json!({"op":"response","id":1234,"httpStatus":200,
+      "body":json!({"code":0,"data":{"my_binded_devices":[dev]}}).to_string()}));
+    let key=crate::devices::key(&c,&dev).unwrap();
+    let selected=dispatch(&mut c,json!({"op":"select_device","deviceKey":key}));
+    assert_eq!(selected["macTarget"],true);assert_eq!(selected["macTools"],platform==4);
+    assert_eq!(dispatch(&mut c,json!({"op":"join","confirmed":true,"deviceKey":key,"terminalOnly":true,"watch":"false"}))["error"],"invalid_watch");
+    if platform.is_null(){
+     for role in ["portMapping","terminalOnly"]{
+      let mut request=json!({"op":"join","confirmed":true,"deviceKey":key,"watch":false});
+      request[role]=if role=="terminalOnly"{json!(true)}else{json!({})};
+      assert_eq!(dispatch(&mut c,request)["error"],"mac_desktop_only");
+     }
+    }
+    let issued=dispatch(&mut c,json!({"op":"join","confirmed":true,"deviceKey":key,"watch":false}));
+    let room=json!({"publisher_platform":4,"token":"fixture","signaling_list":["wss://synthetic.invalid"],"report_token":"","report_url":""});
+    let joined=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,
+     "body":json!({"code":0,"data":room}).to_string()}));
+    assert_eq!(joined["joinPassed"],true);
+    assert_eq!(lab().lock().unwrap().mac_tool_room(&c),platform==4);
+    for op in ["peer_terminal","peer_files_read","peer_files_status","peer_files_prepare"]{
+     let request=json!({"op":op,"toolRoom":777});
+     assert_eq!(dispatch(&mut c,request.clone())["error"]=="mac_desktop_only",platform.is_null());
+     lab().lock().unwrap().mac_watch=true;
+     assert_eq!(dispatch(&mut c,request.clone())["error"],"mac_desktop_only");
+     lab().lock().unwrap().mac_watch=false;
+     lab().lock().unwrap().assistance=true;
+     assert_eq!(dispatch(&mut c,request.clone())["error"],"mac_desktop_only");
+     lab().lock().unwrap().assistance=false;
+    }
+    let handle=lab();let mut l=handle.lock().unwrap();
+    l.targets[0]["status"]=json!("DISCONNECTED");assert!(!l.mac_tool_room(&c));
+    l.targets[0]["status"]=json!("CONNECTED");
+    l.leave.as_mut().unwrap().owner="another-account".into();assert!(!l.mac_tool_room(&c));
+   }
+   *lab().lock().unwrap()=Lab::default();
+  }
+  #[test]
+  fn mac_owned_terminal_and_port_mapping_stop_before_refresh_and_reject_watch_assist() {
+   use std::net::{Ipv4Addr, TcpListener};
+   let _scenario = TEST_LAB_SCENARIO.lock().unwrap_or_else(|e| e.into_inner());
+   *lab().lock().unwrap() = Lab::default();
+   let mut c = core();
+   let dev=json!({"device_id":"synthetic-mac-term","platform":4,"status":"CONNECTED"});
+   c.pending=Some((9500,"devices".into()));
+   dispatch(&mut c,json!({"op":"response","id":9500,"httpStatus":200,
+     "body":json!({"code":0,"data":{"my_binded_devices":[dev]}}).to_string()}));
+   let key=crate::devices::key(&c,&dev).unwrap();
+   assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":key}))["macTarget"],true);
+   let free_port=||{let listener=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();let port=listener.local_addr().unwrap().port();drop(listener);port};
+   // Watch mode never opens terminal or port mapping, even for an owned Mac.
+   for tool in [
+     json!({"op":"join","deviceKey":key,"confirmed":true,"watch":true,"terminalOnly":true}),
+     json!({"op":"join","deviceKey":key,"confirmed":true,"watch":true,"portMapping":{"localPort":free_port()}}),
+   ] {
+    assert_eq!(dispatch(&mut c,tool)["error"],"mac_desktop_only");
+    assert!(c.pending.is_none());
+   }
+   // Owned Mac terminal-only joins with TERM capture type, never a video session.
+   let terminal=dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"viewerWidth":0,"viewerHeight":0,"viewerRefresh":0,"terminalOnly":true}));
+   assert!(terminal["request"].is_object(),"{terminal}");
+   assert_eq!(lab().lock().unwrap().capture_type,8);
+   let room=json!({"token":"fixture","signaling_list":["wss://synthetic.invalid"],"report_token":"fixture","report_url":"https://synthetic.invalid","publisher_platform":4});
+   let joined=dispatch(&mut c,json!({"op":"join_response","id":terminal["request"]["id"],"httpStatus":200,"body":json!({"code":0,"data":room}).to_string()}));
+   assert_eq!(joined["joinPassed"],true);
+   dispatch(&mut c,json!({"op":"session_cancel"}));
+   assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":key}))["selectionValid"],true);
+   // Owned Mac standalone mapping binds, stops before refresh, rejects a late rule.
+   let port=free_port();
+   let issued=dispatch(&mut c,json!({"op":"join","deviceKey":key,"confirmed":true,"viewerWidth":0,"portMapping":{"localPort":port}}));
+   assert!(issued["request"].is_object(),"{issued}");
+   assert_eq!(lab().lock().unwrap().capture_type,PORT_MAPPING);
+   assert!(TcpListener::bind((Ipv4Addr::LOCALHOST,port)).is_err());
+   let accepted=dispatch(&mut c,json!({"op":"join_response","id":issued["request"]["id"],"httpStatus":200,"body":json!({"code":0,"data":room}).to_string()}));
+   assert_eq!(accepted["joinPassed"],true);
+   let stopped=dispatch(&mut c,json!({"op":"port_mapping_stop"}));
+   assert_eq!(stopped,json!({"stopped":true,"remaining":0}));
+   assert!(TcpListener::bind((Ipv4Addr::LOCALHOST,port)).is_ok());
+   assert!(lab().lock().unwrap().signal.active());
+   let late=dispatch(&mut c,json!({"op":"port_mapping_start","confirmed":true,"deviceKey":key,"portMapping":{"localPort":port}}));
+   assert_eq!(late["error"],"port_mapping_desktop_required");
+   let ended=dispatch(&mut c,json!({"op":"session_cancel","allowLeaveRetry":true}));
+   assert_eq!(ended["leaveRequest"]["url"],format!("{BASE}/api/v1/room/clear/synthetic-mac-term/synthetic-install"));
+   assert!(c.pending.is_none());
+   // HarmonyOS hosts stay excluded from port mapping while their terminal path is unchanged.
+   let harmony=json!({"device_id":"synthetic-harmony","platform":1,"os":"HarmonyOS 6","status":"CONNECTED"});
+   c.pending=Some((9501,"devices".into()));
+   dispatch(&mut c,json!({"op":"response","id":9501,"httpStatus":200,
+     "body":json!({"code":0,"data":{"my_binded_devices":[harmony]}}).to_string()}));
+   let hkey=crate::devices::key(&c,&harmony).unwrap();
+   assert_eq!(dispatch(&mut c,json!({"op":"select_device","deviceKey":hkey}))["selectionValid"],true);
+   assert_eq!(dispatch(&mut c,json!({"op":"join","deviceKey":hkey,"confirmed":true,"portMapping":{"localPort":free_port()}}))["error"],"port_mapping_requires_pc_and_windows");
+   assert!(c.pending.is_none());
+   *lab().lock().unwrap() = Lab::default();
+  }
+  #[cfg(not(target_env="ohos"))]
+  #[test]
+  fn borrowed_mapping_requires_the_same_accepted_desktop_and_preserves_its_room() {
   let _scenario = TEST_LAB_SCENARIO.lock().unwrap_or_else(|e| e.into_inner());
   *lab().lock().unwrap() = Lab::default();
   let mut c = core();

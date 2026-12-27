@@ -10,7 +10,7 @@ const code = stripTypeScriptTypes(source.replace(/^import .*\r?\n/gm, '').replac
 ({ screenTypeLabel, dpiScaleText, uniqueResolutions, screenResolutionCount, screenMetaText,
   sortedResolutions, isResolutionSupportedByScreen, evaluateFollowLocalDisplay, resolutionModeOptions,
   dpiOptions, hasDisplayResolutionOptions, hasDisplayDpiOptions, validateDisplayModeRequest,
-  displayErrorText, displayStatus, isPhysicalScreen, macScreenRows, resolutionTierKey,
+  displayErrorText, displayStatus, isPhysicalScreen, isMacSupportedScreen, macScreenRows, resolutionTierKey,
   superScreenActive, superScreenPending, superScreenErrorText, superScreenStatus });
 `);
 const M = vm.runInNewContext(code, {});
@@ -205,9 +205,12 @@ test('resolutionModeOptions offers follow-local, follow-remote and sorted preset
   assert.equal(follow.supported, false);
 });
 
-test('macScreenRows keeps only reported physical screens and rejects unknown screen types', () => {
+test('macScreenRows keeps physical and ordinary virtual screens and rejects super or unknown types', () => {
   const rows = [screen({ id: 1, screenType: 0 }), screen({ id: 2, screenType: 1 }), screen({ id: 3, screenType: 2 }), screen({ id: 4, screenType: null }), screen({ id: 5, screenType: 9 })];
-  assert.deepEqual(M.macScreenRows(rows).map(s => s.id), [1]);
+  assert.deepEqual(M.macScreenRows(rows).map(s => s.id), [1, 2]);
+  assert.equal(M.isMacSupportedScreen(rows[0]), true);
+  assert.equal(M.isMacSupportedScreen(rows[1]), true);
+  assert.equal(M.isMacSupportedScreen(rows[2]), false);
   assert.equal(M.isPhysicalScreen(rows[0]), true);
   assert.equal(M.isPhysicalScreen(rows[1]), false);
   assert.equal(M.isPhysicalScreen(rows[2]), false);
@@ -582,21 +585,27 @@ test('AdvancedClient forwards Mac logical and pixel dimensions and surfaces remo
   assert.ok(client.view.displayModeText.includes('拒绝'));
 });
 
-test('Mac multi-screen availability opens while super screen and virtual screen selection stay blocked', async () => {
-  const macSession = { busy: true, generation: 1, controlOpen: true, hasEstablishedVideo: true, appForeground: true, macTarget: true };
-  const { Page } = vm.runInNewContext(lifecycle, { session: macSession, snapshotView: v => ({ ...v }), Date: { now: () => 0 }, setTimeout: () => 0 });
+test('Mac multi-screen allows ordinary virtual screens and blocks super screens', async () => {
+  const macSession = { busy: true, generation: 1, multiMode: false, controlOpen: true, hasEstablishedVideo: true, appForeground: true, macTarget: true };
+  const { Page } = vm.runInNewContext(lifecycle, { session: macSession, snapshotView: v => ({ ...v }), displayStatus: M.displayStatus, Date: { now: () => 0 }, setTimeout: () => 0 });
   const display = displayState({ switchCommandSupported: true,
     screens: [screen({ id: 0, screenType: 0 }), screen({ id: 1, screenType: 1 }), screen({ id: 2, screenType: 2 })],
     selectedScreen: 0, inventoryGeneration: 2 });
+  let requested = -1;
   const page = Object.assign(new Page(), {
-    visible: true, controlEnabled: true, hasFrame: true, centerView: { display },
+    visible: true, controlEnabled: true, hasFrame: true, safeReset() {}, refreshMobileCursor() {}, remoteCursorImageFailed: '',
+    advanced: { async switchScreen(id) { requested = id; return displayState({ screens: display.screens, selectedScreen: id }); }, view: { screenText: '' } },
+    centerView: { display },
   });
   assert.equal(page.monitorSelectionAvailable(), true);
   assert.equal(page.displayModeAvailable(), true);
   assert.ok(page.superScreenBlockedReason().includes('Mac 暂不支持超级屏'));
   assert.equal(page.superScreenAvailable(), false);
+  await page.switchScreen(2);
+  assert.equal(requested, -1);
+  assert.ok(page.monitorRequestError.includes('普通虚拟屏'));
   await page.switchScreen(1);
-  assert.ok(page.monitorRequestError.includes('虚拟屏'));
+  assert.equal(page.centerView.display.selectedScreen, 1);
 });
 
 test('Mac display status ignores out-of-order and duplicate ACKs, including regular samples after refresh timers',()=>{

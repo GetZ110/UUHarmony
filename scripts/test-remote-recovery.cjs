@@ -482,7 +482,9 @@ test('Mac multi-screen and resolution stay scoped while super screen, DPI, multi
   const sessionClient = source('SessionClient.ets');
   assert.match(sessionSource, /Some\("peer_advanced"\) => matches!\(v\["event"\]\["action"\]\.as_str\(\),Some\("status"\|"switch_screen"\|"set_display_mode"\)\)/);
   assert.doesNotMatch(sessionSource, /Some\("peer_advanced"\)[^\n]*super_screen/);
-  assert.match(sessionSource, /if mac && \(data_only \|\| v\["multiVideo"\]==true\) \{return err\("mac_desktop_only"\)\}/);
+  assert.match(sessionSource, /let mac_tool_ok=dev\["platform"\]==4&&!c\.suspended&&v\["watch"\]!=true&&\(mapping\.is_some\(\) \|\| v\["terminalOnly"\]==true\);/);
+  assert.match(sessionSource, /if mac && \(\(data_only && !mac_tool_ok\) \|\| v\["multiVideo"\]==true\) \{return err\("mac_desktop_only"\)\}/);
+  assert.match(sessionSource, /Some\("peer_files_prepare"\|"peer_files_status"\|"peer_files_read"\) => role==MacRole::Desktop/);
   assert.match(sessionSource, /if force_join && \(!force_confirmed \|\| data_only\) \{ return err\("explicit_takeover_confirmation_required"\) \}/);
   assert.match(sessionSource, /for kind in \["reboot","shutdown","resolution","host_mute","quality","fps","chroma"\]/);
   assert.match(sessionSource, /Some\("auto_lock"\|"lock_now"\) => role==MacRole::Desktop/);
@@ -527,6 +529,95 @@ test('Mac and assistance never inherit Windows cursor capture preference', async
   assert.equal(session.cursorCaptureEnabled,false);
   assert.equal(session.cursorRevision,0);
   assert.equal(session.cursorShape,undefined);
+});
+
+test('Mac owned desktop opens terminal and port mapping while watch and assistance stay closed',async()=>{
+  const allowed=setup(c=>c.op==='join'?{request:{id:1,url:'https://synthetic.invalid/join',headers:{},body:'{}'}}:undefined,{
+    http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({request:async()=>({responseCode:200,result:'{}'}),destroy(){}})},
+  });
+  let joins=0;
+  Object.assign(allowed.session,{busy:false,selected:key,cursorTargetOs:'mac',macTools:true,watch:false,detailOwner:0,prepareVideo:async()=>true,
+    joinConfirmed:async()=>{joins++;allowed.session.busy=true;}});
+  assert.equal(allowed.session.ownedMacToolsAllowed,true);
+  await allowed.session.joinTerminalConfirmed(key);
+  assert.equal(joins,1);
+  assert.equal(allowed.session.terminalOnly,true);
+  const mapping=setup(c=>c.op==='join'?{request:{id:1,url:'https://synthetic.invalid/join',headers:{},body:'{}'}}:undefined,{
+    http:{RequestMethod:{POST:1},HttpDataType:{STRING:1},createHttp:()=>({request:async()=>({responseCode:200,result:'{}'}),destroy(){}})},
+  });
+  let mapJoins=0;
+  Object.assign(mapping.session,{busy:false,selected:key,cursorTargetOs:'mac',macTools:true,watch:false,detailOwner:0,prepareVideo:async()=>true,
+    joinConfirmed:async()=>{mapJoins++;mapping.session.busy=true;}});
+  const rule={ruleId:1,localPort:16768,remoteHost:'127.0.0.1',remotePort:6768};
+  assert.equal(await mapping.session.joinPortMappingConfirmed(key,rule),true);
+  assert.equal(mapJoins,1);
+  for(const mutate of [
+    s=>{s.watch=true;},
+    s=>{s.selected='assistance';s.assistanceId='partner';s.assistanceCode='code';},
+    s=>{s.detailOwner=1;},
+  ]){
+    const term=setup();
+    let termJoins=0;
+    Object.assign(term.session,{busy:false,selected:key,cursorTargetOs:'mac',macTools:true,watch:false,detailOwner:0,joinConfirmed:async()=>{termJoins++;}});
+    mutate(term.session);
+    assert.equal(term.session.ownedMacToolsAllowed,false);
+    await term.session.joinTerminalConfirmed(key);
+    assert.equal(termJoins,0);
+    assert.equal(term.session.terminalOnly,false);
+    const pm=setup();
+    let pmJoins=0;
+    Object.assign(pm.session,{busy:false,selected:key,cursorTargetOs:'mac',macTools:true,watch:false,detailOwner:0,joinConfirmed:async()=>{pmJoins++;}});
+    mutate(pm.session);
+    assert.equal(pm.session.ownedMacToolsAllowed,false);
+    assert.equal(await pm.session.joinPortMappingConfirmed(key,rule),false);
+    assert.equal(pmJoins,0);
+    assert.equal(pm.session.mappingRules.size,0);
+  }
+});
+
+test('Mac terminal error and refusal prompts stay non-fatal and map to Chinese',async()=>{
+  const model=fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/TerminalSessionModel.ts'),'utf8');
+  const helpers=vm.runInNewContext(stripTypeScriptTypes(model.replace(/^export /gm,'')+'\n({terminalCommandErrorText,terminalFailureText,terminalCanEnter,terminalCanKill})'));
+  assert.equal(helpers.terminalCommandErrorText('mac_terminal_unavailable',true),'Mac 终端不可用（可能处于锁屏、未授权或拒绝终端请求）；桌面控制不受影响。');
+  assert.match(helpers.terminalFailureText('open_rejected',true),/Mac 拒绝了终端请求.*桌面控制不受影响/);
+  assert.match(helpers.terminalFailureText('open_timeout_unknown',true),/打开未确认.*桌面控制不受影响/);
+  assert.equal(helpers.terminalCommandErrorText('terminal_channel_not_ready',true),'正在等待 Mac 终端通道就绪…');
+  assert.equal(helpers.terminalCommandErrorText('terminal_channel_not_ready',false),'终端操作未完成，请检查会话状态。');
+  assert.equal(helpers.terminalCommandErrorText('mac_terminal_unavailable',false),'Mac 终端不可用（可能处于锁屏、未授权或拒绝终端请求）；桌面控制不受影响。');
+  const terminal=source('Terminal.ets');
+  assert.match(terminal,/terminalCommandErrorText\(value\.error,session\.macTarget\)/);
+  assert.match(terminal,/terminalFailureText\(value\.errorDetail\|\|'',session\.macTarget\)/);
+  const desktop=source('RemoteDesktop.ets');
+  const panel=source('RemoteOperationsPanel.ets');
+  assert.match(desktop,/terminalFailureText\(value\.errorDetail\|\|'',true\)/);
+  assert.match(desktop,/ownedMacToolsAllowed/);
+  assert.match(desktop,/session\.macTarget&&\(!session\.ownedMacToolsAllowed\|\|this\.viewOnly\)/);
+  assert.match(panel,/this\.deviceKey!=='assistance' && !this\.watch && !this\.viewOnly/);
+});
+
+test('Mac TERM and Message 27 gates stay owned-desktop only and preserve stop-before-refresh',()=>{
+  const rust=name=>fs.readFileSync(path.join(__dirname,'../rust/src',name),'utf8');
+  const sessionSource=rust('session.rs');
+  const peer=rust('peer.rs');
+  const wire=rust('wire.rs');
+  const terminalClient=rust('terminal_client.rs');
+  assert.match(sessionSource,/Some\("peer_terminal"\|"peer_port_mapping_attach"\|"peer_port_mapping_stop"\) => role==MacRole::Desktop/);
+  assert.match(sessionSource,/let mac_owned=l\.mac_tool_room\(c\);/);
+  assert.match(sessionSource,/room\.source==LeaveSource::Owned && !l\.assistance/);
+  assert.match(sessionSource,/\(l\.capture_type==PORT_MAPPING \|\| l\.mac_target\) && l\.mapping_stopping/);
+  assert.match(sessionSource,/mac_desktop\(dev\) && desktop_allowed\(dev,&c\.id\.device_id,&c\.id\.previous_mobile_device_id\)/);
+  assert.match(peer,/cleanup_stop=v\["op"\]\.as_str\(\)==Some\("peer_port_mapping_stop"\)&&!p\.watch&&!p\.assist/);
+  assert.match(peer,/p\.state\.terminal_env\.lock\(\)\.unwrap\(\)\.begin\(\)/);
+  assert.match(peer,/terminal_check_env_request\(2_000_002\)/);
+  assert.match(peer,/terminal_check_env_result\(&m\.data\)/);
+  assert.match(peer,/if p\.mac_target&&!matches!\(action,"close"\|"detach"\|"detach_selected"\)/);
+  assert.match(peer,/let mapping_handled=mapping\.receive\(&message\.data\)/);
+  assert.match(peer,/std::mem::take\(&mut p\.port_mapping\)/);
+  assert.doesNotMatch(peer,/if !mac_target \{let st=state\.clone\(\);channels\[4\]/);
+  assert.match(wire,/pub fn terminal_check_env_request/);
+  assert.match(wire,/pub fn terminal_check_env_result/);
+  assert.match(terminalClient,/fn session_id\(v: &Value\)/);
+  assert.match(terminalClient,/v\.get\("session_id"\)\.or_else\(\|\| v\.get\("sessionId"\)\)/);
 });
 
 test('Mac selection disables Windows helpers before video setup and does not leak into the next session', async () => {
@@ -985,6 +1076,74 @@ test('first-frame timeout starts at CONTROL open and failed transports do not of
   assert.equal(offerAvcRetry(2, 'media/unsupported_codec'), true);
 });
 
+test('Mac watch revokes queued file, terminal and mapping commands and clears borrowed rules',async()=>{
+  const { session,calls }=setup(c=>{
+    if(c.op==='peer_setting')return {localApplied:true,watch:c.event.enabled};
+    if(c.op==='port_mapping_start')return {portMapping:{ruleId:c.portMapping.ruleId,state:'listening',activeConnections:1,lastError:''}};
+  });
+  const rule={ruleId:1,localPort:16768,remoteHost:'127.0.0.1',remotePort:6768};
+  Object.assign(session,{macTools:true,cursorTargetOs:'mac',peer:true,answered:true,controlEcho:true,fileChannelOpen:true});
+  const updates=[];
+  session.observePortMapping(value=>updates.push(value));
+  assert.equal(await session.joinPortMappingConfirmed(key,rule),true);
+  let next;
+  session.chain=new Promise(resolve=>{next=resolve;});
+  const file=session.advancedCommand({op:'peer_files_read'});
+  const term=session.terminalCommand({action:'open',confirmed:true});
+  const mapping=session.joinPortMappingConfirmed(key,{...rule,ruleId:2,localPort:16769});
+  const watch=session.setting({kind:'watch',enabled:true});
+  assert.equal(session.filesReady,false);
+  next();
+  await Promise.all([file,term,mapping,watch]);
+  assert.equal(session.mappingRules.size,0);
+  assert.equal(session.mappingStates.size,0);
+  assert.equal(session.busy,true);
+  assert.equal(updates.at(-1).state,'idle');
+  assert.equal(calls.filter(c=>c.op==='port_mapping_start').length,1);
+  assert.ok(!calls.some(c=>c.op==='peer_terminal'||c.op.startsWith('peer_files_')));
+  await session.setting({kind:'watch',enabled:false});
+  assert.equal(session.filesReady,true);
+  assert.equal(await session.joinPortMappingConfirmed(key,rule),true);
+  assert.equal(session.mappingRules.size,1);
+});
+
+test('Mac tools require a confirmed platform 4 and never run in assistance or another tool room',async()=>{
+  for(const invalid of [{macTools:false},{selected:'assistance'},{watch:true},{detailOwner:1},{selected:''},{filesOnly:true}]){
+    const {session,calls}=setup();
+    Object.assign(session,{peer:true,cursorTargetOs:'mac',macTools:true,controlEcho:true,fileChannelOpen:true},invalid);
+    for(const op of ['peer_files_prepare','peer_files_read','peer_files_status']){
+      assert.equal(JSON.parse(await session.advancedCommand({op})).error,'mac_desktop_only');
+    }
+    assert.equal(JSON.parse(await session.terminalCommand({action:'list'})).error,'mac_desktop_only');
+    assert.equal(session.filesReady,false);
+    assert.equal(calls.length,0);
+  }
+});
+
+test('unconfirmed Mac watch revocation tears down a still-authorized native peer',async()=>{
+  const {session,calls}=setup(c=>c.op==='peer_setting'?{error:'bridge_failure'}:undefined);
+  Object.assign(session,{peer:true,macTools:true,cursorTargetOs:'mac'});
+  await session.setting({kind:'watch',enabled:true});
+  assert.equal(session.busy,false);
+  assert.ok(calls.some(c=>c.op==='session_cancel'));
+  assert.ok(calls.some(c=>c.op==='peer_close'));
+});
+
+test('Mac desktop stops borrowed listeners before participant refresh',async()=>{
+  const events=[];
+  const {session}=setup(c=>{
+    events.push(c.op);
+    if(c.op==='port_mapping_stop')return {stopped:true,remaining:0};
+  });
+  Object.assign(session,{macTools:true,cursorTargetOs:'mac',peer:true,roomJoined:true,
+    refreshParticipant:async()=>{events.push('refresh');return true;},refreshEndedRoom:async()=>{}});
+  session.mappingRules.set(3,{ruleId:3});
+  await session.cancel('user_cancel');
+  assert.ok(events.indexOf('port_mapping_stop')>=0);
+  assert.ok(events.indexOf('refresh')>events.indexOf('port_mapping_stop'));
+  assert.ok(events.indexOf('session_cancel')>events.indexOf('refresh'));
+});
+
 test('stopping a borrowed port mapping leaves the active desktop connected', async () => {
   const options = { ruleId: 1, localPort: 16768, remoteHost: '127.0.0.1', remotePort: 6768 };
   const status = { ruleId: 1, state: 'listening', activeConnections: 0, lastError: '', bytesSent: 5, bytesReceived: 1024 };
@@ -1041,8 +1200,8 @@ for (const standalone of [false, true]) {
   });
 }
 
-for(const lastRule of [false,true]){
-  test('standalone '+(lastRule?'last rule':'page exit')+' verifies stop before a slow device refresh and keeps room clear before peer close',async()=>{
+for(const mac of [false,true]) for(const lastRule of [false,true]){
+  test((mac?'Mac ':'')+'standalone '+(lastRule?'last rule':'page exit')+' verifies stop before a slow device refresh and keeps room clear before peer close',async()=>{
     const events=[];
     let stopped=false,releaseRefresh,confirmStop;
     const {session}=setup(undefined,{client:{
@@ -1064,7 +1223,7 @@ for(const lastRule of [false,true]){
         return '{}';
       }});
     const rule={ruleId:3};
-    Object.assign(session,{roomJoined:true,peer:true,portMappingOptions:rule,mappingReady:true,
+    Object.assign(session,{roomJoined:true,peer:true,portMappingOptions:rule,mappingReady:true,cursorTargetOs:mac?'mac':'',
       leaveOwnRoom:async()=>{events.push('clear');return true;},refreshEndedRoom:async()=>{}});
     session.mappingRules.set(rule.ruleId,rule);
     const end=session.stopPortMapping(lastRule?rule.ruleId:undefined,key);

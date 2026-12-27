@@ -16,9 +16,13 @@ impl RuleTable {
     pub(super) fn remove(&self, id: u32) { self.rules.lock().unwrap().remove(&id); }
     pub(super) fn empty(&self) -> bool { self.rules.lock().unwrap().is_empty() }
     pub(super) fn receive(&self, message: &[u8]) -> bool {
-        if self.empty() { return false; }
+        // Claim all Message 27 envelopes, even after the last listener closes.
+        // A mixed envelope is invalid for both protocols and cannot advance either.
+        if crate::file_protocol::blob(message, 27).is_none() { return false; }
+        if self.empty() || crate::file_protocol::blob(message, 21).is_some()
+            || crate::file_protocol::blob(message, 22).is_some() { return true; }
         match decode(message) {
-            Ok(None) => false,
+            Ok(None) => true,
             Ok(Some(frame)) => {
                 let ingress = self.rules.lock().unwrap().get(&frame.rule).cloned();
                 if let Some(ingress) = ingress { ingress.deliver(frame); }

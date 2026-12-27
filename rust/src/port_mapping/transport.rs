@@ -95,9 +95,10 @@ async fn forward_connections(
     relay: &Arc<impl Relay>,
     syn: Arc<[u8]>,
     ingress: &Ingress,
-    streams: &mut JoinSet<(u64, Result<(), String>)>,
+    streams: &mut JoinSet<(u64, Result<(), String>, bool)>,
     next_stream: &AtomicU64,
     status: &Arc<Mutex<Status>>,
+    mac_target: bool,
 ) -> Result<(), String> {
     loop {
         tokio::select! {
@@ -115,18 +116,27 @@ async fn forward_connections(
                 let relay = relay.clone();
                 let syn = syn.clone();
                 streams.spawn(async move {
+                    let mut established = false;
                     let result = tokio::select! {
                         biased;
                         reason = overloaded => Err(reason.unwrap_or("Port mapping stream closed").into()),
-                        result = forward_stream(&*relay, stream, socket, receive, &syn, &stats) => result,
+                        result = forward_stream(&*relay, stream, socket, receive, &syn, &stats, &mut established) => result,
                     };
+                    // On a Mac refusal, let the rule worker drop the listener
+                    // before any potentially blocked FIN on the shared channel.
+                    if mac_target && !established && result.is_err() {
+                        return (stream, result, true);
+                    }
                     let closed = relay.send(stream, Kind::Fin, &[]).await;
-                    (stream, result.and(closed))
+                    (stream, result.and(closed), false)
                 });
                 status.lock().unwrap().active = streams.len();
             }
             Some(finished) = streams.join_next() => {
-                let (stream, result) = finished.map_err(|error| format!("Port mapping stream task: {error}"))?;
+                let (stream, result, failed_handshake) = finished.map_err(|error| format!("Port mapping stream task: {error}"))?;
+                if let (true, Err(reason)) = (failed_handshake, &result) {
+                    return Err(format!("Mac mapping handshake: {reason}"));
+                }
                 ingress.routes.lock().unwrap().remove(&stream);
                 let mut status = status.lock().unwrap();
                 status.active = streams.len();
@@ -145,6 +155,7 @@ async fn forward_stream(
     mut incoming: mpsc::Receiver<QueuedFrame>,
     syn: &[u8],
     status: &Mutex<Status>,
+    established: &mut bool,
 ) -> Result<(), String> {
     relay.send(stream, Kind::Syn, syn).await?;
     let mut state = StreamState::Opening;
@@ -152,6 +163,7 @@ async fn forward_stream(
         .map_err(|_| "Port mapping SYN_ACK timed out")?
         .ok_or("Port mapping stream closed before SYN_ACK")?;
     state.receive(ack.frame)?;
+    *established = true;
     drop(ack._budget);
 
     let (mut read, mut write) = socket.into_split();
@@ -344,6 +356,7 @@ mod rtc {
             channel: &Arc<MappingChannel>,
             file: &Arc<RTCDataChannel>,
             mapping_only: bool,
+            mac_target: bool,
         ) -> Result<Self, &'static str> {
             let rule = bound.rule_id();
             let listener = TcpListener::from_std(bound.listener).map_err(|_| "port_mapping_listener_register_failed")?;
@@ -373,14 +386,14 @@ mod rtc {
                             .map_err(|_| "Port mapping transport closed")?;
                         report.lock().unwrap().state = "listening";
                         let syn = Arc::<[u8]>::from(bound.config.syn());
-                        forward_connections(&listener, &relay, syn, &ingress, &mut active, &channel.next_stream, &report).await
+                        forward_connections(&listener, &relay, syn, &ingress, &mut active, &channel.next_stream, &report, mac_target).await
                     } => result,
                 };
                 // Close the listener first, then finish the streams that have not already sent FIN.
                 drop(listener);
                 active.abort_all();
                 while let Some(finished) = active.join_next().await {
-                    if let Ok((stream, _)) = finished {
+                    if let Ok((stream, _, false)) = finished {
                         ingress.routes.lock().unwrap().remove(&stream);
                     }
                 }
@@ -496,7 +509,7 @@ mod tests {
             let worker = tokio::spawn(async move {
                 forward_connections(
                     &listener, &Arc::new(TestRelay(sender, id)), Arc::from(&b"{}"[..]), &routes,
-                    &mut JoinSet::new(), &AtomicU64::new(1), &stats,
+                    &mut JoinSet::new(), &AtomicU64::new(1), &stats, false,
                 ).await.unwrap();
             });
             Self { addr, rules, id, status, from_viewer, worker }
@@ -649,6 +662,58 @@ mod tests {
         let status = mapping.status.lock().unwrap();
         assert_eq!(status.bytes_received, 116 * 72 * 1024);
         assert!(status.error.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mac_shared_file_routes_ftp_and_mapping_independently() {
+        use crate::file_protocol::{rpc, FILE};
+        use crate::wire;
+        let mut mapping = Mapping::start().await;
+        let (mut socket, stream) = mapping.open().await;
+        let mut files = crate::files::FileState::default();
+        files.set_mac_posix(true);
+        let request = files.prepare(&serde_json::json!({"op":"list","path":"~/","foreground":true,"confirmed":true}), 1).unwrap();
+        let mut body = vec![];
+        wire::int(4,1,&mut body);
+        wire::bytes(2,b"/Users/test",&mut body);
+        let listing = rpc(request[0].request_id,true,7,&body);
+        let mapping_data = encode_for(1,stream,Kind::Data,&listing);
+        let mut mixed = listing.clone();
+        mixed.extend_from_slice(&mapping_data);
+        for bytes in [&mixed, &mapping_data] {
+            assert!(mapping.rules.receive(bytes));
+            files.on_packet(FILE,bytes,2).unwrap();
+            assert_eq!(files.snapshot()["state"],"listing");
+        }
+        assert!(!mapping.rules.receive(&listing));
+        files.on_packet(FILE,&listing,3).unwrap();
+        assert_eq!(files.snapshot()["state"],"complete");
+        assert_eq!(files.snapshot()["directory"],"/Users/test");
+        mapping.send(stream,Kind::Data,b"ok");
+        let mut received = vec![0;listing.len()+2];
+        timeout(Duration::from_secs(2),socket.read_exact(&mut received)).await.unwrap().unwrap();
+        assert_eq!(received,[listing,b"ok".to_vec()].concat());
+        mapping.rules.remove(1);
+        assert!(mapping.rules.receive(&mapping_data));
+    }
+
+    #[tokio::test]
+    async fn mac_refused_handshake_releases_rule_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rules = RuleTable::default();
+        let ingress = rules.register(1,Arc::new(Semaphore::new(INBOUND_BYTES))).unwrap();
+        let (sender,mut receiver) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(async move {
+            forward_connections(&listener,&Arc::new(TestRelay(sender,1)),Arc::from(&b"{}"[..]),&ingress,
+                &mut JoinSet::new(),&AtomicU64::new(1),&Arc::new(Mutex::new(Status::default())),true).await
+        });
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let syn = receiver.recv().await.unwrap();
+        assert!(rules.receive(&encode_for(1,syn.stream,Kind::SynAck,br#"{"ok":false,"error":"refused"}"#)));
+        let failure = timeout(Duration::from_secs(2),worker).await.unwrap().unwrap().unwrap_err();
+        assert!(failure.contains("refused"));
+        assert!(TcpListener::bind(addr).await.is_ok());
     }
 
     #[tokio::test]

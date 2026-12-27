@@ -2,9 +2,9 @@
 import { MainWindowChrome, MainWindowTitle } from './MainWindowChrome';
 import { preferences } from '@kit.ArkData';
 import { client } from './AuthClient';
-import { deviceCards } from './DeviceListModel';
+import { deviceCards, ownedMacToolAllowed } from './DeviceListModel';
 import { PortMappingStatus, session } from './SessionClient';
-import { PortMappingOptions, mappingRule, mappingEndpoint, readMappingRule } from './PortMappingRules';
+import { PortMappingOptions, mappingRule, mappingEndpoint, readMappingRule, portMappingErrorText } from './PortMappingRules';
 import { UiColor, UiFont, UiSpace, UiPageHeader, UiPageScaffold } from './UiFoundation';
 import { showUiThemeDialog } from './UiThemeDialog';
 import { pcHost } from '../pc/PcHostService';
@@ -140,9 +140,9 @@ export struct PortMappingPanel {
         const fresh=await client.refreshDevices(true);
         if(!this.valid()||run!==this.generation){return;}
         if(!fresh){this.message='未能刷新本人设备列表，请重试。';return;}
-        const card=deviceCards(client.view.devices,false).find((d)=>d.key===this.deviceKey&&d.connectable&&d.windowsProtocol);
+        const card=deviceCards(client.view.devices,false).find((d)=>d.key===this.deviceKey&&d.connectable&&(d.windowsProtocol||ownedMacToolAllowed(d,'port_mapping')));
         if(!card||!await session.select(card.key,card.name,()=>this.valid()&&this.generation===run)){
-          this.message='无法确认目标 Windows 设备在线。';return;
+          this.message='无法确认目标电脑在线，请刷新设备列表后重试。';return;
         }
         if(!this.valid()||run!==this.generation){return;}
         if(session.busy){this.message='当前会话已变化，请重试。';return;}
@@ -150,7 +150,7 @@ export struct PortMappingPanel {
       const joining=session.joinPortMappingConfirmed(this.deviceKey,rule);
       if(newRoom&&session.busy){this.roomGeneration=session.generation;}
       const started=await joining;
-      if(!started&&this.valid()&&this.status(rule.ruleId).lastError===''){this.message='规则未启动，请检查会话状态或本地端口占用。';}
+      if(!started&&this.valid()&&this.status(rule.ruleId).lastError===''){this.message='规则未启动，请检查会话状态、本地端口占用或目标是否拒绝。';}
     }catch(_){if(this.valid()){this.message='映射操作失败。';}}finally{this.working=false;this.recheck();}
   }
   private stateText(id:number):string{
@@ -179,7 +179,7 @@ export struct PortMappingPanel {
         Column({space:UiSpace.gapSm}){
           Text(mappingEndpoint(rule)).width('100%').wordBreak(WordBreak.BREAK_ALL).fontColor(UiColor.text).fontSize(UiFont.body)
           Text(this.stateText(rule.ruleId)).width('100%').fontColor(UiColor.secondary).fontSize(UiFont.caption)
-          if(this.status(rule.ruleId).lastError){Text(this.status(rule.ruleId).lastError).fontColor(UiColor.error).fontSize(UiFont.captionSm).width('100%')}
+          if(this.status(rule.ruleId).lastError){Text(portMappingErrorText(this.status(rule.ruleId).lastError)).fontColor(UiColor.error).fontSize(UiFont.captionSm).width('100%')}
           Row({space:UiSpace.gapSm}){
             Button(this.active(rule.ruleId)?'停止':'启动').accessibilityText((this.active(rule.ruleId)?'停止映射，':'启动映射，')+mappingEndpoint(rule)).enabled(this.accessible&&!this.working&&this.editing<0&&(this.active(rule.ruleId)||!this.blocked)).onClick(()=>this.toggle(rule))
             Button('编辑').accessibilityText('编辑映射，'+mappingEndpoint(rule)).enabled(this.accessible&&!this.working&&!this.active(rule.ruleId)).onClick(()=>this.editRule(rule))

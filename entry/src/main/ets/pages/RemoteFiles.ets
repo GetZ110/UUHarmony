@@ -6,6 +6,7 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { addTransferRecord } from '../pc/PcTransferHistory';
 import { activeDataOwner } from './AccountDataScope';
+import { normalizeMacRemotePath, remoteFileErrorText } from './RemoteFilesModel';
 
 export interface FileEntry {kind:number;name:string;size:number;modified:number;path:string;}
 export interface FilesEvent {op:string;path?:string;directory?:string;name?:string;size?:number;modified?:number;foreground?:boolean;confirmed?:boolean;generation?:number;task?:number;offset?:number;base64?:string;token?:number;bytes?:number;}
@@ -19,8 +20,9 @@ const MAX_SAFE:number=9007199254740991;
 function safeLocalName(name:string):boolean {
   return !!name&&name.length<=255&&!/[\\/:*?"<>|\x00-\x1f]/.test(name)&&name!=='.'&&name!=='..'&&!name.startsWith('.uu-partial-');
 }
-function failureText(reason:string):string {
+export function failureText(reason:string,mac:boolean=false):string {
   const code=/^[a-z0-9_]{1,80}$/.test(reason)?reason:'local_file_io';
+  const remote=mac?remoteFileErrorText(code):'';if(remote){return remote;}
   if(code.includes('timeout')){return '文件请求超时，请重试。';}
   if(code==='download_name_exists_no_overwrite'||code==='remote_name_exists_no_overwrite'){return '目标目录已有同名文件，请另选目录或重命名。';}
   if(code==='download_manifest_changed'){return '远端文件名称或大小已变化，请刷新目录后再试。';}
@@ -60,7 +62,8 @@ export class RemoteFiles {
   private downloading:boolean=false;
   private localOffset:number=0;
   private base64:util.Base64Helper=new util.Base64Helper();
-  constructor(send:(c:FilesCommand)=>Promise<string>){this.send=send;}
+  private macPosix:()=>boolean;
+  constructor(send:(c:FilesCommand)=>Promise<string>,macPosix:()=>boolean=()=>false){this.send=send;this.macPosix=macPosix;}
   setContext(context:common.UIAbilityContext):void{this.context=context;}
   enableHistory():void{this.historyOwner=activeDataOwner();}
   private async record(state:FilesStatus, result:string, folder:string='', fingerprint:string='', branch:string[]=[]):Promise<void>{
@@ -91,7 +94,7 @@ export class RemoteFiles {
     }
   }
   private async command(event:FilesEvent,run:number):Promise<void>{this.current(run);const raw=await this.send({op:'peer_files_prepare',event:event});this.current(run);const state=JSON.parse(raw) as FilesStatus;if(state.state){this.status=state;this.emit();}if(state.error){throw new Error(state.error);}if(!state.state){throw new Error('invalid_file_status');}}
-  private async statusOnly(run:number):Promise<void>{this.current(run);const raw=await this.send({op:'peer_files_status'});this.current(run);const state=JSON.parse(raw) as FilesStatus;if(!state.state){throw new Error(state.error||'invalid_file_status');}this.status=state;this.text=state.error?failureText(state.error):state.requiresReconnect?'文件通道需要重新连接，请重试。':state.mode==='list'?(state.state==='complete'?'远端目录已读取':'正在读取远端目录…'):state.state==='complete'?'文件传输已完成':`${state.transferred}/${state.total} 字节`;this.emit();}
+  private async statusOnly(run:number):Promise<void>{this.current(run);const raw=await this.send({op:'peer_files_status'});this.current(run);const state=JSON.parse(raw) as FilesStatus;if(!state.state){throw new Error(state.error||'invalid_file_status');}this.status=state;this.text=state.error?failureText(state.error,this.macPosix()):state.requiresReconnect?'文件通道需要重新连接，请重试。':state.mode==='list'?(state.state==='complete'?'远端目录已读取':'正在读取远端目录…'):state.state==='complete'?'文件传输已完成':`${state.transferred}/${state.total} 字节`;this.emit();}
   private idle(allowChoice:boolean=false):void{if((this.choice&&!allowChoice)||this.uploading||this.downloading||!['idle','complete','failed','canceled','disconnected'].includes(this.status.state)){throw new Error('file_operation_busy');}}
   private work(fn:(run:number)=>Promise<void>):Promise<void>{
     if(this.locked||this.disposed||!this.foreground){return Promise.resolve();}this.locked=true;const run=this.epoch;
@@ -103,11 +106,15 @@ export class RemoteFiles {
       if(!this.choice||this.uploading||this.downloading||reason==='upload_file_changed'){await this.closeFiles();}
       hilog.warn(0x0303,'UUFiles','stage=%{public}s error=%{public}s',this.status.mode,/^[a-z0-9_]{1,80}$/.test(reason)?reason:'local_file_io');
       if(this.status.state==='failed'){await this.record(this.status,'failed');}
-      this.text=failureText(reason)+(this.status.requiresReconnect?' 请重新连接文件通道。':'');
+      this.text=failureText(reason,this.macPosix())+(this.status.requiresReconnect?' 请重新连接文件通道。':'');
       this.emit();
     }}finally{this.locked=false;}})();return this.active;
   }
-  async list(path:string=''):Promise<void>{return this.work(async(run:number)=>{this.idle(true);await this.statusOnly(run);this.idle(true);await this.command({op:'list',path:path,foreground:true,confirmed:true,generation:this.status.generation},run);this.watch();});}
+  async list(path:string=''):Promise<void>{return this.work(async(run:number)=>{
+    this.idle(true);await this.statusOnly(run);this.idle(true);
+    let target=path;
+    if(this.macPosix()){target=normalizeMacRemotePath(path);if(!target){this.text='远端路径无效：仅支持以 / 或 ~/ 开头的安全路径，不能包含 .. 或盘符。';this.emit();return;}}
+    await this.command({op:'list',path:target,foreground:true,confirmed:true,generation:this.status.generation},run);this.watch();});}
   // The system picker is local: no network status/list request can delay it.
   async selectUpload(directory:string='',media:boolean=false):Promise<void>{return this.work(async(run:number)=>{
     if(this.choice||this.uploading||this.downloading){throw new Error('file_operation_busy');}

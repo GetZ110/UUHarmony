@@ -2,7 +2,7 @@ import { DisplayOption, RemoteDisplayControls } from './RemoteDisplayControls';
 import {
   activeScreen, dpiOptions, dpiScaleText, DisplayModeOption, DisplayState, DpiOption,
   hasDisplayDpiOptions, hasDisplayResolutionOptions, resolutionModeOptions, resolutionTierKey, screenMetaText,
-  macScreenRows, ScreenRow, ScreenSize, superScreenActive, superScreenStatus
+  macScreenRows, MAC_VIRTUAL_SCREEN_HINT, ScreenRow, ScreenSize, superScreenActive, superScreenStatus
 } from './DisplayModel';
 import { UiColor, UiFont, UiOptionRow, UiOpacity, UiPageHeader, UiSpace, UiToggleRow, uiPalette } from './UiFoundation';
 import { RemoteSystemAction } from './RemoteSystemAction';
@@ -153,6 +153,7 @@ export struct RemoteOperationsPanel {
   onMicrophone:()=>void=()=>{};
   @Prop viewOnly:boolean=false;
   @Prop watch:boolean=false;
+  @Prop ownedFilesAvailable:boolean=false;
   @Prop ready:boolean=false;
   @Prop inputReady:boolean=true;
   @Prop landscape:boolean=false;
@@ -721,6 +722,7 @@ export struct RemoteOperationsPanel {
         .enabled(this.display?.selectedScreen===screen.id||this.screenSwitchAvailable)
         .onClick(()=>this.selectScreen(screen))
     },(screen:ScreenRow,index:number)=>index+'|'+this.screenKey(screen))
+    if(this.macTarget){Text(MAC_VIRTUAL_SCREEN_HINT).fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')}
     if((this.display?.screens||[]).length===0){
       Text('电脑未报告可用的显示器').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     }
@@ -754,7 +756,7 @@ export struct RemoteOperationsPanel {
   }
   @Builder
   resolutionPage(){
-    Text(this.macTarget?'仅显示电脑实际公布的分辨率档位；切换失败或未公布档位时保持原分辨率。':'切换分辨率会真实改变电脑物理屏幕；切回原分辨率后 Windows 缩放（DPI）可能不会自动恢复。')
+    Text(this.macTarget?'Mac 仅支持普通虚拟屏，最高 4K60 无 HDR。仅显示电脑实际公布的分辨率档位；切换失败或未公布档位时保持原分辨率。':'切换分辨率会真实改变电脑物理屏幕；切回原分辨率后 Windows 缩放（DPI）可能不会自动恢复。')
       .fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
     if(this.displayModeStatus.length>0){
       Text(this.displayModeStatus).id('displayModeStatus').fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
@@ -986,10 +988,11 @@ export struct RemoteOperationsPanel {
         this.action('系统快捷操作','','openShortcuts',true,()=>this.open('shortcuts'))
       }
       this.section(this.macTarget?'连接':'文件与连接')
-      if(this.desktopControls && this.portMappingAvailable){
-        this.action('端口映射','','openPortMapping',this.ready,()=>this.open('port_mapping'))
+      if(this.desktopControls && this.portMappingAvailable && (!this.macTarget || (this.ownedFilesAvailable && this.deviceKey!=='assistance' && !this.watch && !this.viewOnly))){
+        this.action('端口映射','','openPortMapping',this.ready&&(!this.macTarget||(!this.watch&&!this.viewOnly)),()=>this.open('port_mapping'))
       }
       if(!this.macTarget){this.action('文件传输','','openFiles',this.ready,this.onFiles)}
+      else if(this.ownedFilesAvailable){this.action('文件传输','Mac 文件','openFiles',this.ready&&!this.watch&&!this.viewOnly,this.onFiles)}
       this.action('剪贴板','','openClipboard',this.ready&&!(this.macTarget&&this.watch),this.onClipboard)
       this.action('网络状态','','openNetwork',true,()=>this.open('net'))
       this.section('设备与会话')
@@ -999,7 +1002,9 @@ export struct RemoteOperationsPanel {
         if(this.deviceKey.length&&this.deviceKey!=='assistance'){
           this.action('快速启动','','openPinnedApps',this.ready,()=>this.openApps())
         }
-        this.action('交互终端','使用当前授权会话，手动输入','openTerminal',this.ready,this.onTerminal)
+      }
+      if(!this.macTarget || (this.ownedFilesAvailable && this.deviceKey!=='assistance' && !this.watch && !this.viewOnly)){
+        this.action('交互终端','使用当前授权会话，手动输入','openTerminal',this.ready&&(!this.macTarget||(!this.watch&&!this.viewOnly)),this.onTerminal)
       }
       this.action('释放全部输入','','releaseAllInputs',true,this.onRelease)
     }

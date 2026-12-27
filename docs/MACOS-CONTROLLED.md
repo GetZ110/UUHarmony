@@ -4,11 +4,21 @@
 
 - **强制接管**。遇到 2002 提示时回到设备详情，确认接管。发送 `force_join=true` 前再次刷新列表，核对账号、设备、名称、平台和参与者。Mac 不提供整机断开全部控制。
 - **协助码**。仅接受服务端明确返回的数字平台 `1`（Windows）或 `4`（macOS）。退出时只清理协助响应核实的本机唯一参与者，避免影响同房间的其他连接。
-- **物理多屏**。只列出 Mac 上报的物理屏。切换失败时只尝试回退到唯一的主屏一次，回退失败允许手动重选。收到新映射和新画面后恢复输入。
+- **物理屏和普通虚拟屏**。只列出 Mac 上报的物理屏（`screenType=0`）和普通虚拟屏（`screenType=1`）。普通虚拟屏最高 4K60，无 HDR。切换失败或目标移除时只尝试回退到唯一的物理主屏一次，回退失败允许手动重选。收到新映射和新画面后恢复输入。
 - **分辨率**。只发送当前屏幕公布的逻辑宽高与像素宽高组合，以及对应的屏幕 ID。协议字段为 4、5、6、16、17。
 - **隐私与锁屏**。按能力提供隐私屏保（`privacy_type=2`）。自有设备操作会话可按能力设置断开自动锁屏（指令 `19`），也可在「更多 → 设备控制」确认后释放输入并发送立即锁屏（指令 `10`）。协议不确认实际执行结果，请在 Mac 上核实。设备详情不提供独立锁屏。
 
-关闭物理屏仅限 Windows。Mac 暂不支持隐私壁纸、超级屏、虚拟屏、文件、终端、端口映射、快速启动、自动解锁、被控端静音、重启、关机、独立刷新率或 DPI 调节。剪贴板限 30 KiB 以内的纯文本。
+Mac 暂不支持关闭物理屏（`3`）、隐私壁纸、超级屏（`screenType=2`）、未知屏型、多视频窗口、快速启动、自动解锁、被控端静音、重启（`9`）、关机（`12`）、独立刷新率或 DPI 调节。剪贴板限 30 KiB 以内的纯文本。
+
+## 同账号 Mac 工具
+
+只有设备列表明确上报 `platform=4` 且在线、非本机的自有 Mac 可以使用下列工具。仅靠系统名称识别的 Mac、协助码、观看模式和详情预览均不开放这三项工具。独立终端与独立映射会话只允许各自的操作。
+
+- **终端（`TERM`）**。可从设备详情或桌面打开。先通过 CONTROL 发送 `check_env`，在 CONTROL 或 BINARY 等待响应。超时、拒绝或能力缺失时显示中文提示，保留桌面。终端会话 ID 可来自响应头或正文，冲突或无效时拒绝附加。
+- **[TCP 端口映射](PORT-MAPPING.md)**。可以独立启动，也可以复用当前桌面。仅监听本机回环地址。FILE 通道先识别 Message 27，迟到的映射包或混合封包不会交给文件传输。目标拒绝连接或握手超时只停止对应规则。退房前先确认已停止监听。
+- **文件传输**。只复用当前操作中的桌面会话。支持 POSIX 路径 `/` 和 `~/`，拒绝盘符、反斜杠及 `.`、`..` 路径段。校验目录和文件名，区分大小写，拒绝同名覆盖。Mac 返回访问拒绝码 4 时显示系统隐私权限（TCC）中文提示，可换目录重试。
+
+切到观看时，停止全部映射、取消文件收发并分离终端。若无法确认已撤销，客户端结束会话。恢复操作后需手动重新启动规则。
 
 ## 真机验收清单
 
@@ -22,9 +32,12 @@
 6. 断开后改连 Windows 和 HarmonyOS 电脑，复核键盘、剪贴板、4K、原窗口模式、原工具权限和移动端列表布局。若无画面，区分控制通道未打开、未收到视频和收到视频但无首帧。
 7. 慢网退出并快速重连同一台 Mac，检查清理提示和 2002 错误。远端未能确认唯一参与者时，不清除其他会话。手机切后台断线后，只有原平台能直接恢复。
 8. 连续短按后立即长拖，再断网检查释放。关闭独立键盘后检查 Cmd 状态。剪贴板发送中途切换观看或关闭同步，确认未提交的文本不会再发出，恢复后同步开关保留用户选择。已交给传输层的数据无法撤回。
-9. 混接 Retina 和普通屏，反复切屏、热拔插并切换已公布档位。核对逻辑尺寸、像素尺寸、光标热点和回退时机。确认没有虚拟屏或未公布档位可选。
+9. 混接 Retina 和普通屏，反复切屏、热拔插并切换已公布档位。核对逻辑尺寸、像素尺寸、光标热点和回退时机。再切到普通虚拟屏并移除该屏，确认只回退一次，新映射和首帧到达后才能输入。核对超级屏和未公布档位不可选。
 10. 验证码协助 Mac 后退出，确认没有残留或误清其他参与者。自有 Mac 接管前切换账号或参与者，确认旧的接管请求失效。
 11. 开启隐私屏保后查看 Mac 本地画面，用 `Control+Option+P` 退出。确认没有关闭物理屏与壁纸选项。断开时核对自动锁屏，在会话中单独试立即锁屏。检查能力缺失、指令 10 或 19 拒收时的提示，确认不阻塞退出或重连。
+12. 从详情和桌面分别打开终端，验证输入、分离、重新附加和关闭。检查锁屏、无权限、超时和能力缺失的提示，确认未打断正常桌面。
+13. 在 `~/` 和 `/` 分别浏览多层目录，双向传输文件。验证同名保护、访问拒绝提示和改换目录重试。
+14. 下载时并行运行两条 TCP 映射，令一条目标拒绝连接或握手超时，检查另一条与下载是否正常。切到观看，确认释放所有监听、停止传输并分离终端。恢复操作后核对旧回包不会影响新任务。用协助码、预览和观看模式复验入口限制。
 
 ## 协议依据与边界
 
@@ -35,7 +48,7 @@
 | 指针 | [中键修正](https://github.com/VallierDev/uu-remote-linux/commit/27c6795) 采用 16，左右键 1/2、归一化坐标和每格 120 保持原约定。[拖动心跳](https://github.com/VallierDev/uu-remote-linux/blob/6c2f849/docs/viewer-input-heartbeat.md) 采用 30 毫秒，网络停顿仍可能触发远端超时。 |
 | Retina | 本仓 `host-rust/src/cursor.rs` 与[上游光标实现](https://github.com/VallierDev/uu-remote-linux/blob/6c2f849/src/viewer/cursor.rs) 区分 PNG 像素、光标逻辑点、视频像素。Mac 字段 7/8 为每点视频像素，移动端叠加层分别转换两轴，电脑原生指针使用逻辑点。缺失或异常时沿用旧尺寸。 |
 | 文本剪贴板 | [上游平台路由](https://github.com/VallierDev/uu-remote-linux/blob/6c2f849/src/viewer/clipboard.rs#L124-L130) 与本仓 `host-rust/src/viewer/clipboard.rs` 一致。Mac 仅发格式通告（case 9），支持 `public.utf8-plain-text` 按需取数，Windows 继续发文本请求（case 10）。本阶段只传纯文本。 |
-| 其他来源 | [panxuc/uur](https://github.com/panxuc/uur/tree/8d8bff5) 是 Linux 兼容层。[openuur 的输入实现](https://github.com/Jel1ySpot/openuur/blob/fdb95a0/src/desktop/input_map.rs) 处理 Mac 作为控制端。本仓 `host-rust/src/file_trans.rs`、`terminal.rs` 有协议线索，尚不足以确认本客户端的文件路径和终端交互兼容。 |
+| 其他来源 | [panxuc/uur](https://github.com/panxuc/uur/tree/8d8bff5) 是 Linux 兼容层。[openuur 的输入实现](https://github.com/Jel1ySpot/openuur/blob/fdb95a0/src/desktop/input_map.rs) 处理 Mac 作为控制端。本仓 `host-rust/src/file_trans.rs`、`terminal.rs` 提供协议参考。Mac 的权限、路径与终端交互仍需按验收清单实测。 |
 
 上游曾报告 [CONTROL 未打开](https://github.com/VallierDev/uu-remote-linux/issues/233) 和 [Mac 首帧丢失](https://github.com/VallierDev/uu-remote-linux/pull/277)。本次沿用现有视频与重试路径。上述检查仍需实机完成。
 
@@ -50,4 +63,7 @@
 | `entry/src/main/cpp/` | `napi_init.cpp` 与 `types/libs3c/index.d.ts` 支持撤销剪贴板同步和取消设置请求，按数组长度注册 NAPI 属性，确保导出 `cursorState`。 |
 | `rust/src/` | `devices.rs`、`session.rs` 校验设备和房间。`peer.rs` 绑定平台、限制工具、调度心跳。`input.rs`、`cursor_shape.rs`、`clipboard.rs`、`clipboard_rich.rs` 处理输入、光标与剪贴板。`center.rs`、`advanced_controls.rs`、`setting_wait.rs` 处理安全能力、显示档位和等待取消。 |
 | `scripts/` | `test-device-list.cjs`、`test-remote-recovery.cjs`、`test-keyboard-dock.cjs`、`test-hardware-input.cjs`、`test-cursor-shape.cjs`、`test-paste-proxy.cjs` 覆盖入口、释放、键盘、光标和剪贴板。`test-display-model.cjs`、`test-macos-privacy-lock.cjs` 覆盖多屏、分辨率、隐私与锁屏。 |
+| `entry/src/main/ets/pages/` | `TerminalSessionModel.ts`、`PortMappingRules.ts`、`RemoteFilesModel.ts`、`FilesDestinationModel.ets` 处理工具提示、权限与路径。 |
+| `rust/src/` | `session.rs`、`peer.rs` 复核工具权限和会话角色。`terminal_client.rs`、`wire.rs`、`port_mapping/`、`file_protocol.rs`、`files.rs` 处理终端、映射和文件传输。 |
+| `scripts/` | `test-macos-batch2.cjs`、`test-port-mapping-rules.cjs` 等覆盖工具授权、路径、观看撤销和规则隔离。 |
 | `docs/` | `MACOS-CONTROLLED.md` 记录依据与验收方法。 |

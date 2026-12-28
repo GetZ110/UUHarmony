@@ -594,6 +594,7 @@ class SessionClient {
     if(this.macTarget&&this.filesOnly&&!['peer_files_prepare','peer_files_status','peer_files_read'].includes(command.op)){return false;}
     if(this.macTarget&&command.op==='peer_advanced'){
       const event=command.event as DisplayAction;
+      if(event?.action!=='status'&&this.latestDisplay?.basicInputOnly){return false;}
       if((this.selected==='assistance'||this.assistancePending)&&(event?.action==='switch_screen'||event?.action==='set_display_mode')){
         const id=event.action==='switch_screen'?event.id:event.screenId;
         if(!this.latestDisplay?.screens.some((row)=>row.id===id&&row.screenType===0)){return false;}
@@ -683,6 +684,10 @@ class SessionClient {
   private displayState(state:DisplayState):void {
     const wasReadOnly=this.readOnlyInventory;
     this.readOnlyInventory=this.macTarget&&!this.multi&&inventoryReadOnly(state);
+    if(this.macTarget&&state.inventorySummary){
+      const reason=state.trackAmbiguous?'screen_track_ambiguous':state.inventoryReceived?'':state.lastInventoryRejection||'unknown';
+      diag.addInventory(this.epoch,state.inventorySummary,reason,state.inputBlocked);
+    }
     // A rejection and recovery can both arrive between two metrics samples.
     const revoked=this.macTarget&&!this.multi&&!wasReadOnly&&
       (this.readOnlyInventory||(state.rejectedInventories||0)>this.rejectedInventories);
@@ -701,8 +706,8 @@ class SessionClient {
     if((state.rejectedInventories||0)>this.rejectedInventories){
       this.rejectedInventories=state.rejectedInventories||0;
       diag.addSession(this.epoch,'inventory_rejected',state.lastInventoryRejection||'unknown');
-      if(state.inventoryReceived){diag.addSession(this.epoch,'inventory_restored');}
-    }else if(wasReadOnly&&state.inventoryReceived){diag.addSession(this.epoch,'inventory_restored');}
+      if(state.inventoryReceived&&!state.trackAmbiguous){diag.addSession(this.epoch,'inventory_restored');}
+    }else if(wasReadOnly&&state.inventoryReceived&&!state.trackAmbiguous){diag.addSession(this.epoch,'inventory_restored');}
     this.displayBlocked=state.inputBlocked||this.inventoryReleasePending;this.displayText=displayStatus(state);
   }
   pauseInput(value:boolean):void{if(this.closing){return;}this.inputPaused=value;if(value){this.releaseInputs();}}
@@ -1158,9 +1163,10 @@ class SessionClient {
     if(this.inputPending>=64){if(!absolute){this.cancel('input_queue_limit');}return false;}
     const pointer:PendingPointer|undefined=absolute?{event:events[0],arrivedAt:arrivedAt}:undefined;
     this.pendingPointer=pointer;
-    const run=this.epoch;const generation=this.inputGeneration;this.inputPending++;
+    const run=this.epoch;const generation=this.inputGeneration;const room=this.peerGeneration;this.inputPending++;
     this.chain=this.chain.then(async()=>{try{
       if(pointer&&this.pendingPointer===pointer){this.pendingPointer=undefined;}
+      if(this.macTarget&&room!==this.peerGeneration){return;}
       const batch=pointer?[pointer.event]:events;
       if(run!==this.epoch||generation!==this.inputGeneration||this.detailOwner!==0||!this.foreground||!(this.windowActive||this.subKeyboardActive)||this.watch||this.inputPaused||this.displayBlocked||!this.firstFrame||!this.controlOpen||this.closing){return;}
       this.inputQueueMs=Math.max(0,Date.now()-(pointer?.arrivedAt??arrivedAt));
@@ -1171,7 +1177,7 @@ class SessionClient {
       try{
         const command:Command=batch.length>1?{op:'peer_input_batch',events:batch}:{op:'peer_input',event:batch[0]};
         if(this.macTarget){
-          command.roomGeneration=this.peerGeneration;command.displayEpoch=this.displayEpoch;
+          command.roomGeneration=room;command.displayEpoch=this.displayEpoch;
           command.rejectedInventories=this.rejectedInventories;
         }
         p=await this.peerCommand(command);

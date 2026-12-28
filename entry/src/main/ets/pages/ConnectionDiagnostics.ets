@@ -1,6 +1,7 @@
 import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { connection } from '@kit.NetworkKit';
+import { MacInventorySummary } from './DisplayModel';
 
 interface DiagEvent {
   at: number;
@@ -28,7 +29,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-const BUILD_TAG: string = 'v1.2.11-macos-beta.6';
+const BUILD_TAG: string = 'v1.2.11-macos-beta.7';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
@@ -40,7 +41,7 @@ const SESSION_SOURCES: string[] = ['back_button', 'toolbar_disconnect', 'waiting
   'control_channel_closed', 'peer_failed', 'peer_poll_failure', 'join_transport_failure', 'remote_socket_closed',
   'video_failure', 'media_error', 'connecting', 'awaiting_frame', 'display_change', 'retry', 'rendered',
   'failure', 'surface', 'no_primary', 'screen_inventory_empty', 'screen_current_filtered', 'screen_type_missing',
-  'screen_current_not_in_inventory', 'screen_geometry_missing', 'screen_track_invalid', 'screen_inventory_limit',
+  'screen_current_not_in_inventory', 'screen_geometry_missing', 'screen_track_invalid', 'screen_track_ambiguous', 'screen_inventory_limit',
   'screen_id_invalid_or_duplicate', 'screen_name_utf8', 'screen_name_limit', 'screen_message_limit',
   'screen_invalid_wire', 'peer_metrics', 'video_stats', 'video_status', 'video_metrics', 'display_frame',
   'rtp_stats', 'none', 'user_exit', 'surface_destroy', 'auto_recover', 'manual_retry', 'remote_page_closed',
@@ -184,6 +185,27 @@ export class ConnectionDiagnostics {
     const group = event.startsWith('mask_') ? 'mask' : event.startsWith('inventory_') ? 'inventory' :
       event === 'stats_skipped' ? event + value : event === 'first_render' ? event : '';
     this.record(epoch, event, event.startsWith('inventory_') ? detail + ' message=7' : detail, group);
+  }
+
+  addInventory(epoch: number, info: MacInventorySummary, reason: string, blocked: boolean): void {
+    // Never stringify bridge objects. Counts cap at MAX_SCREENS + 1 (overflow).
+    const count = (n: number): number => Number.isInteger(n) && n >= 0 && n <= 33 ? n : -1;
+    const types: number[] = [];
+    if (Array.isArray(info.screenTypes)) {
+      for (let i = 0; i < Math.min(32, info.screenTypes.length); i++) {
+        const t = info.screenTypes[i];
+        types.push(Number.isInteger(t) && t >= 0 && t <= 255 ? t : -1);
+      }
+    }
+    const code = !reason ? 'none' : SESSION_SOURCES.includes(reason) && reason.startsWith('screen_') ? reason : 'unknown';
+    this.record(epoch, 'inventory_summary', ' message=7 reason=' + code + ' blocked=' + (blocked ? 1 : 0) +
+      ' screens=' + count(info.screenCount) + ' screen_types=[' + types.join(',') + ']' +
+      ' missing_f5=' + count(info.missingType) + ' missing_track=' + count(info.missingTrack) +
+      ' track_zero=' + count(info.trackZero) + ' other_tracks=' + count(info.otherTracks) +
+      ' missing_dimensions=' + count(info.missingDimensions) + ' missing_tiers=' + count(info.missingTiers) +
+      ' has_current=' + (info.hasCurrent === true ? 1 : 0) + ' current_matched=' + (info.currentMatched === true ? 1 : 0) +
+      ' current_on_zero=' + (info.currentOnZero === true ? 1 : 0) + ' malformed=' + (info.malformed === true ? 1 : 0),
+      'inventory_summary');
   }
 
   addContext(epoch: number, platform: string, role: string): void {

@@ -585,7 +585,7 @@ async fn open(c:RTCConfiguration,room_generation:u64,mac_target:bool,mac_watch:b
         loop {
             tokio::select! { _=stopped.changed()=>break, _=tick.tick()=>() }
             if !*held.borrow_and_update() || channel.ready_state()!=RTCDataChannelState::Open {continue}
-            if !observed.upgrade().is_some_and(|s|!s.disconnected.load(Ordering::Acquire)&&!s.advanced.lock().unwrap().input_blocked()){continue}
+            if !observed.upgrade().is_some_and(|s|!s.disconnected.load(Ordering::Acquire)&&!display_input_blocked(&s.advanced.lock().unwrap())){continue}
             tokio::select! {
                 biased;
                 _=stopped.changed()=>break,
@@ -657,7 +657,7 @@ async fn open(c:RTCConfiguration,room_generation:u64,mac_target:bool,mac_watch:b
      if mac_target&&!multi_video&&!data_only&&display.epoch()!=epoch{
       unsafe{s5_video_begin_epoch(display.epoch())}
      }
-     // Even a sub-poll inventory interruption revokes the current drag.
+     // Only a mapping interruption revokes the current drag.
      if mac_target&&display.input_blocked(){st.hold.stop();}
     }
     if multi_video {
@@ -754,6 +754,14 @@ async fn multi_command(p:&mut Peer,v:&Value)->Value{
 async fn receive(p:&mut Peer,e:&Value)->Result<(),&'static str>{match e["type"].as_str(){
  Some("answer")=>{if p.answered{return Ok(())}let s=e["sdp"].as_str().filter(|s|s.len()<=1048576).ok_or("invalid_answer")?;let answer=RTCSessionDescription::answer(s.into()).map_err(|_|"invalid_answer")?;if p.codec==2&&!p.files_only&&!p.catalog_only&&!p.lock_only&&!p.terminal_only&&crate::orientation::answer_accepts_hevc(s)==Some(false){return Err("remote_hevc_unsupported");}if p.multi_video{p.state.multi.lock().unwrap().accept_answer(s)?;}p.pc.set_remote_description(answer).await.map_err(|_|"remote_answer_failed")?;#[cfg(feature="rtp-diagnostics")] { *p.state.answer_diagnostics.lock().unwrap()=crate::rtp_diagnostics::answer_summary(s); }p.state.microphone.lock().unwrap().configure(s);p.answered=true;for c in p.early.drain(..){p.pc.add_ice_candidate(c).await.map_err(|_|"early_candidate_failed")?;}Ok(())},
  Some("candidate")=>{let c=serde_json::from_value::<RTCIceCandidateInit>(e["candidate"].clone()).map_err(|_|"invalid_candidate")?;if p.answered{p.pc.add_ice_candidate(c).await.map_err(|_|"remote_candidate_failed")?;}else{if p.early.len()>=256{return Err("early_candidate_limit")};p.early.push(c);}Ok(())},_=>Err("invalid_peer_event")}}
+fn display_input_blocked(display:&crate::advanced_controls::AdvancedControls)->bool{
+ if display.input_blocked(){return true}
+ if !display.needs_single_stream_frame(){return false}
+ // VideoProgress checks the live decoder and rechecks Surface revision and
+ // epoch after reading the presented frame. A stopped decoder retains counts.
+ let (mut rendered,mut need_idr)=(0,false);
+ !unsafe{s5_video_progress(display.epoch(),&mut rendered,&mut need_idr)} || rendered==0
+}
 async fn transmit_one(p:&mut Peer,event:&InputEvent,command:Option<&Value>)->Result<(),&'static str>{
  let c=&p.channels[0];if c.ready_state()!=RTCDataChannelState::Open{return Err("control_not_open")}
  let screen=if p.multi_video{p.state.multi.lock().unwrap().owner.as_ref().map(|o|o.screen as u64)}else{
@@ -761,7 +769,7 @@ async fn transmit_one(p:&mut Peer,event:&InputEvent,command:Option<&Value>)->Res
   // same lock as the input fence. Native release_all never needs a live list.
   let a=p.state.advanced.lock().unwrap();
   if let Some(cmd)=command{
-   if !a.input_current(cmd)||!crate::center::input_allowed(a.input_blocked(),event){
+   if !a.input_current(cmd)||!crate::center::input_allowed(display_input_blocked(&a),event){
     return Err("display_change_input_blocked")
    }
   }
@@ -798,7 +806,7 @@ async fn input(p:&mut Peer,e:&Value,command:&Value)->Result<(),&'static str>{
  if hold{
   let display=p.state.advanced.lock().unwrap();
   p.state.hold.sent(&p.input,!p.watch&&!p.ending&&!p.state.disconnected.load(Ordering::Acquire)
-   &&!display.input_blocked()&&display.input_current(command));
+   &&!display_input_blocked(&display)&&display.input_current(command));
  }
  Ok(())
 }

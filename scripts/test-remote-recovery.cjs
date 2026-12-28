@@ -91,7 +91,72 @@ const badList = (reason, count = 1) => ({ ...goodList(), inventoryReceived: fals
   rejectedInventories: count, lastInventoryRejection: reason });
 const videoState = () => JSON.stringify({ running: true, ready: true, generation: 73, error: 0 });
 
-test('Mac invalid inventories keep current renders visible without granting input or tripping the first-frame deadline', async () => {
+test('Mac loginwindow keeps mouse and keyboard on the current single stream without complete display controls', async () => {
+  const metrics = liveMetrics();
+  const { session, calls, diag } = setup(undefined, { videoStatus: videoState, videoMetrics: () => JSON.stringify(metrics) });
+  Object.assign(session, { peer: true, answered: true, cursorTargetOs: 'mac', peerGeneration: 8 });
+  const summary = { screenCount: 1, screenTypes: [0], missingType: 1, missingTrack: 1, missingDimensions: 1,
+    missingTiers: 1, hasCurrent: false, currentMatched: true, trackZero: 1, otherTracks: 0, currentOnZero: true };
+  const partial = { ...goodList(), basicInputOnly: true, inventoryReceived: false, switchCommandSupported: false,
+    inventorySummary: summary, lastInventoryRejection: 'screen_geometry_missing', rejectedInventories: 0 };
+  const keyboard = [{ action: 'key_press', key: 65 }, { action: 'key_release', key: 65 }];
+  const reports = [
+    { ...goodList(), inventoryReceived: false, inventoryGeneration: 0 },
+    { ...partial, lastInventoryRejection: 'screen_inventory_empty', inventorySummary: { ...summary,
+      screenCount: 0, screenTypes: [], hasCurrent: true, currentMatched: false, currentOnZero: false, trackZero: 0 } },
+    partial,
+    { ...partial, inventoryReceived: true, screens: [{ id: 0, screenType: 0, resolutions: [] }] },
+    { ...partial, lastInventoryRejection: 'screen_current_not_in_inventory' },
+  ];
+  for (const display of reports) {
+    session.displayState(display);
+    session.readVideo();
+    assert.equal(session.firstFrame, true);
+    assert.equal(session.displayBlocked, false);
+    assert.doesNotMatch(session.displayText, /输入已暂停|输入已停止/);
+    assert.ok(session.sendInput(mouse));
+    session.displayState(display);
+    assert.ok(session.sendInput(keyboard));
+    await session.chain;
+  }
+  assert.equal(calls.filter(c => c.op === 'peer_input').length, reports.length);
+  assert.equal(calls.filter(c => c.op === 'peer_input_batch').length, reports.length);
+  assert.equal(calls.some(c => c.op === 'peer_release_all'), false);
+  const text = diagnosticText(diag);
+  assert.match(text, /message=7 reason=screen_geometry_missing blocked=0 screens=1 screen_types=\[0\] missing_f5=1 missing_track=1/);
+  assert.match(text, /missing_dimensions=1 missing_tiers=1 has_current=0 current_matched=1/);
+  for (const flag of ['watch', 'filesOnly', 'inputPaused']) {
+    session[flag] = true;
+    assert.equal(session.sendInput(keyboard), false);
+    session[flag] = false;
+  }
+  for (const changes of [{ generation: 72 }, { renderedEpoch: 1 }, { rendered: 0 }, { height: 0 }]) {
+    Object.assign(metrics, liveMetrics(), changes);
+    session.readVideo();
+    assert.equal(session.sendInput(keyboard), false);
+  }
+});
+
+test('Mac basic input cannot authorize display commands or move queued events into another room', async () => {
+  const { session, calls } = setup(undefined, { videoStatus: videoState, videoMetrics: () => JSON.stringify(liveMetrics()) });
+  const partial = { ...goodList(), basicInputOnly: true, switchCommandSupported: false,
+    screens: [{ id: 0, screenType: 0, primary: true, resolutions: [] }] };
+  Object.assign(session, { peer: true, answered: true, cursorTargetOs: 'mac', peerGeneration: 8,
+    latestDisplay: partial, controlEcho: true });
+  session.displayState(partial);
+  session.readVideo();
+  for (const action of ['switch_screen', 'set_display_mode', 'create_virtual_screen', 'delete_virtual_screen', 'super_screen']) {
+    const result = JSON.parse(await session.advancedCommand({ op: 'peer_advanced', event: { action, id: 0, confirmed: true } }));
+    assert.ok(result.error, action);
+  }
+  assert.equal(calls.some(c => c.op === 'peer_advanced'), false);
+  assert.ok(session.sendInput(mouse));
+  session.peerGeneration++;
+  await session.chain;
+  assert.equal(calls.some(c => c.op === 'peer_input'), false);
+});
+
+test('Mac unsafe mappings keep current renders visible without granting input or tripping the first-frame deadline', async () => {
   const metrics = liveMetrics();
   let display;
   const ctx = setup(c => {
@@ -103,8 +168,10 @@ test('Mac invalid inventories keep current renders visible without granting inpu
   session.recordContext();
   page.recordMask();
   let count = 0;
-  for (const reason of ['screen_inventory_empty', 'screen_type_missing', 'screen_current_filtered', 'screen_geometry_missing']) {
+  for (const reason of ['screen_invalid_wire', 'screen_track_invalid', 'screen_current_filtered', 'screen_track_ambiguous']) {
     display = badList(reason, ++count);
+    if (reason === 'screen_current_filtered') display.inventorySummary = { screenCount: 1, screenTypes: [99], missingType: 0 };
+    if (reason === 'screen_track_ambiguous') Object.assign(display, { inventoryReceived: true, inventoryReadOnly: false, trackAmbiguous: true });
     advanceTime(1100);
     session.pollTick(session.generation);
     await session.chain;
@@ -133,9 +200,29 @@ test('Mac invalid inventories keep current renders visible without granting inpu
   assert.match(text, /mask_on reason=awaiting_frame/);
   assert.match(text, /mask_off reason=rendered/);
   assert.match(text, /inventory_restored/);
+  assert.match(text, /reason=screen_current_filtered blocked=1 screens=1 screen_types=\[99\]/);
   assert.equal(text.match(/first_render/g).length, 1);
   assert.equal(ctx.calls.some(c => c.op === 'session_cancel'), false);
   assert.equal(ctx.calls.filter(c => c.op === 'peer_release_all').length, 4);
+});
+
+test('Windows and Harmony keep the ordinary frame and permission checks independent of Mac inventory', async () => {
+  for (const harmony of [false, true]) {
+    const { session, calls } = setup(undefined, { videoStatus: videoState, videoMetrics: () => JSON.stringify(liveMetrics()) });
+    Object.assign(session, { peer: true, cursorTargetOs: 'win', harmonyTargetKey: harmony ? key : '' });
+    assert.equal(session.harmonyDesktop, harmony);
+    const state = { ...goodList(), inventoryReceived: false };
+    session.displayState(state);
+    session.readVideo();
+    assert.ok(session.sendInput(mouse));
+    await session.chain;
+    const command = calls.find(c => c.op === 'peer_input');
+    assert.equal(command.rejectedInventories, undefined);
+    assert.equal(command.displayEpoch, undefined);
+    session.displayState({ ...state, inputBlocked: true });
+    session.readVideo();
+    assert.equal(session.sendInput(mouse), false);
+  }
 });
 
 test('read-only video expires on silence, never revives stale decoder frames, and resumes after a fresh render', async () => {
@@ -396,6 +483,18 @@ test('exit sources survive real cancellation and each page action is wired separ
   }
 });
 
+test('Mac inventory diagnostics bound screen data, deduplicate samples and cap changing reports', () => {
+  const { diag } = setup();
+  const info = { screenCount: 33, screenTypes: new Array(4096).fill(99), malformed: true };
+  const before = diag.count();
+  for (let i = 0; i < 500; i++) diag.addInventory(1, info, 'screen_inventory_limit', true);
+  assert.equal(diag.count(), before + 1);
+  assert.match(diagnosticText(diag), /screen_types=\[99(?:,99){31}\]/);
+  for (let i = 0; i < 500; i++) diag.addInventory(1, info, 'screen_inventory_limit', i % 2 === 0);
+  assert.ok(diag.count() <= 80);
+  assert.ok(diagnosticText(diag).length <= 16 * 1024);
+});
+
 test('session diagnostics allow only fixed labels and numbers even for hostile input', () => {
   const { session, diag } = setup();
   const addresses = [[10,2,3,4],['010',0,0,1],[172,'016',5,7],[100,64,0,1],[192,168,2,9],[169,254,3,4]]
@@ -404,6 +503,8 @@ test('session diagnostics allow only fixed labels and numbers even for hostile i
   diag.addSession(1, 'cancel', secret);
   diag.addSession(1, secret, secret);
   diag.addSession(1, 'inventory_rejected', secret);
+  diag.addInventory(1, { screenCount: secret, screenTypes: [secret, {}, 9999999, 99, 2], missingType: secret,
+    missingTrack: secret, name: secret, current: secret, trackZero: secret, otherTracks: secret }, secret, false);
   diag.addContext(1, secret, secret);
   diag.addDecoder(1, -7, -8, 10, 9);
   diag.addDecoder(1, secret, secret, secret, secret, secret);
@@ -419,8 +520,9 @@ test('session diagnostics allow only fixed labels and numbers even for hostile i
     assert.ok(diagnosticText(diag).includes('target_platform=' + target + ' role=' + role));
   }
   const report = diag.render(secret, secret, secret);
-  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.6/);
+  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.7/);
   assert.match(report, /decoder_error code=-7 system=-8 decoded=10 rendered=9/);
+  assert.match(report, /message=7 reason=unknown blocked=0 screens=-1 screen_types=\[-1,-1,-1,99,2\]/);
   assert.doesNotMatch(report, /hidden|token=|password=|example\.net|a{64}|private/);
   for (const ip of addresses) assert.ok(!report.includes(ip));
 });

@@ -12,9 +12,15 @@ export interface PrivacyState {supported:boolean;reportedMode?:string;actualStat
 export interface DisplayReportError {revision?:number;action:number|null;errorCode:number|null;typeValue:number|null;}
 export interface CaptureConfigResponse {requestSeq:number|null;configFlag:number|null;errorCode:number|null;}
 export interface SuperScreenState {state:string;enter?:boolean|null;seq?:number|null;errorCode?:number|null;error?:string|null;}
+export interface MacInventorySummary {
+  screenCount:number; screenTypes:number[]; missingType:number; missingTrack:number;
+  missingDimensions:number; missingTiers:number; hasCurrent:boolean; currentMatched:boolean;
+  trackZero:number; otherTracks:number; currentOnZero:boolean; malformed:boolean;
+}
 export interface DisplayState {
   screens:ScreenRow[];inventoryReceived:boolean;inventoryGeneration:number;
   inventoryReadOnly?:boolean;rejectedInventories?:number;lastInventoryRejection?:string|null;
+  basicInputOnly?:boolean;trackAmbiguous?:boolean;inventorySummary?:MacInventorySummary|null;
   currentReported?:number|null;captureReported?:number|null;selectedScreen?:number|null;requestedScreen?:number|null;
   switchCommandSupported:boolean;switchCommandSent:boolean;remoteSwitchConfirmed?:boolean|null;
   changeKind?:string|null;displayEpoch:number;displayPending:boolean;inputBlocked:boolean;
@@ -119,12 +125,13 @@ export function displayErrorText(code:string):string {
   return '设置未完成：'+code;
 }
 export function inventoryReadOnly(state:DisplayState|undefined):boolean {
-  return !!state&&state.inventoryReadOnly===true&&!state.inventoryReceived&&state.inputBlocked&&
+  return !!state&&((state.inventoryReadOnly===true&&!state.inventoryReceived)||state.trackAmbiguous===true)&&state.inputBlocked&&
     !state.displayPending&&!state.displayError&&!superScreenPending(state)&&
     (state.changeKind!=='switch'||(state.remoteSwitchConfirmed===true&&state.videoFrameObserved));
 }
 export function displayStatus(state:DisplayState|undefined):string {
-  if(inventoryReadOnly(state)){return 'Mac 显示器信息暂不完整，输入已暂停。信息恢复后可继续操作。';}
+  if(inventoryReadOnly(state)){return '正在确认 Mac 当前画面对应的显示器，输入已暂停。';}
+  if(state?.basicInputOnly){return 'Mac 显示器信息不完整，部分显示设置暂不可用。';}
   if(!state||!state.inventoryReceived){return '等待电脑报告显示器信息';}
   if(state.displayError){if(state.changeKind==='stream_scale'&&state.streamFrameReceived){return '已收到新画面，但方向、比例或请求确认不符；输入暂已暂停。';}return displayErrorText(state.displayError);}
   if(state.screenFallback){return state.inputBlocked||state.displayPending||!state.videoFrameObserved?'正在回退到主屏幕，等待电脑确认并送显新画面。':'切换显示器未成功，已回退到主屏幕，可重新选择目标显示器。';}

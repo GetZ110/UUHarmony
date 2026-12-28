@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use crate::signal_ws_error::classify_error;
+use crate::signal_ws_error::classify_error_with_alert;
 use zeroize::Zeroize;
 
 const MAX_FRAME_BYTES: usize = 1048576;
@@ -41,6 +41,8 @@ struct Status {
     http: u16,
     code: i32,
     detail: &'static str,
+    alert: &'static str,
+    dir: &'static str,
 }
 
 impl Status {
@@ -50,6 +52,8 @@ impl Status {
             http: 0,
             code: 0,
             detail: "",
+            alert: "",
+            dir: "",
         }
     }
 
@@ -119,12 +123,21 @@ fn stop_handle(h: Handle) {
     let _ = h.out.send(Out::Close);
 }
 
-fn set_error(status: &Arc<Mutex<Status>>, http: u16, code: i32, detail: &'static str) {
+fn set_error(
+    status: &Arc<Mutex<Status>>,
+    http: u16,
+    code: i32,
+    detail: &'static str,
+    alert: &'static str,
+    dir: &'static str,
+) {
     let mut s = lock(status);
     s.state = 2;
     s.http = http;
     s.code = code;
     s.detail = detail;
+    s.alert = alert;
+    s.dir = dir;
 }
 
 fn push_inbox(inbox: &Arc<Mutex<VecDeque<In>>>, item: In) -> bool {
@@ -140,9 +153,10 @@ fn set_send_error(
     status: &Arc<Mutex<Status>>,
     error: &tokio_tungstenite::tungstenite::Error,
     secure: bool,
+    dir: &'static str,
 ) {
-    let (http, detail) = classify_error(error, secure);
-    set_error(status, http, 0, if detail == "io" { "send_failed" } else { detail });
+    let (http, detail, alert) = classify_error_with_alert(error, secure);
+    set_error(status, http, 0, if detail == "io" { "send_failed" } else { detail }, alert, dir);
 }
 
 pub fn open(handle: u32, url: &str, token: &str) {
@@ -163,7 +177,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
     let cancel = Arc::new(tokio::sync::Notify::new());
 
     if !valid_open_args(url, token) {
-        set_error(&status, 0, -1, "invalid");
+        set_error(&status, 0, -1, "invalid", "", "connect");
         lock(registry()).active.insert(
             handle,
             Handle {
@@ -198,7 +212,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
             Ok(r) => r,
             Err(_) => {
                 token.zeroize();
-                set_error(&status, 0, -1, "io");
+                set_error(&status, 0, -1, "io", "", "connect");
                 return;
             }
         };
@@ -207,7 +221,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
                 Ok(r) => r,
                 Err(_) => {
                     token.zeroize();
-                    set_error(&status, 0, -1, "url");
+                    set_error(&status, 0, -1, "url", "", "connect");
                     return;
                 }
             };
@@ -219,7 +233,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
                 }
                 Err(_) => {
                     token.zeroize();
-                    set_error(&status, 0, -1, "invalid");
+                    set_error(&status, 0, -1, "invalid", "", "connect");
                     return;
                 }
             }
@@ -245,12 +259,12 @@ pub fn open(handle: u32, url: &str, token: &str) {
 
             let socket = match connect_result {
                 Err(_) => {
-                    set_error(&status, 0, 0, "timeout");
+                    set_error(&status, 0, 0, "timeout", "", "connect");
                     return;
                 }
                 Ok(Err(e)) => {
-                    let (http, detail) = classify_error(&e, secure);
-                    set_error(&status, http, 0, detail);
+                    let (http, detail, alert) = classify_error_with_alert(&e, secure);
+                    set_error(&status, http, 0, detail, alert, "connect");
                     return;
                 }
                 Ok(Ok((socket, _resp))) => socket,
@@ -262,6 +276,8 @@ pub fn open(handle: u32, url: &str, token: &str) {
                 s.http = 101;
                 s.code = 0;
                 s.detail = "";
+                s.alert = "";
+                s.dir = "";
             }
 
             let (mut sink, mut stream) = socket.split();
@@ -271,14 +287,14 @@ pub fn open(handle: u32, url: &str, token: &str) {
                         match incoming {
                             Some(Ok(Message::Text(t))) => {
                                 if t.len() > MAX_FRAME_BYTES || !push_inbox(&inbox, In::Text(t)) {
-                                    set_error(&status, 0, 0, "limit");
+                                    set_error(&status, 0, 0, "limit", "", "recv");
                                     let _ = push_inbox(&inbox, In::Error);
                                     break;
                                 }
                             }
                             Some(Ok(Message::Binary(b))) => {
                                 if b.len() > MAX_FRAME_BYTES || !push_inbox(&inbox, In::Binary(b)) {
-                                    set_error(&status, 0, 0, "limit");
+                                    set_error(&status, 0, 0, "limit", "", "recv");
                                     let _ = push_inbox(&inbox, In::Error);
                                     break;
                                 }
@@ -286,12 +302,12 @@ pub fn open(handle: u32, url: &str, token: &str) {
                             Some(Ok(Message::Ping(p))) => {
                                 match tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Pong(p))).await {
                                     Err(_) => {
-                                        set_error(&status, 0, 0, "send_timeout");
+                                        set_error(&status, 0, 0, "send_timeout", "", "pong");
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
                                     Ok(Err(e)) => {
-                                        set_send_error(&status, &e, secure);
+                                        set_send_error(&status, &e, secure, "pong");
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
@@ -304,13 +320,14 @@ pub fn open(handle: u32, url: &str, token: &str) {
                                 if s.state == 1 {
                                     s.state = 3;
                                     s.detail = "closed";
+                                    s.dir = "recv";
                                 }
                                 break;
                             }
                             Some(Ok(_)) => {}
                             Some(Err(e)) => {
-                                let (http, detail) = classify_error(&e, secure);
-                                set_error(&status, http, 0, detail);
+                                let (http, detail, alert) = classify_error_with_alert(&e, secure);
+                                set_error(&status, http, 0, detail, alert, "recv");
                                 let _ = push_inbox(&inbox, In::Error);
                                 break;
                             }
@@ -321,12 +338,12 @@ pub fn open(handle: u32, url: &str, token: &str) {
                             Some(Out::Text(t)) => {
                                 match tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Text(t))).await {
                                     Err(_) => {
-                                        set_error(&status, 0, 0, "send_timeout");
+                                        set_error(&status, 0, 0, "send_timeout", "", "send");
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
                                     Ok(Err(e)) => {
-                                        set_send_error(&status, &e, secure);
+                                        set_send_error(&status, &e, secure, "send");
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
@@ -336,12 +353,12 @@ pub fn open(handle: u32, url: &str, token: &str) {
                             Some(Out::Binary(b)) => {
                                 match tokio::time::timeout(SEND_TIMEOUT, sink.send(Message::Binary(b))).await {
                                     Err(_) => {
-                                        set_error(&status, 0, 0, "send_timeout");
+                                        set_error(&status, 0, 0, "send_timeout", "", "send");
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
                                     Ok(Err(e)) => {
-                                        set_send_error(&status, &e, secure);
+                                        set_send_error(&status, &e, secure, "send");
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
@@ -400,7 +417,7 @@ pub fn send(handle: u32, kind: &str, data: &str) -> bool {
 pub fn poll(handle: u32) -> Value {
     let reg = lock(registry());
     let Some(h) = reg.active.get(&handle) else {
-        return json!({"status": "none", "http": 0, "code": 0, "detail": "", "frames": []});
+        return json!({"status": "none", "http": 0, "code": 0, "detail": "", "alert": "", "dir": "", "frames": []});
     };
     let mut frames: Vec<Value> = Vec::new();
     {
@@ -415,11 +432,11 @@ pub fn poll(handle: u32) -> Value {
         }
     }
     // Read status after draining: an error frame is queued after its detail is set.
-    let (state, http, code, detail) = {
+    let (state, http, code, detail, alert, dir) = {
         let s = lock(&h.status);
-        (s.name(), s.http, s.code, s.detail)
+        (s.name(), s.http, s.code, s.detail, s.alert, s.dir)
     };
-    json!({"status": state, "http": http, "code": code, "detail": detail, "frames": frames})
+    json!({"status": state, "http": http, "code": code, "detail": detail, "alert": alert, "dir": dir, "frames": frames})
 }
 
 pub fn close(handle: u32) {

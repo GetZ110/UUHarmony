@@ -288,6 +288,67 @@ test('read-only video expires on silence, never revives stale decoder frames, an
   await session.chain;
 });
 
+test('static read-only login frame (>500ms) keeps mask off and avoids timeouts while preserving input gate', async () => {
+  const metrics = { ...liveMetrics(), nowMs: 5000, lastFrameMs: 3000 };
+  let released = false;
+  let display = badList('screen_inventory_empty');
+  const { session, page, diag, advanceTime } = setup(
+    c => c.op === 'peer_metrics' ? sampleNetwork(display) : undefined,
+    {
+      pcHost: { supported: true },
+      videoStatus: () => JSON.stringify({ ready: true, running: true, released, generation: metrics.generation }),
+      videoMetrics: () => JSON.stringify(metrics),
+      center: { sample() {} },
+    },
+  );
+  Object.assign(session, {
+    peer: true, answered: true, busy: true, cursorTargetOs: 'mac',
+    controlOpen: true, controlOpenedAt: 10000, answerAt: 10000,
+    roomCodec: 2, videoCodecPreference: 0, legacyEverFrame: false, firstFrame: false,
+  });
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.firstFrame, false, 'static read-only frame must not authorize input');
+  assert.equal(session.readOnlyFrameRendered, true);
+  assert.equal(session.sendInput(mouse), false);
+  page.hasFrame = session.firstFrame;
+  page.centerView.display = display;
+  assert.equal(page.waitingMask(), false, 'static read-only frame must not flash waiting mask');
+  page.recordMask();
+  assert.match(diagnosticText(diag), /mask_off reason=rendered/);
+  advanceTime(6000);
+  assert.equal(session.hevcFallbackTimedOut(), false);
+  advanceTime(16000);
+  assert.equal(session.initialFrameTimedOut(), false);
+  // Real displayEpoch change invalidates the static rendered frame.
+  display = { ...display, displayEpoch: 3 };
+  advanceTime(250);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.readOnlyFrameRendered, false);
+  assert.equal(page.waitingMask(), true);
+  // Recovering inventory with a still-stale frame must keep input blocked until a fresh frame arrives.
+  display = { ...goodList(), displayEpoch: 3, rejectedInventories: 1 };
+  metrics.videoEpoch = 3;
+  metrics.renderedEpoch = 3;
+  advanceTime(250);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.readOnlyFrameRendered, false);
+  assert.equal(session.firstFrame, false);
+  assert.equal(session.sendInput(mouse), false);
+  // Re-enter read-only static frame, then verify genuine native release drops visibility.
+  display = { ...badList('screen_inventory_empty'), displayEpoch: 3, rejectedInventories: 2 };
+  advanceTime(1100);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.readOnlyFrameRendered, true);
+  released = true;
+  session.readVideo();
+  assert.equal(session.readOnlyFrameRendered, false);
+  assert.equal(page.waitingMask(), true);
+});
+
 test('a rejected and already restored list invalidates queued input and retries incomplete releases',async()=>{
   let releases=0;
   const {session,advanceTime,calls}=setup(c=>{
@@ -580,7 +641,7 @@ test('session diagnostics allow only fixed labels and numbers even for hostile i
     assert.ok(diagnosticText(diag).includes('target_platform=' + target + ' role=' + role));
   }
   const report = diag.render(secret, secret, secret);
-  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.9/);
+  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.9-m1m2/);
   assert.match(report, /decoder_error code=-7 system=-8 decoded=10 rendered=9/);
   assert.match(report, /message=7 reason=unknown blocked=0 screens=-1 screen_types=\[-1,-1,-1,99,2\]/);
   assert.doesNotMatch(report, /hidden|token=|password=|example\.net|a{64}|private/);
@@ -2607,8 +2668,37 @@ test('short and stable Rust sessions record sanitized TLS failures and always re
     assert.equal(ctx.opens().length, 1);
   }
   const { diag } = setup();
-  diag.addSocket(2, 'fallback_failure', 'after_engineio', 0, 0, 'tls_alert token=hidden');
-  assert.doesNotMatch(diagnosticText(diag), /token=|hidden/);
+  diag.addSocket(2, 'fallback_failure', 'after_engineio', 0, 0, 'tls_alert token=hidden', 'secret_alert', 'secret_dir');
+  assert.doesNotMatch(diagnosticText(diag), /token=|hidden|secret_alert|secret_dir/);
+});
+
+test('M2 diagnostics record allowlisted TLS alert, direction, signal meta, and ICE/DTLS transport fields', async () => {
+  const signalWs = fs.readFileSync(path.join(__dirname, '../rust/src/signal_ws.rs'), 'utf8');
+  for (const dir of ['"connect"', '"recv"', '"send"', '"pong"']) {
+    assert.ok(signalWs.includes(dir), 'signal_ws.rs missing direction ' + dir);
+  }
+  assert.match(signalWs, /"alert": alert, "dir": dir/);
+
+  const ctx = signalingHarness();
+  await ctx.session.apply({
+    signal: { state: 'engine_wait', message: 'waiting', signalingCandidates: 3, wsConnectTimeoutMs: 12000 },
+    actions: [],
+  }, ctx.session.epoch);
+  await ctx.connect();
+  ctx.sockets[0].handlers.error({ code: 200, data: 400 });
+  await ctx.confirm();
+  await ctx.poll({ status: 'error', detail: 'tls_alert', alert: 'handshake_failure', dir: 'recv', frames: [{ type: 'error' }] });
+  await ctx.session.cleanupTask;
+  ctx.diag.addTransport(ctx.session.epoch, true, true, 5, 2, 'connected', 'connected', 'connected', 1, true);
+  ctx.diag.addTransport(ctx.session.epoch + 1, true, false, 0, 0, 'token=bad', 'evil', 'bad', 999, false);
+  ctx.diag.addSignalMeta(ctx.session.epoch + 1, 999, -5);
+  const text = diagnosticText(ctx.diag);
+  assert.match(text, /signal_meta candidates=3 wsTimeoutMs=12000/);
+  assert.match(text, /signal_meta candidates=-1 wsTimeoutMs=-1/);
+  assert.match(text, /fallback_failure phase=after_engineio sdk=0 http=0 detail=tls_alert dir=recv alert=handshake_failure/);
+  assert.match(text, /CONTROL=open echo=1 RTP=received AU=received ICE=connected DTLS=connected PC=connected tracks=1 videoReq=1/);
+  assert.match(text, /CONTROL=open echo=0 RTP=waiting AU=waiting ICE=unknown DTLS=unknown PC=unknown tracks=-1 videoReq=0/);
+  assert.doesNotMatch(text, /token=bad|evil/);
 });
 
 test('a missing Rust handle or failed fallback ends the attempt without an in-room retry loop', async () => {

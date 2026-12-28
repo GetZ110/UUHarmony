@@ -2072,14 +2072,14 @@ struct RemoteDesktop {
       !(session.primaryScreenId<0&&detached.hasPane()&&!this.screenBusy);
   }
   private waitingMask():boolean {
-    return !this.switchingDisplay()&&(!this.hasFrame||this.retrying||this.directLockFlow||
+    return !this.switchingDisplay()&&((!this.hasFrame&&!session.readOnlyFrameRendered)||this.retrying||this.directLockFlow||
       session.multiMode&&session.primaryScreenId<0);
   }
   private recordMask():void {
     const on=this.waitingMask();
     const reason=this.switchingDisplay()?'display_change':this.retrying?'retry':this.directLockFlow?'lock_screen':
       this.failureText?'failure':session.rebindingSurface?'surface':session.multiMode&&session.primaryScreenId<0?'no_primary':
-      this.hasFrame?'rendered':session.displayBlocked?'display_change':session.controlOpen?'awaiting_frame':'connecting';
+      this.hasFrame||session.readOnlyFrameRendered?'rendered':session.displayBlocked?'display_change':session.controlOpen?'awaiting_frame':'connecting';
     diag.addSession(session.generation,on?'mask_on':'mask_off',reason);
   }
   private cancelExit():void {this.exitConfirming=false;this.syncInputGate();}

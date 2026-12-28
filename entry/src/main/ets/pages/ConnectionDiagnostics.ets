@@ -19,6 +19,8 @@ interface DiagEvent {
   phase: string;
   sdkCode: number;
   detail?: string;
+  alert?: string;
+  dir?: string;
 }
 
 export interface JoinRequestProfile {
@@ -29,7 +31,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-const BUILD_TAG: string = 'v1.2.11-macos-beta.9';
+const BUILD_TAG: string = 'v1.2.11-macos-beta.9-m1m2';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
@@ -52,9 +54,30 @@ const MAX_REPORT_CHARS: number = 16 * 1024;
 const REASONS: string[] = ['controller_version_too_low', 'empty_or_missing', 'unrecognized'];
 const WS_DETAILS: string[] = ['http', 'tls_alert', 'tls_record', 'tls_eof', 'tls_other', 'timeout', 'refused', 'reset', 'eof', 'io',
   'protocol', 'url', 'limit', 'invalid', 'send_failed', 'send_timeout', 'closed', 'none'];
+const WS_ALERTS: string[] = ['close_notify', 'unexpected_message', 'bad_record_mac', 'decryption_failed',
+  'record_overflow', 'decompression_failure', 'handshake_failure', 'bad_certificate', 'unsupported_certificate',
+  'certificate_revoked', 'certificate_expired', 'certificate_unknown', 'illegal_parameter', 'unknown_ca',
+  'access_denied', 'decode_error', 'decrypt_error', 'protocol_version', 'insufficient_security', 'internal_error',
+  'inappropriate_fallback', 'user_canceled', 'missing_extension', 'unsupported_extension', 'unrecognised_name',
+  'bad_certificate_status_response', 'unknown_psk_identity', 'certificate_required', 'no_application_protocol',
+  'other_alert'];
+const WS_DIRS: string[] = ['connect', 'recv', 'send', 'pong'];
+const PEER_STATES: string[] = ['new', 'checking', 'connected', 'completed', 'connecting', 'disconnected', 'failed', 'closed'];
 
 function safeWsDetail(value: string): string {
   return WS_DETAILS.indexOf(value) >= 0 ? value : '';
+}
+
+function safeWsAlert(value: string): string {
+  return WS_ALERTS.indexOf(value) >= 0 ? value : '';
+}
+
+function safeWsDir(value: string): string {
+  return WS_DIRS.indexOf(value) >= 0 ? value : '';
+}
+
+function safePeerState(value: string): string {
+  return PEER_STATES.indexOf(value) >= 0 ? value : 'unknown';
 }
 
 function classifyErrMessage(value: string | undefined): string {
@@ -220,11 +243,29 @@ export class ConnectionDiagnostics {
     this.record(epoch, 'session', ' target_platform=' + target + ' role=' + mode, 'context');
   }
 
-  addTransport(epoch: number, open: boolean, echo: boolean, packets: number, units: number): void {
+  addTransport(epoch: number, open: boolean, echo: boolean, packets: number, units: number,
+    iceState?: string, dtlsState?: string, connectionState?: string, tracks?: number,
+    videoRequested?: boolean): void {
     const control = open ? 'open' : 'closed';
     const rtp = packets > 0 ? 'received' : 'waiting';
+    let extra = '';
+    if (iceState !== undefined || dtlsState !== undefined || connectionState !== undefined ||
+      tracks !== undefined || videoRequested !== undefined) {
+      const trackCount = tracks !== undefined && Number.isInteger(tracks) && tracks >= 0 && tracks <= 64 ? tracks : -1;
+      extra = ' ICE=' + safePeerState(iceState || '') +
+        ' DTLS=' + safePeerState(dtlsState || '') +
+        ' PC=' + safePeerState(connectionState || '') +
+        ' tracks=' + trackCount +
+        ' videoReq=' + (videoRequested === true ? 1 : 0);
+    }
     this.record(epoch, 'transport', ' CONTROL=' + control + ' echo=' + (echo ? 1 : 0) +
-      ' RTP=' + rtp + ' AU=' + (units > 0 ? 'received' : 'waiting'), 'transport');
+      ' RTP=' + rtp + ' AU=' + (units > 0 ? 'received' : 'waiting') + extra, 'transport');
+  }
+
+  addSignalMeta(epoch: number, candidates: number, wsTimeoutMs: number): void {
+    const count = Number.isInteger(candidates) && candidates >= 0 && candidates <= 64 ? candidates : -1;
+    const timeout = Number.isInteger(wsTimeoutMs) && wsTimeoutMs >= 0 && wsTimeoutMs <= 60000 ? wsTimeoutMs : -1;
+    this.record(epoch, 'signal_meta', ' candidates=' + count + ' wsTimeoutMs=' + timeout, 'signal_meta');
   }
 
   addDecoder(epoch: number, error: number, system: number, decoded: number, rendered: number, stage: string = ''): void {
@@ -259,7 +300,7 @@ export class ConnectionDiagnostics {
   }
 
   addSocket(epoch: number, event: string, phase: string, sdkCode: number, httpStatus: number,
-    detail: string = ''): void {
+    detail: string = '', alert: string = '', dir: string = ''): void {
     this.push({
       at: Date.now(),
       tag: 'ws',
@@ -281,6 +322,8 @@ export class ConnectionDiagnostics {
         phase === 'after_engineio' ? phase : 'unknown',
       sdkCode: Number.isInteger(sdkCode) && sdkCode >= -2147483648 && sdkCode <= 2147483647 ? sdkCode : 0,
       detail: safeWsDetail(detail),
+      alert: safeWsAlert(alert),
+      dir: safeWsDir(dir),
     });
   }
 
@@ -382,8 +425,10 @@ export class ConnectionDiagnostics {
           ' msg=' + (e.detail === undefined ? 'none' : e.detail));
       } else {
         const detailSuffix: string = e.detail !== undefined && e.detail.length > 0 ? ' detail=' + e.detail : '';
+        const dirSuffix: string = e.dir !== undefined && e.dir.length > 0 ? ' dir=' + e.dir : '';
+        const alertSuffix: string = e.alert !== undefined && e.alert.length > 0 ? ' alert=' + e.alert : '';
         lines.push('[' + at + '] ws epoch=' + e.epoch + ' event=' + e.event +
-          ' phase=' + e.phase + ' sdk=' + e.sdkCode + ' http=' + e.httpStatus + detailSuffix);
+          ' phase=' + e.phase + ' sdk=' + e.sdkCode + ' http=' + e.httpStatus + detailSuffix + dirSuffix + alertSuffix);
       }
     }
     let text: string = lines.join('\n');

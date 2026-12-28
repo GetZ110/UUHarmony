@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 #[derive(Default)]
 pub struct SignalCore {
  capture_type:u32,multi_video:bool,shape:Option<crate::wire::Shape>,state:String,message:String,app:String,ice:String,proposed:String,remote:String,local:String,device:String,
- now:u64,began:u64,stage_at:u64,ping_at:u64,ping_window:u64,timeout:u64,
+ now:u64,began:u64,stage_at:u64,ping_at:u64,ping_window:u64,timeout:u64,signaling_candidates:usize,
  offer_delay:u64,ack_at:u64,offer_elapsed:u64,pending_peer:Option<Value>,
  text_frames:u64,binary_headers:u64,unknown_frames:u64,events:u64,unknown_events:u64,unknown_soac:u64,
  binary:Option<Binary>,early:VecDeque<Value>,
@@ -21,7 +21,7 @@ fn options_for(device:&str,capture:u32,multi:bool)->Vec<u8>{let mut shape=crate:
 fn attachment(device:&str,capture:u32,multi:bool)->Vec<u8>{let mut b=vec![4];b.extend(options_for(device,capture,multi));b}
 fn text(s:String)->Value{json!({"kind":"text","text":s})}
 impl SignalCore {
- fn view(&self)->Value{json!({"state":self.state,"message":self.message,"engineOpen":self.opened,"socketConnected":self.connected,"controlAck":self.ack,"appControlIdMatches":self.app_match,"serverIceReassigned":self.ice_changed,"remoteClientDiffersFromLocal":self.remote_differs,"pings":self.pings,"attachments":self.attachments,"answers":self.answers,"remoteCandidates":self.remote_candidates,"offers":self.offers,"localCandidates":self.local_candidates,"ignoredRoutesOrAcks":self.ignored,"offerDelayMs":self.offer_delay,"offerElapsedMs":self.offer_elapsed,"textFrames":self.text_frames,"binaryHeaders":self.binary_headers,"unknownFrames":self.unknown_frames,"events":self.events,"unknownEvents":self.unknown_events,"unknownSoac":self.unknown_soac})}
+ fn view(&self)->Value{json!({"state":self.state,"message":self.message,"engineOpen":self.opened,"socketConnected":self.connected,"controlAck":self.ack,"appControlIdMatches":self.app_match,"serverIceReassigned":self.ice_changed,"remoteClientDiffersFromLocal":self.remote_differs,"pings":self.pings,"attachments":self.attachments,"answers":self.answers,"remoteCandidates":self.remote_candidates,"offers":self.offers,"localCandidates":self.local_candidates,"ignoredRoutesOrAcks":self.ignored,"offerDelayMs":self.offer_delay,"offerElapsedMs":self.offer_elapsed,"textFrames":self.text_frames,"binaryHeaders":self.binary_headers,"unknownFrames":self.unknown_frames,"events":self.events,"unknownEvents":self.unknown_events,"unknownSoac":self.unknown_soac,"signalingCandidates":self.signaling_candidates,"wsConnectTimeoutMs":self.timeout})}
  fn reply(&self,actions:Vec<Value>)->Value{json!({"signal":self.view(),"actions":actions})}
  fn wipe(&mut self){for s in [&mut self.app,&mut self.ice,&mut self.proposed,&mut self.remote,&mut self.local,&mut self.device]{s.zeroize();}self.shape=None;self.binary=None;self.pending_peer=None;self.early.clear();}
  fn end(&mut self,state:&str,reason:&str)->Value{
@@ -43,6 +43,7 @@ impl SignalCore {
  pub fn start(&mut self,room:Value,client:&str,device:&str,now_ms:u64)->Value{
   self.wipe();*self=Self::default();self.now=now_ms;self.began=now_ms;self.stage_at=now_ms;self.ping_at=now_ms;
   let token=room["token"].as_str().unwrap_or("");let url=room["signaling_list"][0].as_str().unwrap_or("");
+  self.signaling_candidates=room["signaling_list"].as_array().map_or(0,|a|a.len().min(64));
   let allowed=url.starts_with("wss://")||url=="ws://127.0.0.1:18763";
   if !allowed||url.len()>4096||url.chars().any(char::is_control)||url.contains('@')||url.contains('?')||url.contains('#')||token.is_empty()||token.len()>8192||token.chars().any(char::is_control)||device.len()>1024{return self.fail("invalid_room_transport")}
   let (Ok(app),Ok(ice))=(random_id(true),random_id(false))else{return self.fail("secure_random_failed")};
@@ -321,4 +322,19 @@ impl Drop for SignalCore{fn drop(&mut self){self.wipe()}}
   let mut s=ready();assert_eq!(s.call(json!({"op":"signal_text","text":"6private-unused-payload"}))["signal"]["unknownFrames"],1);let r=s.call(json!({"op":"signal_text","text":"42[\"unknown-private-event\",{}]"}));assert_eq!(r["signal"]["unknownEvents"],1);assert!(!r.to_string().contains("private"));
  }
  #[test]fn invalid_placeholder_and_binary_bound_fail_closed(){let mut s=ready();s.call(json!({"op":"signal_text","text":"451-[\"soac\",{\"_placeholder\":true,\"num\":9}]"}));assert_eq!(s.call(json!({"op":"signal_binary","base64":"AA=="}))["signal"]["state"],"failed");let mut s=ready();assert_eq!(s.call(json!({"op":"signal_text","text":"459-[\"soac\",{}]"}))["signal"]["state"],"failed");}
+ #[test]fn signal_meta_reports_candidate_count_and_clamped_timeout_without_urls(){
+  for (list,timeout,want_count,want_timeout) in [
+   (json!(["ws://127.0.0.1:18763"]),json!(null),1,12000),
+   (json!(["wss://a.invalid","wss://b.invalid","wss://c.invalid"]),json!(5000),3,5000),
+   (json!(["wss://a.invalid","wss://b.invalid"]),json!(50),2,1000),
+   (json!(["wss://a.invalid"]),json!(99999),1,12000),
+  ]{
+   let mut s=SignalCore::default();
+   let r=s.start(json!({"client_type":3,"token":"secret-tok","signaling_list":list,"ws_connect_timeout_ms":timeout}),"local","device",0);
+   assert_eq!(r["signal"]["signalingCandidates"],want_count);
+   assert_eq!(r["signal"]["wsConnectTimeoutMs"],want_timeout);
+   assert!(!r["signal"].to_string().contains("secret-tok"));
+   assert!(!r["signal"].to_string().contains("a.invalid"));
+  }
+ }
 }

@@ -316,8 +316,10 @@ impl AdvancedControls{
    let reported_initial=blob(s,6).and_then(rect);
    let current_rect=blob(s,4);
    let current_size=current_rect.and_then(rect);
+   let current_empty_proto=current_rect.is_some_and(|b|b.is_empty()||
+    fields(b).is_ok_and(|fs|fs.iter().all(|f|matches!((f.number,&f.value),(1..=6,WireValue::Varint(0))))));
    // A cached initial size cannot validate a malformed current report.
-   if self.mac_target && current_size.is_none() && (current_rect.is_some() || reported_initial.is_none()){
+   if self.mac_target && current_size.is_none() && ((current_rect.is_some() && !current_empty_proto) || reported_initial.is_none()){
     return Err("screen_geometry_missing")
    }
    let initial=self.screens.iter().find(|s|s["id"]==id).and_then(|s|s.get("initial")).filter(|s|s.is_object()).cloned().or(reported_initial);let geometry=initial.clone().or_else(||current_size.clone()).ok_or("screen_geometry_missing")?;let track=num(s,12).unwrap_or(0)as i64;if !(-1..MAX_SCREENS as i64).contains(&track){return Err("screen_track_invalid")};
@@ -1267,6 +1269,41 @@ impl AdvancedControls{
    assert!(mac.published_resolution_tier(0,Some(1920),Some(1080),Some(1920),Some(1080)).is_err());
    assert!(mac.mac_display_request(&json!({"screenId":0,"resolutionType":4,"width":1920,"height":1080,"logicalWidth":1920,"logicalHeight":1080}),true).is_err());
   }
+ }
+ #[test]fn mac_empty_current_rect_falls_back_to_fresh_initial_rect_but_rejects_partial_current(){
+  let valid_init=rect_bytes(960,540,1920,1080);
+  // Empty bytes in field 4 with valid field 6 in same packet succeeds.
+  let mut empty_cur=vec![];
+  crate::wire::int(1,0,&mut empty_cur);
+  crate::wire::int(5,0,&mut empty_cur);
+  crate::wire::int(12,0,&mut empty_cur);
+  crate::wire::bytes(4,&[],&mut empty_cur);
+  crate::wire::bytes(6,&valid_init,&mut empty_cur);
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  observe_screens(&mut a,&[empty_cur],0);
+  assert!(!a.input_blocked()&&a.snapshot()["inventoryReceived"]==true);
+  // All-zero field 4 with valid field 6 in same packet succeeds.
+  let zero_rect=rect_bytes(0,0,0,0);
+  let mut zero_cur=vec![];
+  crate::wire::int(1,0,&mut zero_cur);
+  crate::wire::int(5,0,&mut zero_cur);
+  crate::wire::int(12,0,&mut zero_cur);
+  crate::wire::bytes(4,&zero_rect,&mut zero_cur);
+  crate::wire::bytes(6,&valid_init,&mut zero_cur);
+  let mut b=AdvancedControls::default();b.set_mac_target(true);
+  observe_screens(&mut b,&[zero_cur],0);
+  assert!(!b.input_blocked()&&b.snapshot()["inventoryReceived"]==true);
+  // Non-zero partial field 4 (malformed) is still rejected.
+  let mut bad_rect=vec![];crate::wire::int(5,1920,&mut bad_rect);crate::wire::int(6,0,&mut bad_rect);
+  let mut bad_cur=vec![];
+  crate::wire::int(1,0,&mut bad_cur);
+  crate::wire::int(5,0,&mut bad_cur);
+  crate::wire::int(12,0,&mut bad_cur);
+  crate::wire::bytes(4,&bad_rect,&mut bad_cur);
+  crate::wire::bytes(6,&valid_init,&mut bad_cur);
+  let mut c=AdvancedControls::default();c.set_mac_target(true);
+  observe_screens(&mut c,&[bad_cur],0);
+  assert_eq!(c.snapshot()["lastInventoryRejection"],"screen_geometry_missing");
  }
  #[test]fn mac_single_track_recovery_after_truncated_header_and_transport_restart(){
   let mut mac=AdvancedControls::default();mac.set_mac_target(true);

@@ -253,7 +253,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
                 }
                 res = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    tokio_tungstenite::connect_async_with_config(request, Some(ws_cfg), false),
+                    tokio_tungstenite::connect_async_with_config(request, Some(ws_cfg), true),
                 ) => res,
             };
 
@@ -401,6 +401,9 @@ pub fn send(handle: u32, kind: &str, data: &str) -> bool {
     let Some(h) = reg.active.get(&handle) else {
         return false;
     };
+    if lock(&h.status).state > 1 {
+        return false;
+    }
     let queued = if kind == "binary" {
         match B64.decode(data.as_bytes()) {
             Ok(b) if b.len() <= MAX_FRAME_BYTES => h.out.send(Out::Binary(b)),

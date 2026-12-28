@@ -39,7 +39,7 @@ interface PrivacyWallpaperCommand {op:string;roomGeneration?:number;deviceKey:st
 interface SocketOpen {status:number;message:string;}
 interface DisplayAction {action:string;dpiScale?:number;screenId?:number;id?:number;confirmed?:boolean;}
 interface Action { kind: string; url?: string; headers?: Record<string,string>; text?: string; base64?: string; cursorCaptureWire?:number; }
-interface Status { state: string; message: string; pings?: number; signalingCandidates?: number; wsConnectTimeoutMs?: number; }
+interface Status { state: string; message: string; pings?: number; signalingCandidates?: number; candidateIndex?: number; controlAck?: boolean; wsConnectTimeoutMs?: number; }
 interface Request { id:number;url:string;headers:Record<string,string>;body:string;timeoutMs:number;participantBinding?:string; }
 interface RoomLeaveResponse { code:number; }
 interface ReconnectLeave { account:string; target:string; generation:number; task:Promise<void>; }
@@ -682,11 +682,16 @@ class SessionClient {
   private readOnlyFrameVisible:boolean=false;
   private inventoryReleasePending:boolean=false;
   private inventoryNeedsFrame:boolean=false;
-  get readOnlyFrameRendered():boolean{return this.busy&&!this.closing&&this.readOnlyInventory&&this.readOnlyFrameVisible;}
+  private revokedReadOnlyEpoch:number=-1;
+  private signalingCandidates:number=0;
+  private signalingCandidateIndex:number=0;
+  private candidateSwitching:boolean=false;
+  private controlAckReceived:boolean=false;
+  get readOnlyFrameRendered():boolean{return this.busy&&!this.closing&&this.readOnlyFrameVisible;}
   private displayState(state:DisplayState):void {
     const wasReadOnly=this.readOnlyInventory;
     this.readOnlyInventory=this.macTarget&&!this.multi&&inventoryReadOnly(state);
-    if(!this.readOnlyInventory){this.readOnlyFrameVisible=false;}
+    if(!this.readOnlyInventory&&!this.inventoryNeedsFrame){this.readOnlyFrameVisible=false;}
     if(this.macTarget&&state.inventorySummary){
       const reason=state.trackAmbiguous?'screen_track_ambiguous':state.inventoryReceived?'':state.lastInventoryRejection||'unknown';
       diag.addInventory(this.epoch,state.inventorySummary,state.inventoryReason??reason,
@@ -697,8 +702,10 @@ class SessionClient {
       (this.readOnlyInventory||(state.rejectedInventories||0)>this.rejectedInventories);
     if(revoked){
       this.inventoryNeedsFrame=true;
+      this.revokedReadOnlyEpoch=state.displayEpoch;
       this.inventoryReleasePending=!this.watch&&!this.detailOwner;
     }
+    if(state.displayEpoch!==this.displayEpoch){this.revokedReadOnlyEpoch=-1;}
     if(!this.macTarget||this.watch||this.detailOwner){this.inventoryReleasePending=false;}
     if(this.macTarget&&(state.displayEpoch!==this.displayEpoch||this.inventoryNeedsFrame&&!this.readOnlyInventory)){
       this.firstFrame=false;
@@ -1033,7 +1040,7 @@ class SessionClient {
     if(v.error||v.failureStage){
       diag.addDecoder(this.epoch,v.error||0,v.systemCode||0,v.decoded||0,v.rendered||0,v.failureStage||'');
     }
-    if(v.error||v.released){this.firstFrame=false;this.readOnlyFrameVisible=false;return v;}
+    if(v.error||v.released){this.firstFrame=false;this.readOnlyFrameVisible=false;this.revokedReadOnlyEpoch=-1;return v;}
     let metrics:DecoderSample;
     try{
       metrics=JSON.parse(videoMetrics()) as DecoderSample;
@@ -1063,12 +1070,20 @@ class SessionClient {
     // Mac keyframe watchdog. A frozen pre-rejection frame cannot re-enable input.
     const live=rendered&&!!v.generation&&metrics.running&&metrics.lastFrameMs>0&&
       metrics.nowMs>=metrics.lastFrameMs&&metrics.nowMs-metrics.lastFrameMs<500;
-    if(live&&!this.readOnlyInventory){this.inventoryNeedsFrame=false;}
+    // If the exact same displayEpoch recovered from read-only inventory without an
+    // epoch bump, a previously rendered static frame on that epoch is already valid.
+    const sameRevokedEpoch=this.revokedReadOnlyEpoch>=0&&this.displayEpoch===this.revokedReadOnlyEpoch;
+    const sameEpochRecovered=!this.readOnlyInventory&&!this.displayBlocked&&rendered&&
+      this.inventoryNeedsFrame&&sameRevokedEpoch;
+    if((live&&!this.readOnlyInventory)||sameEpochRecovered){
+      this.inventoryNeedsFrame=false;
+      this.revokedReadOnlyEpoch=-1;
+    }
     // Keep firstFrame strict (live-only under readOnlyInventory) for input gating,
     // while retaining rendered visibility so static login frames neither flash the
-    // waiting mask nor trip initial/HEVC frame timeouts.
+    // waiting mask nor trip initial/HEVC frame timeouts on the same revoked epoch.
     this.firstFrame=this.readOnlyInventory?live:rendered&&!this.displayBlocked&&!this.inventoryNeedsFrame;
-    this.readOnlyFrameVisible=this.readOnlyInventory&&rendered;
+    this.readOnlyFrameVisible=rendered&&(this.readOnlyInventory||(this.macTarget&&!this.multi&&this.inventoryNeedsFrame&&sameRevokedEpoch));
     if(this.firstFrame){this.frameWidth=metrics.width||this.frameWidth;this.frameHeight=metrics.height||this.frameHeight;}
     if(this.firstFrame&&this.busy&&this.peer&&this.answered){
       this.legacyEverFrame=true;
@@ -1333,7 +1348,8 @@ class SessionClient {
     try{
       const assist=deviceKey==='assistance'&&this.assistancePending;
       this.rejectedInventories=0;this.readOnlyInventory=false;this.readOnlyFrameVisible=false;
-      this.inventoryReleasePending=false;this.inventoryNeedsFrame=false;
+      this.inventoryReleasePending=false;this.inventoryNeedsFrame=false;this.revokedReadOnlyEpoch=-1;
+      this.signalingCandidates=0;this.signalingCandidateIndex=0;this.candidateSwitching=false;this.controlAckReceived=false;
       this.pcSlot=this.surfaceOwner>0&&!this.dataOnly&&!this.detailOwner?client.activeSlot():-1;
       this.pcAccount=this.pcSlot>=0?client.view.wallpaperAccountKey||'':'';
       this.pcTarget=this.pcSlot>=0?deviceKey:'';
@@ -1523,8 +1539,11 @@ class SessionClient {
     if(run!==this.epoch){return;}
     if(r.signal){
       this.connectionPhase=r.signal.state;
+      if(r.signal.signalingCandidates!==undefined){this.signalingCandidates=r.signal.signalingCandidates;}
+      if(r.signal.candidateIndex!==undefined){this.signalingCandidateIndex=r.signal.candidateIndex;}
+      if(r.signal.controlAck===true){this.controlAckReceived=true;}
       if(r.signal.signalingCandidates!==undefined||r.signal.wsConnectTimeoutMs!==undefined){
-        diag.addSignalMeta(run,r.signal.signalingCandidates??-1,r.signal.wsConnectTimeoutMs??-1);
+        diag.addSignalMeta(run,r.signal.signalingCandidates??-1,r.signal.wsConnectTimeoutMs??-1,r.signal.candidateIndex);
       }
       const status=JSON.stringify(r.signal);
       if(status!==this.lastSignalJson){
@@ -1677,6 +1696,19 @@ class SessionClient {
         diag.addProbe('live','err',err.code,st,err.message||'');
       }
       if(pre&&st===400&&!this.wsFirstPacket){toRust();return;}
+      if(pre&&!this.wsFirstPacket&&this.canFailoverCandidate()){
+        fellBack=true;
+        try{ws.off('open');ws.off('message');ws.off('error');ws.off('close');}catch(_){}
+        try{ws.close().catch(()=>{});}catch(_){}
+        if(this.ws===ws){this.ws=undefined;}
+        void this.tryNextSignalCandidate(run).then((switched:boolean)=>{
+          if(!switched&&run===this.epoch&&!this.closing){
+            this.clearSignalCredentials();
+            this.cancel('websocket_transport_error');
+          }
+        });
+        return;
+      }
       this.clearSignalCredentials();
       if(run===this.epoch){this.cancel('websocket_transport_error');}
     });
@@ -1749,11 +1781,36 @@ class SessionClient {
       if((JSON.parse(raw) as WsOkReply).ok===false){failed();}
     }).catch(failed);}catch(_){failed();}
   }
+  private canFailoverCandidate():boolean{
+    return this.busy&&!this.closing&&!this.controlAckReceived&&!this.candidateSwitching&&
+      this.signalingCandidates>1&&this.signalingCandidateIndex+1<this.signalingCandidates;
+  }
+  private async tryNextSignalCandidate(run:number):Promise<boolean>{
+    if(run!==this.epoch||!this.canFailoverCandidate()){return false;}
+    this.candidateSwitching=true;
+    try{
+      this.stopRust('transport_change');
+      const next=await this.command({op:'signal_next_candidate'});
+      if(run!==this.epoch||this.closing){return true;}
+      const hasConnect=Array.isArray(next.actions)&&next.actions.some((a:Action)=>a.kind==='connect'&&!!a.url);
+      if(!hasConnect){return false;}
+      await this.apply(next,run);
+      return true;
+    }catch(_){return false;}
+    finally{if(run===this.epoch){this.candidateSwitching=false;}}
+  }
   private rustFailure(run:number,closed:boolean,detail:string,code:number=0,httpCode:number=0,alert:string='',dir:string=''):void{
     if(run!==this.epoch||!this.rustSig||this.closing){return;}
     diag.addSocket(run,closed?'fallback_closed':'fallback_failure',this.wsPhase(),closed?1000:code,httpCode,detail,alert,dir);
     const reason=closed?'remote_socket_closed':'websocket_transport_error';
     const source=detail==='reset'?'ws_reset':reason;
+    if(this.canFailoverCandidate()){
+      this.stopRust('transport_change');
+      void this.tryNextSignalCandidate(run).then((switched:boolean)=>{
+        if(!switched&&run===this.epoch&&!this.closing){this.cancel(reason,source);}
+      });
+      return;
+    }
     this.stopRust(source);this.cancel(reason,source);
   }
   private async rustTick(run:number):Promise<void>{
@@ -2032,7 +2089,7 @@ class SessionClient {
     try{
       if(!portMapping){try{audioStop();}catch(_){}}
       this.privacySwitchUntil=0;this.privacySwitchInventory=[];
-      this.watch=false;this.inputPaused=false;this.displayBlocked=false;this.readOnlyInventory=false;this.readOnlyFrameVisible=false;this.displayEpoch=0;this.displayText='';this.metricsAt=0;this.pendingViewerFps=0;center.reset();
+      this.watch=false;this.inputPaused=false;this.displayBlocked=false;this.readOnlyInventory=false;this.readOnlyFrameVisible=false;this.revokedReadOnlyEpoch=-1;this.signalingCandidates=0;this.signalingCandidateIndex=0;this.candidateSwitching=false;this.controlAckReceived=false;this.displayEpoch=0;this.displayText='';this.metricsAt=0;this.pendingViewerFps=0;center.reset();
       this.resetInputObservers();this.inputQueueMs=undefined;this.coalescedPointer=0;this.lastInputSendMs=0;this.lastInputSendAt=0;this.lastLinkRttMs=0;this.lastLinkRttAt=0;this.selected='';
       if(this.peer&&!portMapping){try{const released=await this.peerCommand({op:'peer_release_all',revokeClipboard:true});hilog.info(0x0303,'UUS5','input_release_before_signal=%{public}s',JSON.stringify(released));}catch(_){}}
       // Disconnect ends the session. Only an explicit user action changes the privacy preference.

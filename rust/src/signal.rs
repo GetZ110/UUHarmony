@@ -7,7 +7,7 @@ use zeroize::Zeroize;
 #[derive(Default)]
 pub struct SignalCore {
  capture_type:u32,multi_video:bool,shape:Option<crate::wire::Shape>,state:String,message:String,app:String,ice:String,proposed:String,remote:String,local:String,device:String,
- now:u64,began:u64,stage_at:u64,ping_at:u64,ping_window:u64,timeout:u64,signaling_candidates:usize,
+ now:u64,began:u64,stage_at:u64,ping_at:u64,ping_window:u64,timeout:u64,signaling_candidates:usize,candidate_index:usize,candidates:Vec<String>,room_token:String,
  offer_delay:u64,ack_at:u64,offer_elapsed:u64,pending_peer:Option<Value>,
  text_frames:u64,binary_headers:u64,unknown_frames:u64,events:u64,unknown_events:u64,unknown_soac:u64,
  binary:Option<Binary>,early:VecDeque<Value>,
@@ -21,9 +21,9 @@ fn options_for(device:&str,capture:u32,multi:bool)->Vec<u8>{let mut shape=crate:
 fn attachment(device:&str,capture:u32,multi:bool)->Vec<u8>{let mut b=vec![4];b.extend(options_for(device,capture,multi));b}
 fn text(s:String)->Value{json!({"kind":"text","text":s})}
 impl SignalCore {
- fn view(&self)->Value{json!({"state":self.state,"message":self.message,"engineOpen":self.opened,"socketConnected":self.connected,"controlAck":self.ack,"appControlIdMatches":self.app_match,"serverIceReassigned":self.ice_changed,"remoteClientDiffersFromLocal":self.remote_differs,"pings":self.pings,"attachments":self.attachments,"answers":self.answers,"remoteCandidates":self.remote_candidates,"offers":self.offers,"localCandidates":self.local_candidates,"ignoredRoutesOrAcks":self.ignored,"offerDelayMs":self.offer_delay,"offerElapsedMs":self.offer_elapsed,"textFrames":self.text_frames,"binaryHeaders":self.binary_headers,"unknownFrames":self.unknown_frames,"events":self.events,"unknownEvents":self.unknown_events,"unknownSoac":self.unknown_soac,"signalingCandidates":self.signaling_candidates,"wsConnectTimeoutMs":self.timeout})}
+ fn view(&self)->Value{json!({"state":self.state,"message":self.message,"engineOpen":self.opened,"socketConnected":self.connected,"controlAck":self.ack,"appControlIdMatches":self.app_match,"serverIceReassigned":self.ice_changed,"remoteClientDiffersFromLocal":self.remote_differs,"pings":self.pings,"attachments":self.attachments,"answers":self.answers,"remoteCandidates":self.remote_candidates,"offers":self.offers,"localCandidates":self.local_candidates,"ignoredRoutesOrAcks":self.ignored,"offerDelayMs":self.offer_delay,"offerElapsedMs":self.offer_elapsed,"textFrames":self.text_frames,"binaryHeaders":self.binary_headers,"unknownFrames":self.unknown_frames,"events":self.events,"unknownEvents":self.unknown_events,"unknownSoac":self.unknown_soac,"signalingCandidates":self.signaling_candidates,"candidateIndex":self.candidate_index,"wsConnectTimeoutMs":self.timeout})}
  fn reply(&self,actions:Vec<Value>)->Value{json!({"signal":self.view(),"actions":actions})}
- fn wipe(&mut self){for s in [&mut self.app,&mut self.ice,&mut self.proposed,&mut self.remote,&mut self.local,&mut self.device]{s.zeroize();}self.shape=None;self.binary=None;self.pending_peer=None;self.early.clear();}
+ fn wipe(&mut self){for s in [&mut self.app,&mut self.ice,&mut self.proposed,&mut self.remote,&mut self.local,&mut self.device,&mut self.room_token]{s.zeroize();}for c in &mut self.candidates{c.zeroize();}self.candidates.clear();self.shape=None;self.binary=None;self.pending_peer=None;self.early.clear();}
  fn end(&mut self,state:&str,reason:&str)->Value{
   let active=self.active();
   self.state=state.into();self.message=reason.into();self.wipe();
@@ -42,10 +42,25 @@ impl SignalCore {
  pub(crate) fn active(&self)->bool{matches!(self.state.as_str(),"engine_wait"|"socket_wait"|"control_wait"|"offer_wait"|"ready")}
  pub fn start(&mut self,room:Value,client:&str,device:&str,now_ms:u64)->Value{
   self.wipe();*self=Self::default();self.now=now_ms;self.began=now_ms;self.stage_at=now_ms;self.ping_at=now_ms;
-  let token=room["token"].as_str().unwrap_or("");let url=room["signaling_list"][0].as_str().unwrap_or("");
+  let token=room["token"].as_str().unwrap_or("");
+  let mut candidates:Vec<String>=Vec::new();
+  if let Some(arr)=room["signaling_list"].as_array(){
+   for item in arr.iter().take(8){
+    if let Some(u)=item.as_str(){
+     let ok=(u.starts_with("wss://")||u=="ws://127.0.0.1:18763")&&u.len()<=4096&&!u.chars().any(char::is_control)&&!u.contains('@')&&!u.contains('?')&&!u.contains('#');
+     if ok&&!candidates.iter().any(|existing|existing==u){candidates.push(u.into());}
+    }
+   }
+  }
+  let url=candidates.first().map(String::as_str).unwrap_or("");
   self.signaling_candidates=room["signaling_list"].as_array().map_or(0,|a|a.len().min(64));
-  let allowed=url.starts_with("wss://")||url=="ws://127.0.0.1:18763";
-  if !allowed||url.len()>4096||url.chars().any(char::is_control)||url.contains('@')||url.contains('?')||url.contains('#')||token.is_empty()||token.len()>8192||token.chars().any(char::is_control)||device.len()>1024{return self.fail("invalid_room_transport")}
+  let first_raw=room["signaling_list"][0].as_str().unwrap_or("");
+  let allowed=first_raw.starts_with("wss://")||first_raw=="ws://127.0.0.1:18763";
+  if !allowed||url.is_empty()||first_raw.len()>4096||first_raw.chars().any(char::is_control)||first_raw.contains('@')||first_raw.contains('?')||first_raw.contains('#')||token.is_empty()||token.len()>8192||token.chars().any(char::is_control)||device.len()>1024{return self.fail("invalid_room_transport")}
+  let first_url=url.to_string();
+  self.candidates=candidates;
+  self.candidate_index=0;
+  self.room_token=token.into();
   let (Ok(app),Ok(ice))=(random_id(true),random_id(false))else{return self.fail("secure_random_failed")};
   self.multi_video=room["multi_video"]==true;self.capture_type=match room["capture_type"].as_u64(){Some(5)=>5,Some(7)=>7,Some(8)=>8,Some(9)=>crate::port_mapping::CAPTURE_TYPE,_=>1};
   let mut shape=crate::wire::desktop_shape();
@@ -88,7 +103,7 @@ impl SignalCore {
   self.shape=Some(shape);
   self.offer_delay=room["offer_delay_ms"].as_u64().unwrap_or(0).min(3000);
   self.app=app;self.ice=ice.clone();self.proposed=ice;self.local=client.into();self.device=device.into();self.timeout=room["ws_connect_timeout_ms"].as_u64().unwrap_or(12000).clamp(1000,12000);self.ping_window=45000;self.state="engine_wait".into();self.message="waiting_for_engine_open".into();
-  self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",url.trim_end_matches('/')),"headers":{"X-NRD-AUTH":token}})])
+  self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",first_url.trim_end_matches('/')),"headers":{"X-NRD-AUTH":token}})])
  }
  pub fn call(&mut self,v:Value)->Value{
   self.now=self.now.max(v["nowMs"].as_u64().unwrap_or(self.now));
@@ -99,6 +114,20 @@ impl SignalCore {
   if matches!(self.state.as_str(),"engine_wait"|"socket_wait"|"control_wait")&&self.now.saturating_sub(self.stage_at)>=self.timeout{return self.end("timed_out",if self.state=="control_wait"{"control_ack_timeout"}else{"handshake_timeout"})}
   if self.opened&&self.now.saturating_sub(self.ping_at)>self.ping_window{return self.end("timed_out","engine_heartbeat_timeout")}
   match op {
+   "signal_next_candidate"=>{
+    if self.ack||self.offers>0||self.room_token.is_empty()||self.candidate_index+1>=self.candidates.len(){return self.reply(vec![]);}
+    self.candidate_index+=1;
+    self.opened=false;self.connected=false;self.binary=None;self.early.clear();self.pending_peer=None;
+    self.state="engine_wait".into();self.message="waiting_for_engine_open".into();
+    self.stage_at=self.now;self.ping_at=self.now;self.ping_window=45000;
+    if let(Ok(app),Ok(ice))=(random_id(true),random_id(false)){
+     self.app.zeroize();self.ice.zeroize();self.proposed.zeroize();
+     self.app=app;self.ice=ice.clone();self.proposed=ice;
+    }
+    let next_url=self.candidates[self.candidate_index].clone();
+    let token=self.room_token.clone();
+    self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",next_url.trim_end_matches('/')),"headers":{"X-NRD-AUTH":token}})])
+   },
    "signal_tick"=>{if self.state=="offer_wait"&&self.now.saturating_sub(self.ack_at)>=self.offer_delay {self.state="ready".into();self.message="offer_delay_elapsed".into();let c=self.pending_peer.take();let mut r=self.reply(vec![]);if let Some(c)=c{r["peerConfig"]=c;}return r;}if self.state=="ready"{if let Some(e)=self.early.pop_front(){return self.event(e)}}self.reply(vec![])},
    "signal_text"=>self.receive_text(v["text"].as_str().unwrap_or("")),
    "signal_binary"=>self.receive_binary(v["base64"].as_str().unwrap_or("")),
@@ -163,7 +192,7 @@ impl SignalCore {
    if !c["iceServers"].is_array(){return self.fail("control_missing_ice_servers")};self.remote=remote.into();self.remote_differs=self.remote!=self.local;
    if let Some(ice)=c["ice_id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128){self.ice=ice.into();}else if c.get("ice_id").is_some(){return self.fail("invalid_server_ice_id")}
    self.ice_changed=self.ice!=self.proposed;self.ack=true;self.ack_at=self.now;self.state=if self.offer_delay==0{"ready"}else{"offer_wait"}.into();self.message="control_ack_validated".into();
-   let mut r=self.reply(vec![]);if self.offer_delay==0{r["peerConfig"]=c.clone();}else{self.pending_peer=Some(c.clone());}self.device.zeroize();self.local.zeroize();r
+   let mut r=self.reply(vec![]);if self.offer_delay==0{r["peerConfig"]=c.clone();}else{self.pending_peer=Some(c.clone());}self.device.zeroize();self.local.zeroize();self.room_token.zeroize();for u in &mut self.candidates{u.zeroize();}self.candidates.clear();r
   }else{
    self.events+=1;
    if matches!(self.state.as_str(),"control_wait"|"offer_wait"){if self.early.len()>=64{return self.fail("early_event_limit")};self.early.push_back(v);return self.reply(vec![])}
@@ -332,9 +361,39 @@ impl Drop for SignalCore{fn drop(&mut self){self.wipe()}}
    let mut s=SignalCore::default();
    let r=s.start(json!({"client_type":3,"token":"secret-tok","signaling_list":list,"ws_connect_timeout_ms":timeout}),"local","device",0);
    assert_eq!(r["signal"]["signalingCandidates"],want_count);
+   assert_eq!(r["signal"]["candidateIndex"],0);
    assert_eq!(r["signal"]["wsConnectTimeoutMs"],want_timeout);
    assert!(!r["signal"].to_string().contains("secret-tok"));
    assert!(!r["signal"].to_string().contains("a.invalid"));
   }
+ }
+
+ #[test]fn signal_next_candidate_advances_resets_handshake_and_wipes_on_ack(){
+  let mut s=SignalCore::default();
+  let r=s.start(json!({"client_type":3,"token":"secret-tok","signaling_list":["wss://a.invalid","wss://b.invalid","wss://a.invalid"]}),"local","device",100);
+  assert_eq!(r["actions"][0]["url"],"wss://a.invalid/socket.io/?transport=websocket&EIO=4");
+  assert_eq!(r["signal"]["candidateIndex"],0);
+  assert_eq!(s.candidates.len(),2);
+  let old_app=s.app.clone();
+  s.call(json!({"op":"signal_text","text":"0{\"sid\":\"s\",\"pingInterval\":4000,\"pingTimeout\":3000}","nowMs":200}));
+  assert_eq!(s.opened,true);
+  let next=s.call(json!({"op":"signal_next_candidate","nowMs":500}));
+  assert_eq!(next["actions"][0]["url"],"wss://b.invalid/socket.io/?transport=websocket&EIO=4");
+  assert_eq!(next["actions"][0]["headers"]["X-NRD-AUTH"],"secret-tok");
+  assert_eq!(next["signal"]["candidateIndex"],1);
+  assert_eq!(next["signal"]["state"],"engine_wait");
+  assert_eq!(next["signal"]["engineOpen"],false);
+  assert_ne!(s.app,old_app);
+  let exhausted=s.call(json!({"op":"signal_next_candidate","nowMs":600}));
+  assert_eq!(exhausted["actions"],json!([]));
+  let mut s2=SignalCore::default();
+  s2.start(json!({"client_type":3,"token":"secret-tok","signaling_list":["wss://a.invalid","wss://b.invalid"]}),"local","device",100);
+  s2.call(json!({"op":"signal_text","text":"0{\"sid\":\"s\",\"pingInterval\":4000,\"pingTimeout\":3000}","nowMs":200}));
+  s2.call(json!({"op":"signal_text","text":"40{\"sid\":\"socket\"}","nowMs":250}));
+  let ack=format!("4311{}",json!(["success",{"app_control_id":s2.app,"client_id":"remote","ice_id":"srv-ice","iceServers":[]}]));
+  let r_ack=s2.call(json!({"op":"signal_text","text":ack,"nowMs":300}));
+  assert!(r_ack["peerConfig"].is_object());
+  assert!(s2.room_token.is_empty()&&s2.candidates.is_empty());
+  assert_eq!(s2.call(json!({"op":"signal_next_candidate","nowMs":350}))["actions"],json!([]));
  }
 }

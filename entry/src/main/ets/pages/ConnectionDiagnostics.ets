@@ -262,10 +262,12 @@ export class ConnectionDiagnostics {
       ' RTP=' + rtp + ' AU=' + (units > 0 ? 'received' : 'waiting') + extra, 'transport');
   }
 
-  addSignalMeta(epoch: number, candidates: number, wsTimeoutMs: number): void {
+  addSignalMeta(epoch: number, candidates: number, wsTimeoutMs: number, candidateIndex?: number): void {
     const count = Number.isInteger(candidates) && candidates >= 0 && candidates <= 64 ? candidates : -1;
     const timeout = Number.isInteger(wsTimeoutMs) && wsTimeoutMs >= 0 && wsTimeoutMs <= 60000 ? wsTimeoutMs : -1;
-    this.record(epoch, 'signal_meta', ' candidates=' + count + ' wsTimeoutMs=' + timeout, 'signal_meta');
+    const idxSuffix = candidateIndex !== undefined && Number.isInteger(candidateIndex) && candidateIndex >= 0 && candidateIndex <= 64 ?
+      ' candIdx=' + candidateIndex : '';
+    this.record(epoch, 'signal_meta', ' candidates=' + count + ' wsTimeoutMs=' + timeout + idxSuffix, 'signal_meta');
   }
 
   addDecoder(epoch: number, error: number, system: number, decoded: number, rendered: number, stage: string = ''): void {

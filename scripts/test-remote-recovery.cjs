@@ -3354,3 +3354,118 @@ test('Mac display and file commands carry the room, reject stale queues and rele
   for (const id of [4, 7]) assert.equal(session.advancedAllowed(op('switch_screen', id)), false);
   assert.equal(calls.length, 3);
 });
+
+test('static Mac login frame recovers input on same-epoch exit from readOnlyInventory without hanging mask or timeout', async () => {
+  let metrics = { running: true, generation: 1, rendered: 1, videoEpoch: 3, renderedEpoch: 3, width: 1920, height: 1080, nowMs: 5000, lastFrameMs: 2500 };
+  let video = { ready: true, running: true, generation: 1, codec: 2, width: 1920, height: 1080, rendered: 1 };
+  let display = {
+    displayEpoch: 3, inventoryReceived: false, inventoryReadOnly: true,
+    inputBlocked: true, displayPending: false, displayError: null,
+    rejectedInventories: 1, lastInventoryRejection: 'screen_geometry_missing',
+    screens: [],
+  };
+  const { session, advanceTime } = setup(
+    c => c.op === 'peer_metrics' ? sampleNetwork(display) : c.op === 'peer_release_all' ? { sent: true } : undefined,
+    {
+      videoMetrics: () => JSON.stringify(metrics),
+      videoStatus: () => JSON.stringify(video),
+      center: { sample() {} },
+    },
+  );
+  Object.assign(session, {
+    busy: true, closing: false, peer: true, answered: true, controlOpen: true,
+    controlOpenedAt: Date.now() - 25000, answerAt: Date.now() - 25000,
+    roomCodec: 2, videoCodecPreference: 0, cursorTargetOs: 'mac', displayEpoch: 3,
+  });
+  // Enter read-only inventory on epoch 3.
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.firstFrame, false);
+  assert.equal(session.readOnlyFrameRendered, true);
+  assert.equal(session.initialFrameTimedOut(), false);
+  assert.equal(session.hevcFallbackTimedOut(), false);
+
+  // Exit read-only inventory on the EXACT SAME epoch 3 while frame stays static (2500ms old).
+  display = {
+    displayEpoch: 3, inventoryReceived: true, inventoryReadOnly: false,
+    inputBlocked: false, displayPending: false, displayError: null,
+    rejectedInventories: 1, screens: [{ id: 0, screenType: 0 }],
+  };
+  advanceTime(1100);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.inventoryNeedsFrame, false);
+  assert.equal(session.firstFrame, true);
+  assert.equal(session.initialFrameTimedOut(), false);
+  assert.equal(session.hevcFallbackTimedOut(), false);
+
+  // If epoch DOES advance to 4, static frame stays blocked and mask/timeout guard does NOT bypass epoch change.
+  display = {
+    displayEpoch: 3, inventoryReceived: false, inventoryReadOnly: true,
+    inputBlocked: true, displayPending: false, displayError: null,
+    rejectedInventories: 2, lastInventoryRejection: 'screen_track_ambiguous',
+    screens: [],
+  };
+  advanceTime(1100);
+  await session.readMetrics();
+  display = {
+    displayEpoch: 4, inventoryReceived: true, inventoryReadOnly: false,
+    inputBlocked: false, displayPending: false, displayError: null,
+    rejectedInventories: 2, screens: [{ id: 0, screenType: 0 }],
+  };
+  metrics = { ...metrics, videoEpoch: 4, renderedEpoch: 4, nowMs: 7000, lastFrameMs: 2500 };
+  advanceTime(1100);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.firstFrame, false);
+  assert.equal(session.readOnlyFrameRendered, false);
+});
+
+test('Rust fallback failure fails over to next signaling candidate before control_ack and records candIdx', async () => {
+  const { sockets, webSocket } = createSocketTracker();
+  const nextCalls = [];
+  let pollIdx = 0;
+  const { session, calls, diag } = setup(command => {
+    if (command.op === 'signal_next_candidate') {
+      nextCalls.push(command);
+      return {
+        signal: { state: 'engine_wait', message: 'waiting_for_engine_open', signalingCandidates: 2, candidateIndex: 1, wsConnectTimeoutMs: 12000 },
+        actions: [{ kind: 'connect', url: 'wss://node2.invalid/socket.io/?transport=websocket&EIO=4', headers: syntheticHeaders('tok-2') }],
+      };
+    }
+    if (command.op === 'ws_poll') {
+      pollIdx++;
+      if (pollIdx === 1) {
+        return { status: 'error', http: 0, code: 0, detail: 'tls_alert', alert: 'unexpected_message', dir: 'recv', frames: [{ type: 'error' }] };
+      }
+      return { status: 'open', http: 101, code: 0, detail: '', frames: [] };
+    }
+    return undefined;
+  }, {
+    webSocket,
+    setInterval: () => 1,
+    clearInterval() {},
+  });
+  Object.assign(session, { busy: true });
+  const run = session.epoch;
+  await session.apply({
+    signal: { state: 'engine_wait', message: 'waiting_for_engine_open', signalingCandidates: 2, candidateIndex: 0, wsConnectTimeoutMs: 12000 },
+    actions: [{ kind: 'connect', url: 'wss://node1.invalid/socket.io/?transport=websocket&EIO=4', headers: syntheticHeaders('tok-1') }],
+  }, run);
+  assert.equal(sockets.length, 1);
+  sockets[0].handlers.error({ code: 200, data: '400' });
+  await session.rustTick(run);
+  await flush();
+  assert.equal(nextCalls.length, 1);
+  assert.equal(sockets.length, 2);
+  assert.equal(session.isClosing, false);
+  assert.equal(calls.filter(c => c.op === 'session_cancel').length, 0);
+  const report = diag.render('1.2.10(1002010)', 'HarmonyOS / 2in1');
+  assert.match(report, /signal_meta candidates=2 wsTimeoutMs=12000 candIdx=0/);
+  assert.match(report, /signal_meta candidates=2 wsTimeoutMs=12000 candIdx=1/);
+  assert.match(report, /fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls_alert dir=recv alert=unexpected_message/);
+  assert.equal(report.includes('node1.invalid'), false);
+  assert.equal(report.includes('node2.invalid'), false);
+  assert.equal(report.includes('tok-1'), false);
+  assert.equal(report.includes('tok-2'), false);
+});

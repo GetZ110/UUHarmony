@@ -156,6 +156,37 @@ test('Mac basic input cannot authorize display commands or move queued events in
   assert.equal(calls.some(c => c.op === 'peer_input'), false);
 });
 
+test('CONTROL and TEXT dispatch the same display observer and publish the single decoder epoch', () => {
+  const peer = fs.readFileSync(path.join(__dirname, '../rust/src/peer.rs'), 'utf8');
+  const handler = peer.slice(peer.indexOf('control.on_message('), peer.indexOf('text.on_message('));
+  assert.match(handler, /st\.observe_display\(data,mac_target,multi_video,data_only\)/);
+  assert.match(peer.slice(peer.indexOf('text.on_message(')), /st\.observe_display\(&m\.data,mac_target,multi_video,data_only\)/);
+  assert.match(peer, /display\.observe_channel\(data,data_only,\|epoch\|unsafe\{s5_video_begin_epoch\(epoch\)\}\)/);
+});
+
+test('recovered Mac login waits for release and a matching decoder frame even across a missed sample', async () => {
+  const metrics = liveMetrics();
+  const display = { ...goodList(), basicInputOnly: true, displayEpoch: 3, rejectedInventories: 1,
+    lastInventoryRejection: 'screen_track_ambiguous', changeKind: 'transport', inputBlocked: true };
+  const { session, calls } = setup(c => c.op === 'peer_metrics' ? sampleNetwork(display) : undefined,
+    { videoStatus: videoState, videoMetrics: () => JSON.stringify(metrics), center: { sample() {} } });
+  Object.assign(session, { peer: true, answered: true, cursorTargetOs: 'mac', peerGeneration: 8 });
+  await session.sampleMetrics(session.epoch);
+  session.readVideo();
+  assert.equal(session.sendInput(mouse), false);
+  assert.equal(calls.filter(c => c.op === 'peer_release_all').length, 1);
+  display.inputBlocked = false;
+  metrics.videoEpoch = 3;
+  await session.sampleMetrics(session.epoch);
+  session.readVideo();
+  assert.equal(session.sendInput(mouse), false);
+  metrics.renderedEpoch = 3;
+  await session.sampleMetrics(session.epoch);
+  session.readVideo();
+  assert.ok(session.sendInput(mouse));
+  await session.chain;
+});
+
 test('Mac unsafe mappings keep current renders visible without granting input or tripping the first-frame deadline', async () => {
   const metrics = liveMetrics();
   let display;
@@ -495,6 +526,35 @@ test('Mac inventory diagnostics bound screen data, deduplicate samples and cap c
   assert.ok(diagnosticText(diag).length <= 16 * 1024);
 });
 
+test('first abnormal and last Message 7 survive missed samples, rollover, truncation, and clear safely', async () => {
+  const secret = 'private-name token=hidden ' + [192,168,0,7].join('.') + ' ' + key;
+  const clean = { screenCount: 1, screenTypes: [0], trackZero: 1, otherTracks: 0, currentOnZero: true,
+    name: secret, id: key, current: secret };
+  const first = { reason: 'screen_track_ambiguous', blocked: true,
+    summary: { ...clean, screenCount: 2, screenTypes: [0, 0, secret], trackZero: 2 } };
+  const inventory = { inventorySummary: clean, inventoryReason: '', inventoryBlocked: false, firstInventoryAnomaly: first };
+  for (const closed of [false, true]) {
+    const { session, diag } = setup(c => c.op === 'peer_close' ? { inventoryDiagnostics: inventory } : undefined);
+    Object.assign(session, { peer: true, cursorTargetOs: 'mac', epoch: 8 });
+    if (closed) await session.cancel('user_disconnect');
+    else session.displayState({ ...goodList(), ...inventory });
+    let text = diagnosticText(diag);
+    assert.match(text, /first_inventory_anomaly epoch=8 message=7 reason=screen_track_ambiguous blocked=1 screens=2 screen_types=\[0,0,-1\]/);
+    assert.match(text, /last_inventory epoch=8 message=7 reason=none blocked=0 screens=1/);
+    for (let i = 0; i < 100; i++) {
+      diag.addInventory(9, { ...clean, screenCount: 33, screenTypes: Array(32).fill(255) }, 'screen_inventory_limit', !!(i % 2));
+    }
+    assert.equal(diag.count(), 80);
+    text = diagnosticText(diag);
+    assert.ok(text.length <= 16384 && text.includes('\n...\n'));
+    assert.match(text, /first_inventory_anomaly epoch=8 message=7 reason=screen_track_ambiguous/);
+    assert.match(text, /last_inventory epoch=9 message=7 reason=screen_inventory_limit blocked=1 screens=33/);
+    assert.doesNotMatch(text, /private-name|hidden|192\.168|a{64}/);
+    diag.clear();
+    assert.doesNotMatch(diagnosticText(diag), /first_inventory_anomaly|last_inventory|message=7/);
+  }
+});
+
 test('session diagnostics allow only fixed labels and numbers even for hostile input', () => {
   const { session, diag } = setup();
   const addresses = [[10,2,3,4],['010',0,0,1],[172,'016',5,7],[100,64,0,1],[192,168,2,9],[169,254,3,4]]
@@ -520,7 +580,7 @@ test('session diagnostics allow only fixed labels and numbers even for hostile i
     assert.ok(diagnosticText(diag).includes('target_platform=' + target + ' role=' + role));
   }
   const report = diag.render(secret, secret, secret);
-  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.7/);
+  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.8/);
   assert.match(report, /decoder_error code=-7 system=-8 decoded=10 rendered=9/);
   assert.match(report, /message=7 reason=unknown blocked=0 screens=-1 screen_types=\[-1,-1,-1,99,2\]/);
   assert.doesNotMatch(report, /hidden|token=|password=|example\.net|a{64}|private/);
@@ -2418,6 +2478,9 @@ function signalingHarness(opts = {}) {
     await poll({ status: 'open', http: 101 });
     assert.equal(session.directKey, '');
     await confirm();
+    assert.equal(session.directKey, '');
+    ctx.advanceTime(10000);
+    await poll({ status: 'open' });
     assert.ok(session.directKey);
     await session.cancel('user_disconnect');
     session.epoch++;
@@ -2499,6 +2562,11 @@ test('a pre-upgrade HTTP 400 delivered via open also requires Engine.IO before l
   assert.equal(ctx.opens().length, 1);
   assert.equal(ctx.session.directKey, '');
   await ctx.confirm();
+  ctx.advanceTime(9999);
+  await ctx.poll({ status: 'open' });
+  assert.equal(ctx.session.directKey, '');
+  ctx.advanceTime(1);
+  await ctx.poll({ status: 'open' });
   assert.ok(ctx.session.directKey);
 });
 
@@ -2519,7 +2587,46 @@ test('network, interface, endpoint, port, path, unknown scope or TTL invalidate 
   ctx.sockets[0].handlers.error({ code: 200, data: 400 });
   ctx.net.netId++;
   await ctx.confirm();
+  ctx.advanceTime(10000);
+  await ctx.poll({ status: 'open' });
   assert.equal(ctx.session.directKey, '');
+});
+
+test('a 920ms TLS alert cannot teach a route and a late failure forgets both learned and preferred routes', async () => {
+  for (const [preferred, ms, detail] of [[false, 920, 'tls_alert'], [false, 10000, 'tls_record'],
+    [true, 920, 'tls_eof'], [true, 920, 'reset'], [true, 920, 'eof'], [true, 920, 'tls_other']]) {
+    const ctx = signalingHarness();
+    if (preferred) await ctx.learn();
+    await ctx.connect();
+    if (!preferred) ctx.sockets[0].handlers.error({ code: 200, data: 400 });
+    await ctx.confirm();
+    ctx.advanceTime(ms);
+    await ctx.poll({ status: 'open' });
+    assert.equal(!!ctx.session.directKey, preferred || ms >= 10000);
+    await ctx.poll({ status: 'error', detail, frames: [{ type: 'error' }] });
+    assert.equal(ctx.session.directKey, '');
+    await ctx.session.cleanupTask;
+    assert.ok(diagnosticText(ctx.diag).includes('fallback_failure phase=after_engineio sdk=0 http=0 detail=' + detail));
+    await ctx.connect();
+    assert.equal(ctx.sockets.length, 2);
+  }
+  const { diag } = setup();
+  diag.addSocket(2, 'fallback_failure', 'after_engineio', 0, 0, 'tls_alert token=hidden');
+  assert.doesNotMatch(diagnosticText(diag), /token=|hidden/);
+});
+
+test('preferred Rust drops the route on a vanished handle or a SignalCore timeout but keeps it on user exit', async () => {
+  for (const reason of ['none', 'signal_timeout', 'user_cancel']) {
+    const ctx = signalingHarness();
+    await ctx.learn();
+    await ctx.connect();
+    await ctx.confirm();
+    if (reason === 'none') await ctx.poll({ status: 'none' });
+    else await ctx.session.cancel(reason);
+    await ctx.session.cleanupTask;
+    await ctx.connect();
+    assert.equal(ctx.sockets.length, reason === 'user_cancel' ? 1 : 2);
+  }
 });
 
 test('failed preferred Rust retries primary once in the same epoch and cannot loop back to Rust', async () => {
@@ -2530,7 +2637,7 @@ test('failed preferred Rust retries primary once in the same epoch and cannot lo
     const run = ctx.session.epoch;
     const directDeadline = ctx.deadlines.at(-1);
     if (failure === 'timeout') directDeadline.fn();
-    else await ctx.poll({ status: failure, detail: 'tls' });
+    else await ctx.poll({ status: failure, detail: 'tls_other' });
     directDeadline.fn();
     assert.equal(ctx.session.epoch, run);
     assert.equal(ctx.sockets.length, 2);
@@ -2641,7 +2748,7 @@ test('pre_upgrade HTTP 400 triggers Rust fallback, records diagnostics, clears c
 
 test('Rust fallback failure records HTTP status and error detail in diagnostics', async () => {
   for (const [http, detail, expected] of [[400, 'http', /event=fallback_failure phase=pre_upgrade sdk=0 http=400 detail=http/],
-    [0, 'tls', /event=fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls/]]) {
+    [0, 'tls_other', /event=fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls_other/]]) {
     const { sockets, webSocket } = createSocketTracker();
     const { session, diag } = setup(command => {
       if (command.op === 'ws_poll') return { status: 'error', http, code: 0, detail, frames: [] };

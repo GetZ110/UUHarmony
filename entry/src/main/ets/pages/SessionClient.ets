@@ -9,7 +9,7 @@ import { deviceLockRequest } from './DeviceLockRequest';
 import micNative from 'libuumic.so';
 import { FilesEvent } from './RemoteFiles';
 import { AdvancedCommand, ClipboardEvent } from './AdvancedClient';
-import { DisplayState, displayStatus, currentFrameReady, inventoryReadOnly } from './DisplayModel';
+import { DisplayState, MacInventoryDiagnostics, displayStatus, currentFrameReady, inventoryReadOnly } from './DisplayModel';
 import { center, SettingRequest, SettingReply, NetworkSample, ConnectionInfo, DecoderSample } from './ControlCenter';
 import { TabletEvent, TabletPoint } from './TabletTouch';
 import { RemoteInput } from './MobileInput';
@@ -49,7 +49,7 @@ interface SurfaceRecovery {run:number;owner:number;decoder:number;attached:boole
 interface VideoState {generation?:number;ready?:boolean;codec?:number;running?:boolean;released?:boolean;rendered?:number;decoded?:number;submitted?:number;width?:number;height?:number;error?:number;phase?:string;failureStage?:string|null;systemCode?:number|null;failureKind?:string|null;firstAccessUnit?:boolean;firstSps?:boolean;firstPps?:boolean;firstIdr?:boolean;codecName?:string;hardware?:boolean;reusable?:boolean;maxWidth?:number;maxHeight?:number;}
 interface PortraitFrameStatus {screenId:number;width:number;height:number;seq:number;sent:boolean;ack:boolean|null;error:string|null;renderWidth?:number|null;renderHeight?:number|null;exactOutput?:boolean|null;withinBudget?:boolean|null;aspectCompatible?:boolean|null;}
 interface LegacyCaptureCounters {epoch:number;packets:number;padding:number;payloadBytes:number;completeAus:number;accepted:number;queueRejected:number;noPicture:number;profileRejected:number;timestampRejected:number;oversizeRejected:number;otherNalRejected:number;metadataRejected:number;reassemblyPli:number;}
-interface PeerReply {iceCheckingAt?:number;iceConnectedAt?:number;portMapping?:PortMappingStatus;portMappings?:PortMappingStatus[];stopped?:boolean;remaining?:number;sent?:boolean;connectionInfo?:ConnectionInfo|null;rtpDiagnostics?:RtpDiagnostics;legacyCapture?:LegacyCaptureCounters|null;portraitSettings?:PortraitFrameStatus[];touchSupport?:number;touchQueryExhausted?:boolean;fileChannelOpen?:boolean;controlOpen?:boolean;echoReceived?:boolean;echoSent?:boolean;videoRequested?:boolean;mediaPackets?:number;accessUnits?:number;inputSent?:number;mediaError?:boolean; offer?:string; candidates?:Object[]; error?:string; iceState?:string;dtlsState?:string;connectionState?:string;answered?:boolean;closed?:boolean;weakReleased?:boolean;tracksObserved?:number;dataChannelsOpen?:number; }
+interface PeerReply {inventoryDiagnostics?:MacInventoryDiagnostics;iceCheckingAt?:number;iceConnectedAt?:number;portMapping?:PortMappingStatus;portMappings?:PortMappingStatus[];stopped?:boolean;remaining?:number;sent?:boolean;connectionInfo?:ConnectionInfo|null;rtpDiagnostics?:RtpDiagnostics;legacyCapture?:LegacyCaptureCounters|null;portraitSettings?:PortraitFrameStatus[];touchSupport?:number;touchQueryExhausted?:boolean;fileChannelOpen?:boolean;controlOpen?:boolean;echoReceived?:boolean;echoSent?:boolean;videoRequested?:boolean;mediaPackets?:number;accessUnits?:number;inputSent?:number;mediaError?:boolean; offer?:string; candidates?:Object[]; error?:string; iceState?:string;dtlsState?:string;connectionState?:string;answered?:boolean;closed?:boolean;weakReleased?:boolean;tracksObserved?:number;dataChannelsOpen?:number; }
 interface EmptyIceConfig {iceServers:string[];}
 interface FileDiagnostic {state?:string;error?:string;sentMessages?:number;correlatedAcks?:number;entries?:Object[];}
 interface Candidate { candidate:string;sdpMid:string;sdpMLineIndex:number; }
@@ -686,7 +686,8 @@ class SessionClient {
     this.readOnlyInventory=this.macTarget&&!this.multi&&inventoryReadOnly(state);
     if(this.macTarget&&state.inventorySummary){
       const reason=state.trackAmbiguous?'screen_track_ambiguous':state.inventoryReceived?'':state.lastInventoryRejection||'unknown';
-      diag.addInventory(this.epoch,state.inventorySummary,reason,state.inputBlocked);
+      diag.addInventory(this.epoch,state.inventorySummary,state.inventoryReason??reason,
+        state.inventoryBlocked??state.inputBlocked,state.firstInventoryAnomaly);
     }
     // A rejection and recovery can both arrive between two metrics samples.
     const revoked=this.macTarget&&!this.multi&&!wasReadOnly&&
@@ -1245,6 +1246,11 @@ class SessionClient {
   private attemptNetwork:string='';
   private learnDirect:boolean=false;
   private usingPreferred:boolean=false;
+  private directConfirmedAt:number=0;
+  private forgetDirectRoute():void {
+    if(this.directKey===this.attemptKey){this.directKey='';this.directSince=0;}
+    this.usingPreferred=false;this.learnDirect=false;
+  }
   private lastPingAt:number=0;
   private receivedPings:number=0;
   private clearWsDeadline():void {
@@ -1544,10 +1550,8 @@ class SessionClient {
       if(!this.wsEngineConfirmed&&SessionClient.engineConfirmedState(r.signal.state)){
         this.markTiming('engine');this.wsEngineConfirmed=true;
         this.clearWsDeadline();
-        if(this.rustSig&&this.rustOpened&&this.learnDirect&&this.attemptKey&&this.attemptNetwork===diag.networkScope()){
-          this.directKey=this.attemptKey;this.directSince=Date.now();
-        }
-        this.usingPreferred=false;this.learnDirect=false;this.clearSignalCredentials();
+        this.directConfirmedAt=Date.now();
+        this.usingPreferred=false;this.clearSignalCredentials();
         this.lastPingAt=Date.now();
         diag.addSocket(run,'engineio_confirmed',this.wsPhase(),0,0);
       }
@@ -1576,7 +1580,7 @@ class SessionClient {
         }
         if(!sent){throw new Error('send_failed');}
       }
-      else if(a.kind==='close'){const reason=r.signal?.state==='timed_out'?'signal_timeout':'signal_closed';await this.cancel(this.portMappingOptions?(r.signal?.message||reason):reason);return;}
+      else if(a.kind==='close'){if(this.rustSig){this.forgetDirectRoute();}const reason=r.signal?.state==='timed_out'?'signal_timeout':'signal_closed';await this.cancel(this.portMappingOptions?(r.signal?.message||reason):reason);return;}
       a.text='';a.base64='';a.url='';a.headers={};
     }
     if(run!==this.epoch){return;}
@@ -1793,7 +1797,7 @@ class SessionClient {
     diag.addSocket(run,closed?'fallback_closed':'fallback_failure',this.wsPhase(),closed?1000:code,httpCode,detail);
     this.clearWsDeadline();
     const retry=this.usingPreferred&&!this.wsEngineConfirmed&&!this.wsFirstPacket;
-    if(this.usingPreferred){this.directKey='';this.usingPreferred=false;}
+    this.forgetDirectRoute();
     // Once SignalCore has consumed a frame the room cannot be moved to a fresh WS.
     if(retry){
       this.stopRust('primary_retry');
@@ -1822,20 +1826,28 @@ class SessionClient {
       for(let i=0;i<frames.length;i++){const f:WsPollFrame=frames[i];
         if(f.type==='text'){
           if(!this.wsFirstPacket){this.wsFirstPacket=true;diag.addSocket(run,'first_packet',this.wsPhase(),0,0);}
-          if((f.text||'').length>1048576){this.stopRust('text_limit');await this.cancel('text_limit');return;}
+          if((f.text||'').length>1048576){this.forgetDirectRoute();this.stopRust('text_limit');await this.cancel('text_limit');return;}
           this.enqueue({op:'signal_text',text:f.text||''},run);
         }
         else if(f.type==='binary'){
           if(!this.wsFirstPacket){this.wsFirstPacket=true;diag.addSocket(run,'first_packet',this.wsPhase(),0,0);}
-          if((f.base64||'').length>1500000){this.stopRust('binary_limit');await this.cancel('binary_limit');return;}
+          if((f.base64||'').length>1500000){this.forgetDirectRoute();this.stopRust('binary_limit');await this.cancel('binary_limit');return;}
           this.enqueue({op:'signal_binary',base64:f.base64||''},run);
         }
         else if(f.type==='close'||f.type==='error'){
           this.rustFailure(run,f.type==='close',r.detail||'',r.code,r.http);return;
         }
       }
-      if(r.status==='error'||r.status==='closed'){
+      if(r.status==='error'||r.status==='closed'||(r.status==='none'&&this.rustOpened)){
         this.rustFailure(run,r.status==='closed',r.detail||'',r.code,r.http);return;
+      }
+      // Learn only a 400 fallback still open on the original route after 10 seconds.
+      if(this.learnDirect&&this.wsEngineConfirmed&&this.rustOpened&&r.status==='open'&&
+        Date.now()-this.directConfirmedAt>=10000){
+        this.learnDirect=false;
+        if(this.attemptKey&&this.attemptNetwork===diag.networkScope()){
+          this.directKey=this.attemptKey;this.directSince=Date.now();
+        }
       }
     }catch(_){
       if(handle===this.rustHandle){this.rustFailure(run,false,'io');}
@@ -1881,6 +1893,13 @@ class SessionClient {
     let p:PeerReply={};
     try{
       p=await this.peerCommand({op:'peer_close'});
+      // Flush Message 7 even when the peer closed before the first metrics sample.
+      const inventory=p.inventoryDiagnostics;
+      if(inventory?.inventorySummary){
+        diag.addInventory(this.epoch-1,inventory.inventorySummary,inventory.inventoryReason??'',
+          inventory.inventoryBlocked===true,inventory.firstInventoryAnomaly);
+      }
+      p.inventoryDiagnostics=undefined;
       hilog.info(0x0303,'UUS5','native_close=%{public}s',JSON.stringify(p));
     }catch(_){hilog.warn(0x0303,'UUS5','peer_close_failed');}
     this.peer=false;this.peerGeneration=0;this.controlOpen=false;await socketClosing;
@@ -2010,7 +2029,11 @@ class SessionClient {
     this.clearSurfaceRecovery();
     this.clearSurfaceDeadline();this.detachedGeneration=0;this.waitingSurfaceFrame=false;
     this.clearWsDeadline();
-    if(this.usingPreferred&&reason!=='user_disconnect'&&reason!=='user_cancel'){this.directKey='';}
+    if(this.rustSig&&reason!=='user_disconnect'&&reason!=='user_cancel'&&
+      (this.usingPreferred||['signal_timeout','signal_closed','remote_socket_closed','remote_socket_lost',
+        'websocket_transport_error','join_transport_failure','bridge_failure','handshake_deadline'].includes(reason))){
+      this.forgetDirectRoute();
+    }
     this.usingPreferred=false;this.learnDirect=false;this.attemptKey='';this.attemptNetwork='';
     if(this.probeUrl){
       this.probeUntil=Date.now()+120000;

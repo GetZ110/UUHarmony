@@ -1,7 +1,7 @@
 import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo, pasteboard } from '@kit.BasicServicesKit';
 import { connection } from '@kit.NetworkKit';
-import { MacInventorySummary } from './DisplayModel';
+import { MacInventoryAnomaly, MacInventorySummary } from './DisplayModel';
 
 interface DiagEvent {
   at: number;
@@ -29,7 +29,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-const BUILD_TAG: string = 'v1.2.11-macos-beta.7';
+const BUILD_TAG: string = 'v1.2.11-macos-beta.8';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
@@ -50,7 +50,7 @@ const SESSION_SOURCES: string[] = ['back_button', 'toolbar_disconnect', 'waiting
 const MAX_EVENTS: number = 80;
 const MAX_REPORT_CHARS: number = 16 * 1024;
 const REASONS: string[] = ['controller_version_too_low', 'empty_or_missing', 'unrecognized'];
-const WS_DETAILS: string[] = ['http', 'tls', 'timeout', 'refused', 'reset', 'eof', 'io',
+const WS_DETAILS: string[] = ['http', 'tls_alert', 'tls_record', 'tls_eof', 'tls_other', 'timeout', 'refused', 'reset', 'eof', 'io',
   'protocol', 'url', 'limit', 'invalid', 'send_failed', 'send_timeout', 'closed', 'none'];
 
 function safeWsDetail(value: string): string {
@@ -144,6 +144,8 @@ function clock(ms: number): string {
 
 export class ConnectionDiagnostics {
   private events: DiagEvent[] = [];
+  private firstInventoryAnomaly: string = '';
+  private lastInventory: string = '';
   private began: number = Date.now();
 
   // Process-local cache scope only. Never emit netId, an endpoint or interface details here.
@@ -187,7 +189,22 @@ export class ConnectionDiagnostics {
     this.record(epoch, event, event.startsWith('inventory_') ? detail + ' message=7' : detail, group);
   }
 
-  addInventory(epoch: number, info: MacInventorySummary, reason: string, blocked: boolean): void {
+  addInventory(epoch: number, info: MacInventorySummary, reason: string, blocked: boolean,
+    first?: MacInventoryAnomaly | null): void {
+    const prefix = 'epoch=' + safeCode(epoch);
+    const detail = this.inventoryDetail(info, reason, blocked);
+    if (!this.firstInventoryAnomaly) {
+      if (first?.summary) {
+        this.firstInventoryAnomaly = prefix + this.inventoryDetail(first.summary, first.reason, first.blocked);
+      } else if (reason || info.malformed === true || blocked) {
+        this.firstInventoryAnomaly = prefix + detail;
+      }
+    }
+    this.lastInventory = prefix + detail;
+    this.record(epoch, 'inventory_summary', detail, 'inventory_summary');
+  }
+
+  private inventoryDetail(info: MacInventorySummary, reason: string, blocked: boolean): string {
     // Never stringify bridge objects. Counts cap at MAX_SCREENS + 1 (overflow).
     const count = (n: number): number => Number.isInteger(n) && n >= 0 && n <= 33 ? n : -1;
     const types: number[] = [];
@@ -198,14 +215,13 @@ export class ConnectionDiagnostics {
       }
     }
     const code = !reason ? 'none' : SESSION_SOURCES.includes(reason) && reason.startsWith('screen_') ? reason : 'unknown';
-    this.record(epoch, 'inventory_summary', ' message=7 reason=' + code + ' blocked=' + (blocked ? 1 : 0) +
+    return ' message=7 reason=' + code + ' blocked=' + (blocked === true ? 1 : 0) +
       ' screens=' + count(info.screenCount) + ' screen_types=[' + types.join(',') + ']' +
       ' missing_f5=' + count(info.missingType) + ' missing_track=' + count(info.missingTrack) +
       ' track_zero=' + count(info.trackZero) + ' other_tracks=' + count(info.otherTracks) +
       ' missing_dimensions=' + count(info.missingDimensions) + ' missing_tiers=' + count(info.missingTiers) +
       ' has_current=' + (info.hasCurrent === true ? 1 : 0) + ' current_matched=' + (info.currentMatched === true ? 1 : 0) +
-      ' current_on_zero=' + (info.currentOnZero === true ? 1 : 0) + ' malformed=' + (info.malformed === true ? 1 : 0),
-      'inventory_summary');
+      ' current_on_zero=' + (info.currentOnZero === true ? 1 : 0) + ' malformed=' + (info.malformed === true ? 1 : 0);
   }
 
   addContext(epoch: number, platform: string, role: string): void {
@@ -332,6 +348,8 @@ export class ConnectionDiagnostics {
 
   clear(): void {
     this.events = [];
+    this.firstInventoryAnomaly = '';
+    this.lastInventory = '';
     this.lastStates.clear();
     this.began = Date.now();
   }
@@ -349,6 +367,9 @@ export class ConnectionDiagnostics {
     const type = device.split(' / ').pop() || '';
     lines.push('device: ' + (['phone', 'tablet', '2in1', 'pc', 'default', 'wearable', 'tv'].includes(type) ? type : 'unknown'));
     lines.push(this.environment());
+    if (this.firstInventoryAnomaly) { lines.push('first_inventory_anomaly ' + this.firstInventoryAnomaly); }
+    if (this.lastInventory) { lines.push('last_inventory ' + this.lastInventory); }
+    const headerLines = lines.length;
     lines.push('---');
     lines.push('reason=unrecognized means the current whitelist cannot classify this rejection; it does not rule out a version problem.');
     lines.push('after_engineio requires the Rust signaling core to confirm Engine.IO; a received message alone stays post_upgrade_waiting_engineio.');
@@ -379,7 +400,7 @@ export class ConnectionDiagnostics {
     }
     let text: string = lines.join('\n');
     if (text.length > MAX_REPORT_CHARS) {
-      const head = lines.slice(0, 5).join('\n') + '\n...\n';
+      const head = lines.slice(0, headerLines).join('\n') + '\n...\n';
       text = head + text.slice(head.length - MAX_REPORT_CHARS);
     }
     return text;

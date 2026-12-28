@@ -12,7 +12,8 @@ use std::time::Duration;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_tungstenite::tungstenite::Message;
+use crate::signal_ws_error::classify_error;
 use zeroize::Zeroize;
 
 const MAX_FRAME_BYTES: usize = 1048576;
@@ -135,34 +136,13 @@ fn push_inbox(inbox: &Arc<Mutex<VecDeque<In>>>, item: In) -> bool {
     true
 }
 
-fn classify_error(err: &WsError) -> (u16, &'static str) {
-    match err {
-        WsError::Http(resp) => (resp.status().as_u16(), "http"),
-        WsError::Tls(_) => (0, "tls"),
-        WsError::Io(io_err) => {
-            if io_err
-                .get_ref()
-                .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-                .is_some()
-            {
-                return (0, "tls");
-            }
-            let detail = match io_err.kind() {
-                std::io::ErrorKind::TimedOut => "timeout",
-                std::io::ErrorKind::ConnectionRefused => "refused",
-                std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::ConnectionAborted => "reset",
-                std::io::ErrorKind::UnexpectedEof => "eof",
-                _ => "io",
-            };
-            (0, detail)
-        }
-        WsError::Protocol(_) => (0, "protocol"),
-        WsError::Url(_) => (0, "url"),
-        WsError::Capacity(_) => (0, "limit"),
-        _ => (0, "io"),
-    }
+fn set_send_error(
+    status: &Arc<Mutex<Status>>,
+    error: &tokio_tungstenite::tungstenite::Error,
+    secure: bool,
+) {
+    let (http, detail) = classify_error(error, secure);
+    set_error(status, http, 0, if detail == "io" { "send_failed" } else { detail });
 }
 
 pub fn open(handle: u32, url: &str, token: &str) {
@@ -207,6 +187,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
         },
     );
 
+    let secure = url.starts_with("wss://");
     let url = url.to_string();
     let mut token = token.to_string();
     std::thread::spawn(move || {
@@ -268,7 +249,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
                     return;
                 }
                 Ok(Err(e)) => {
-                    let (http, detail) = classify_error(&e);
+                    let (http, detail) = classify_error(&e, secure);
                     set_error(&status, http, 0, detail);
                     return;
                 }
@@ -309,8 +290,8 @@ pub fn open(handle: u32, url: &str, token: &str) {
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
-                                    Ok(Err(_)) => {
-                                        set_error(&status, 0, 0, "send_failed");
+                                    Ok(Err(e)) => {
+                                        set_send_error(&status, &e, secure);
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
@@ -328,7 +309,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
                             }
                             Some(Ok(_)) => {}
                             Some(Err(e)) => {
-                                let (http, detail) = classify_error(&e);
+                                let (http, detail) = classify_error(&e, secure);
                                 set_error(&status, http, 0, detail);
                                 let _ = push_inbox(&inbox, In::Error);
                                 break;
@@ -344,8 +325,8 @@ pub fn open(handle: u32, url: &str, token: &str) {
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
-                                    Ok(Err(_)) => {
-                                        set_error(&status, 0, 0, "send_failed");
+                                    Ok(Err(e)) => {
+                                        set_send_error(&status, &e, secure);
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
@@ -359,8 +340,8 @@ pub fn open(handle: u32, url: &str, token: &str) {
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
-                                    Ok(Err(_)) => {
-                                        set_error(&status, 0, 0, "send_failed");
+                                    Ok(Err(e)) => {
+                                        set_send_error(&status, &e, secure);
                                         let _ = push_inbox(&inbox, In::Error);
                                         break;
                                     }
@@ -421,10 +402,6 @@ pub fn poll(handle: u32) -> Value {
     let Some(h) = reg.active.get(&handle) else {
         return json!({"status": "none", "http": 0, "code": 0, "detail": "", "frames": []});
     };
-    let (state, http, code, detail) = {
-        let s = lock(&h.status);
-        (s.name(), s.http, s.code, s.detail)
-    };
     let mut frames: Vec<Value> = Vec::new();
     {
         let mut q = lock(&h.inbox);
@@ -437,6 +414,11 @@ pub fn poll(handle: u32) -> Value {
             });
         }
     }
+    // Read status after draining: an error frame is queued after its detail is set.
+    let (state, http, code, detail) = {
+        let s = lock(&h.status);
+        (s.name(), s.http, s.code, s.detail)
+    };
     json!({"status": state, "http": http, "code": code, "detail": detail, "frames": frames})
 }
 

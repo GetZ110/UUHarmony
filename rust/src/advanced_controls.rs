@@ -30,12 +30,14 @@ struct MacInventory {
  missing_dimensions:usize, missing_tiers:usize, has_current:bool, current_matched:bool,
  track_zero:usize, other_tracks:usize, current_on_zero:bool, malformed:bool,
  #[serde(skip)] invalid_ids:bool,
+ #[serde(skip)] current_id:u64,
 }
 impl MacInventory {
  fn inspect(payload:&[u8])->Self{
   let mut info=Self::default();
   let Ok(rows)=fields(payload) else{return Self{malformed:true,..info}};
   let current=num(payload,2).unwrap_or(0);
+  info.current_id=current;
   let mut ids=std::collections::BTreeSet::new();
   for row in rows{
    if row.number==2{
@@ -79,6 +81,10 @@ impl MacInventory {
   }
   info
  }
+ fn explicit_physical_zero(&self)->bool{
+  self.screen_count==1 && self.missing_type==0 && self.missing_track==0 &&
+   self.current_on_zero && self.single_stream()
+ }
  fn single_stream(&self)->bool{
   !self.malformed && !self.invalid_ids && self.other_tracks==0 && self.screen_types.iter().all(|t|*t==0) &&
    (self.screen_count==0 || (self.track_zero==1 && (self.screen_count==1 || self.current_on_zero)))
@@ -95,6 +101,7 @@ pub struct FallbackSwitch{pub id:u64,pub seq:u64,pub epoch:u64,pub packet:Vec<u8
 #[derive(Default)]pub struct AdvancedControls{
  // A partial list can disable display commands without revoking single-stream input.
  basic_input_only:bool, mapping_uncertain:bool, inventory_summary:Option<MacInventory>,
+ first_inventory_anomaly:Option<Value>, inventory_reason:&'static str, inventory_blocked:bool,
  inventory_read_only:bool, rejected_inventories:u64, last_inventory_rejection:Option<&'static str>,
  interrupted_screen:Option<(u64,u64)>,
  privacy_transition:Option<PrivacyTransition>,screens:Vec<Value>,current:Option<u64>,capture:Option<u64>,inventory_received:bool,generation:u64,capture_generation:u64,rejected:u64,epoch:u64,sequence:u64,change:Option<Change>,report_error:Option<Value>,capture_config_response:Option<Value>,message_fields:std::collections::BTreeMap<u32,u64>,mac_target:bool,mac_multi:bool,mac_assist:bool,mac_removal_origin:Option<u64>,mac_super_pending:Option<(u64,u64,Instant)>,conflicting_track:bool,screen_fallback:Option<Value>,fallback_attempted:bool,pub(crate) virtual_ops:crate::virtual_display::VirtualDisplayOps}
@@ -144,6 +151,13 @@ impl AdvancedControls{
   self.mark_sent(true);
   Some(self.epoch)
  }
+ // Called under the display lock on both CONTROL and TEXT. Publish to the
+ // decoder before an RTP reader can obtain the new epoch.
+ pub fn observe_channel(&mut self,d:&[u8],data_only:bool,begin_epoch:impl FnOnce(u64)){
+  let before=self.epoch;
+  self.observe(d);
+  if self.mac_target && !self.mac_multi && !data_only && self.epoch!=before{begin_epoch(self.epoch);}
+ }
  pub fn observe(&mut self,d:&[u8]){
   let ambiguous=self.mac_track_ambiguous();
   let uncertain=ambiguous||self.mapping_uncertain;
@@ -178,6 +192,20 @@ impl AdvancedControls{
    !matches!(self.active_screen(),Some((_,1|2))) &&
    self.inventory_summary.as_ref().is_some_and(MacInventory::single_stream)
  }
+ // Capture the wire summary here, before a later Message 7 can replace it
+ // between two UI samples. No screen identifiers or names cross this path.
+ fn record_inventory(&mut self,error:Option<&'static str>){
+  self.inventory_reason=error.unwrap_or_else(||if self.mac_track_ambiguous(){"screen_track_ambiguous"}else{""});
+  self.inventory_blocked=self.input_blocked();
+  if self.first_inventory_anomaly.is_none() && !self.inventory_reason.is_empty(){
+   self.first_inventory_anomaly=Some(json!({"summary":self.inventory_summary,
+    "reason":self.inventory_reason,"blocked":self.inventory_blocked}));
+  }
+ }
+ pub fn inventory_diagnostics(&self)->Value{
+  json!({"firstInventoryAnomaly":self.first_inventory_anomaly,"inventorySummary":self.inventory_summary,
+   "inventoryReason":self.inventory_reason,"inventoryBlocked":self.inventory_blocked,"inventoryGeneration":self.generation})
+ }
  fn reject_inventory(&mut self,err:&'static str){
      self.last_inventory_rejection=Some(err);
      // Repeated loginwindow updates must not invalidate queued keys or tear
@@ -186,7 +214,16 @@ impl AdvancedControls{
      // malformed envelope before the first usable single stream is not a latch.
      self.mapping_uncertain|=!self.stable_stream() || self.mac_track_ambiguous() ||
       self.inventory_summary.as_ref().is_some_and(|i|i.screen_count>0 && !i.single_stream());
-     self.basic_input_only=!self.mapping_uncertain && self.can_use_single_stream();
+     // loginwindow can omit all geometry. Only an explicit physical track 0
+     // matching current may recover a latched conflict without a full list.
+     // This never confirms a switch, changes topology or authorizes old frames.
+     let rebind=self.mapping_uncertain && err=="screen_geometry_missing" &&
+      self.can_use_single_stream() && !self.virtual_ops.pending() &&
+      self.change.as_ref().is_none_or(|c|c.kind=="transport") &&
+      self.inventory_summary.as_ref().is_some_and(MacInventory::explicit_physical_zero);
+     let bind_id=self.inventory_summary.as_ref().filter(|_|rebind).map(|i|i.current_id)
+      .filter(|id|!self.basic_input_only || self.change.as_ref().is_none_or(|c|c.id!=*id));
+     self.basic_input_only=rebind || (!self.mapping_uncertain && self.can_use_single_stream());
      if !self.basic_input_only{self.rejected_inventories+=1;}
      // A completed mapping may continue to render while no screens are selectable.
      // Never bypass a pending switch, primary fallback, removal or super-screen RPC.
@@ -210,6 +247,11 @@ impl AdvancedControls{
      }
      self.screens.clear();self.current=None;self.capture=None;self.inventory_received=false;
      self.generation+=1;
+     if let Some(id)=bind_id{
+      self.begin(id,"transport",None);
+      self.mark_sent(true);
+     }
+     self.record_inventory(Some(err));
  }
  fn parse(&mut self,d:&[u8])->Result<(),&'static str>{
   let packet=fields(d).inspect_err(|&err|{
@@ -244,7 +286,10 @@ impl AdvancedControls{
     if self.mac_target{self.reject_inventory(err);}
     return Err(err);
    }
-   if self.mac_target{self.virtual_ops.observe_inventory(&self.screens);}
+   if self.mac_target{
+    self.virtual_ops.observe_inventory(&self.screens);
+    self.record_inventory(None);
+   }
    continue;
   }
   let WireValue::Bytes(p)=f.value else{continue};match f.number{
@@ -520,9 +565,16 @@ impl AdvancedControls{
  pub fn direct_switch_no_registration(&mut self){if let Some(c)=self.change.as_mut(){c.registration_seq=None;c.registration_ack=None;}}
  pub fn mark_sent(&mut self,sent:bool){if let Some(c)=&mut self.change{c.sent=sent;if !sent{c.error=Some("display_send_incomplete");}}self.reconcile_report();}
  pub fn target_size(&self)->Option<(u64,u64)>{self.change.as_ref().and_then(|c|c.target)}
- pub fn observe_frame(&mut self,new_frame:bool,size_matches:bool){if let Some(c)=&mut self.change{if c.sent&&c.reported&&new_frame{c.frame=true;c.matched=size_matches;if c.kind=="switch"||c.kind=="stream_scale"||size_matches{c.error=None;}}let pending=!c.frame||(c.kind!="stream_scale"&&!c.matched);if c.began.elapsed()>=Duration::from_secs(12)&&pending&&c.error.is_none(){c.error=Some(if c.kind=="switch"||c.kind=="stream_scale"{"screen_switch_report_or_frame_timeout"}else{"resolution_not_observed"});}}}
+ pub fn observe_frame(&mut self,new_frame:bool,size_matches:bool){
+  // The latch survives until the decoder presents this binding. Another
+  // empty/unsafe report in the meantime revokes the candidate.
+  if new_frame && self.basic_input_only && self.change.as_ref().is_some_and(|c|c.kind=="transport"&&c.sent&&c.reported){
+   self.mapping_uncertain=false;
+  }
+  if let Some(c)=&mut self.change{if c.sent&&c.reported&&new_frame{c.frame=true;c.matched=size_matches;if c.kind=="switch"||c.kind=="stream_scale"||size_matches{c.error=None;}}let pending=!c.frame||(c.kind!="stream_scale"&&!c.matched);if c.began.elapsed()>=Duration::from_secs(12)&&pending&&c.error.is_none(){c.error=Some(if c.kind=="switch"||c.kind=="stream_scale"{"screen_switch_report_or_frame_timeout"}else{"resolution_not_observed"});}}}
  pub fn snapshot(&self)->Value{let c=self.change.as_ref();json!({"screens":self.screens,"inventoryReceived":self.inventory_received,
  "inventoryReadOnly":self.inventory_read_only&&!self.basic_input_only,"basicInputOnly":self.basic_input_only,"trackAmbiguous":self.mac_track_ambiguous(),
+ "firstInventoryAnomaly":self.first_inventory_anomaly,"inventoryReason":self.inventory_reason,"inventoryBlocked":self.inventory_blocked,
  "inventorySummary":self.inventory_summary,"rejectedInventories":self.rejected_inventories,"lastInventoryRejection":self.last_inventory_rejection,
  "inventoryGeneration":self.generation,"currentReported":self.current,"captureReported":self.capture,"selectedScreen":self.active_id(),"switchCommandSupported":self.inventory_received&&!self.basic_input_only,"switchCommandSent":c.is_some_and(|c|c.kind=="switch"&&c.sent),"requestedScreen":c.map(|c|c.id),"changeKind":c.map(|c|c.kind),"displayEpoch":self.epoch,"remoteSwitchConfirmed":c.filter(|c|c.kind=="switch").map(|c|c.reported),"videoFrameObserved":c.is_some_and(|c|c.frame),"resolutionMatched":c.is_some_and(|c|c.matched),"streamFrameCompatible":c.is_some_and(|c|c.kind=="stream_scale"&&c.frame),"displayPending":c.is_some_and(|c|(!c.frame||(c.kind!="stream_scale"&&!c.matched))&&c.error.is_none()),"inputBlocked":self.input_blocked(),"displayError":c.and_then(|c|c.error),"superScreenActive":self.super_screen_active(),"trackRegistrationAck":c.and_then(|c|c.registration_ack),"screenFallback":self.screen_fallback,"virtualDisplay":self.virtual_ops.snapshot(),"screenBlocker":"","touchMappingVerified":false,"privacy":{"supported":false,"requested":null,"reportedMode":null,"actualState":null,"error":null,"blocker":"Windows privacy controls remain unverified and disabled."},"reportError":self.report_error,"captureConfigResponse":self.capture_config_response,"messageFieldCounts":self.message_fields,"rejectedMessages":self.rejected})}
  pub fn command(&self,v:&Value)->Value{match v["action"].as_str(){Some("status")=>self.snapshot(),Some("privacy")=>json!({"error":"windows_privacy_protocol_unverified","sent":false,"remoteAck":null}),_=>json!({"error":"invalid_advanced_control_action","sent":false})}}
@@ -1069,6 +1121,85 @@ impl AdvancedControls{
     assert_eq!(a.epoch(),recovered);assert!(!a.input_blocked());
    }
   }
+ }
+ #[test]fn mac_text_rebind_publishes_epoch_before_accepting_frames(){
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  let primary=screen_with(0,0,Some(0),&[]);
+  observe_screens(&mut a,&[primary.clone(),screen_with(4,0,Some(0),&[])],0);
+  assert!(a.input_blocked());
+  let old=a.epoch();
+  let mut payload=vec![];crate::wire::bytes(1,&primary,&mut payload);
+  let text=crate::wire::envelope(2,7,&payload);
+  let mut decoder_epoch=old;
+  a.observe_channel(&text,false,|epoch|decoder_epoch=epoch);
+  // video.cpp accepts frames only for the epoch published to the decoder.
+  assert_ne!(decoder_epoch,old);
+  assert_eq!(a.epoch(),decoder_epoch);
+  assert!(a.input_blocked()&&a.accepts_media());
+  a.observe_frame(old==decoder_epoch,true);assert!(a.input_blocked());
+  a.observe_frame(a.epoch()==decoder_epoch,true);assert!(!a.input_blocked());
+  a.observe_channel(&text,false,|_|panic!("unchanged epoch"));
+ }
+ #[test]fn mac_explicit_single_physical_zero_recovers_latched_login_without_geometry(){
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  let primary=screen_with(0,0,Some(0),&[]);
+  observe_screens(&mut a,&[primary,screen_with(4,0,Some(0),&[])],0);
+  observe_screens(&mut a,&[],0);
+  let old=a.epoch();
+  let mut row=vec![];
+  crate::wire::int(5,0,&mut row);crate::wire::int(12,0,&mut row);
+  observe_screens(&mut a,&[row.clone()],0);
+  let next=a.epoch();
+  assert!(next>old&&a.input_blocked()&&a.accepts_media());
+  observe_screens(&mut a,&[row.clone()],0);
+  assert_eq!(a.epoch(),next);
+  a.observe_frame(false,false);assert!(a.input_blocked()&&a.mapping_uncertain);
+  observe_screens(&mut a,&[],0);a.observe_frame(true,true);
+  assert!(a.input_blocked()&&a.mapping_uncertain);
+  observe_screens(&mut a,&[row],0);
+  assert!(a.input_blocked()&&a.epoch()>next);
+  a.observe_frame(true,true);
+  assert!(!a.input_blocked()&&!a.mapping_uncertain&&a.basic_input_only&&a.active_id().is_none());
+  assert!(a.prepare_switch(&json!({"id":0,"confirmed":true})).is_err());
+  assert!(!a.input_current(&json!({"displayEpoch":old,"rejectedInventories":a.rejected_inventories})));
+ }
+ #[test]fn mac_latched_login_rejects_uncertain_rows_and_in_flight_switch(){
+  let row=|kind:Option<u64>,track:Option<u64>|{
+   let mut r=vec![];if let Some(k)=kind{crate::wire::int(5,k,&mut r);}
+   if let Some(t)=track{crate::wire::int(12,t,&mut r);}r
+  };
+  let clean=row(Some(0),Some(0));
+  let primary=screen_with(0,0,Some(0),&[]);
+  for (rows,current) in [(vec![row(None,Some(0))],0),(vec![row(Some(0),None)],0),
+   (vec![row(Some(99),Some(0))],0),(vec![row(Some(0),Some(1))],0),
+   (vec![clean.clone()],7),(vec![clean.clone(),screen_with(7,0,Some(0),&[])],0)]{
+   let mut a=AdvancedControls::default();a.set_mac_target(true);
+   observe_screens(&mut a,&[primary.clone(),screen_with(4,0,Some(0),&[])],0);
+   observe_screens(&mut a,&rows,current);
+   a.observe_frame(true,true);
+   assert!(a.input_blocked()&&!a.basic_input_only);
+  }
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  observe_screens(&mut a,&[primary],0);
+  a.prepare_switch(&json!({"id":0,"confirmed":true})).unwrap();a.mark_sent(true);
+  observe_screens(&mut a,&[clean],0);a.observe_frame(true,true);
+  assert!(a.input_blocked()&&!a.accepts_media());
+ }
+ #[test]fn mac_first_bad_message_survives_unsampled_recovery_without_identifiers(){
+  let mut a=AdvancedControls::default();a.set_mac_target(true);
+  let mut row=screen_with(87654321,0,Some(0),&[]);
+  crate::wire::bytes(10,b"private name",&mut row);
+  observe_screens(&mut a,&[row.clone()],87654321);
+  observe_screens(&mut a,&[row.clone(),screen_with(1,0,Some(0),&[])],87654321);
+  observe_screens(&mut a,&[],0);
+  observe_screens(&mut a,&[row],87654321);
+  let d=a.inventory_diagnostics();
+  assert_eq!(d["firstInventoryAnomaly"]["reason"],"screen_track_ambiguous");
+  assert_eq!(d["firstInventoryAnomaly"]["summary"]["trackZero"],2);
+  assert_eq!(d["firstInventoryAnomaly"]["blocked"],true);
+  assert_eq!(d["inventorySummary"]["screenCount"],1);
+  assert_eq!(d["inventoryReason"],"");
+  assert!(!d.to_string().contains("87654321")&&!d.to_string().contains("private name"));
  }
  #[test]fn mac_partial_row_must_not_confirm_switch_or_clear_conflict(){
   let mut short=vec![];crate::wire::int(5,0,&mut short);

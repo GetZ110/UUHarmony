@@ -17,10 +17,17 @@ export interface MacInventorySummary {
   missingDimensions:number; missingTiers:number; hasCurrent:boolean; currentMatched:boolean;
   trackZero:number; otherTracks:number; currentOnZero:boolean; malformed:boolean;
 }
-export interface DisplayState {
+export interface MacInventoryAnomaly {
+  summary:MacInventorySummary;reason:string;blocked:boolean;
+}
+export interface MacInventoryDiagnostics {
+  inventorySummary?:MacInventorySummary|null;firstInventoryAnomaly?:MacInventoryAnomaly|null;
+  inventoryReason?:string;inventoryBlocked?:boolean;
+}
+export interface DisplayState extends MacInventoryDiagnostics {
   screens:ScreenRow[];inventoryReceived:boolean;inventoryGeneration:number;
   inventoryReadOnly?:boolean;rejectedInventories?:number;lastInventoryRejection?:string|null;
-  basicInputOnly?:boolean;trackAmbiguous?:boolean;inventorySummary?:MacInventorySummary|null;
+  basicInputOnly?:boolean;trackAmbiguous?:boolean;
   currentReported?:number|null;captureReported?:number|null;selectedScreen?:number|null;requestedScreen?:number|null;
   switchCommandSupported:boolean;switchCommandSent:boolean;remoteSwitchConfirmed?:boolean|null;
   changeKind?:string|null;displayEpoch:number;displayPending:boolean;inputBlocked:boolean;

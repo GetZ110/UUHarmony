@@ -5,7 +5,8 @@ import { pcPlatform } from '../pc/PcHostModel';
 import { appAppearance } from './AppAppearance';
 import { RemotePreferences } from './RemotePreferences';
 import { session } from './SessionClient';
-import { diag } from './ConnectionDiagnostics';
+import { BUILD_TAG, diag } from './ConnectionDiagnostics';
+import { FeedbackUrlResult, buildGithubFeedbackUrl } from './FeedbackUrl';
 import { ClientVersionOverride, JOIN_DEFAULT_BUILD, JOIN_DEFAULT_VERSION, clearClientVersionOverride,
   loadClientVersionOverride, saveClientVersionOverride, validClientBuild, validClientVersion } from './ClientVersionOverride';
 import { UiColor, UiFont, UiPageHeader, UiSpace, UiPageScaffold } from './UiFoundation';
@@ -22,6 +23,7 @@ struct AppSettings {
   @State private codec:number=0;
   @State private captureWindowsCursor:boolean=false;
   @State private version:string='读取中';
+  private versionCode:number=0;
   @State private diagCount:number=0;
   @State private overrideVersion:string='';
   @State private overrideBuild:string='';
@@ -45,7 +47,7 @@ struct AppSettings {
     this.prefs=new RemotePreferences(this.getUIContext().getHostContext() as common.UIAbilityContext);this.codec=this.prefs.loadVideoCodec();
     this.captureWindowsCursor=this.prefs.loadWindowsCursorCapture();
     this.offSession=session.observe(()=>{this.connected=session.busy;});this.connected=session.busy;
-    bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then((info:bundleManager.BundleInfo)=>{this.version=info.versionName;},()=>{this.version='未知';});
+    bundleManager.getBundleInfoForSelf(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT).then((info:bundleManager.BundleInfo)=>{this.version=info.versionName;this.versionCode=info.versionCode;},()=>{this.version='未知';});
     this.diagCount=diag.count();
     const override:ClientVersionOverride=loadClientVersionOverride(this.getUIContext().getHostContext() as common.Context);
     this.overrideVersion=override.version;this.overrideBuild=override.build;
@@ -93,6 +95,46 @@ struct AppSettings {
   private openExternalUrl(url:string):void{
     const context:common.UIAbilityContext=this.getUIContext().getHostContext() as common.UIAbilityContext;
     openExternal(context,url).then((ok:boolean)=>{if(!ok){this.getUIContext().getPromptAction().showToast({message:'打开链接失败，请稍后重试'});}});
+  }
+  private async submitGithubFeedback():Promise<void>{
+    if(this.saving){return;}
+    this.saving=true;
+    try{
+      const report:string=await diag.report();
+      this.diagCount=diag.count();
+      let deviceType:string='';
+      let osApi:number=0;
+      try{deviceType=deviceInfo.deviceType;osApi=deviceInfo.sdkApiVersion;}catch(_){}
+      const appVersion:string=this.versionCode>0?this.version+'('+this.versionCode+')':this.version;
+      const result:FeedbackUrlResult=buildGithubFeedbackUrl({
+        report:report,
+        appVersion:appVersion,
+        buildTag:BUILD_TAG,
+        deviceType:deviceType,
+        osApi:osApi
+      });
+      let copied:boolean=false;
+      if(result.copiedFullReport){
+        copied=await diag.copyText(result.sanitizedReport);
+      }
+      const context:common.UIAbilityContext=this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const ok:boolean=await openExternal(context,result.url);
+      let msg:string;
+      if(ok){
+        if(result.copiedFullReport){
+          msg=copied?'完整诊断已复制到剪贴板，已打开反馈页面':'已打开反馈页面，但复制完整诊断失败，可返回手动复制';
+        }else{
+          msg='已打开 GitHub 反馈页面';
+        }
+      }else{
+        msg=result.copiedFullReport&&copied?'打开浏览器失败，完整诊断已复制到剪贴板':'打开反馈页面失败，请稍后重试';
+      }
+      this.getUIContext().getPromptAction().showToast({message:msg,duration:2500});
+    }catch(_){
+      try{this.getUIContext().getPromptAction().showToast({message:'打开反馈页面失败，请稍后重试'});}catch(_2){}
+    }finally{
+      this.saving=false;
+    }
   }
   private async openQingqiStore():Promise<void>{
     // 直接尝试唤起，失败再打开同一应用的网页，无需声明 querySchemes。
@@ -225,6 +267,12 @@ struct AppSettings {
             Text('如需定位：先进入设备发起一次连接，再点「运行连接自检」，结果会并入下方诊断。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
             Button('运行连接自检').id('settingsRunSelfCheck').accessibilityText('运行连接自检').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.text).backgroundColor(UiColor.surface).borderRadius(UiSpace.controlRadius).onClick(async()=>{const r=await session.runSelfCheck();this.diagCount=diag.count();const msg=r==='no_endpoint'?'请先发起一次连接（进入设备）再运行自检':r==='done'?'自检完成，可复制诊断信息':'自检未完成，请重试';this.getUIContext().getPromptAction().showToast({message:msg,duration:2500});})
             Button('复制诊断信息').id('settingsCopyDiagnostics').accessibilityText('复制诊断信息').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).onClick(()=>{this.getUIContext().getPromptAction().showToast({message:'正在生成…'});diag.copy().then((ok:boolean)=>{this.diagCount=diag.count();this.getUIContext().getPromptAction().showToast({message:ok?'已复制，可直接粘贴反馈':'复制失败，请重试'});},()=>{this.getUIContext().getPromptAction().showToast({message:'复制失败，请重试'});});})
+            Button({type:ButtonType.Normal}){
+              Row({space:UiSpace.gapSm}){
+                Text('反馈问题（GitHub）').fontSize(UiFont.body).fontColor(UiColor.primary)
+                SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize(UiFont.item).fontColor([UiColor.primary]).accessibilityLevel('no')
+              }
+            }.id('settingsFeedbackGithub').accessibilityText('反馈问题（GitHub）').width('100%').height(48).backgroundColor(UiColor.primarySoft).borderRadius(UiSpace.controlRadius).enabled(!this.saving).onClick(()=>{this.submitGithubFeedback();})
             Button('清空记录').id('settingsClearDiagnostics').accessibilityText('清空诊断记录').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.error).backgroundColor(UiColor.errorSoft).borderRadius(UiSpace.controlRadius).onClick(()=>{diag.clear();this.diagCount=0;this.getUIContext().getPromptAction().showToast({message:'已清空'});})
             Text('当前记录 '+this.diagCount+' 条').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
           }.padding(UiSpace.card).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius)

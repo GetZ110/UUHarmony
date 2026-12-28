@@ -31,7 +31,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-const BUILD_TAG: string = 'v1.2.11-macos-beta.9';
+export const BUILD_TAG: string = 'v1.2.11-macos-beta.9';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
@@ -485,12 +485,20 @@ export class ConnectionDiagnostics {
     return this.render(await this.appVersion(), this.deviceLabel());
   }
 
-  async copy(): Promise<boolean> {
+  async copyText(text: string): Promise<boolean> {
     try {
-      const text: string = await this.report();
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       await pasteboard.getSystemPasteboard().setData(data);
       return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  async copy(): Promise<boolean> {
+    try {
+      const text: string = await this.report();
+      return await this.copyText(text);
     } catch (err) {
       return false;
     }

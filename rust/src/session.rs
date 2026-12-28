@@ -627,7 +627,10 @@ pub fn dispatch(c:&mut Core,v:Value)->Value{
       l.port_mapping=None;
       out["error"]=out["signal"]["message"].clone();
      }
-     if l.mac_target {out["cursorTarget"]=json!("mac");}
+     if l.mac_target {
+      out["cursorTarget"]=json!("mac");
+      out["macPublisher4"]=json!(b["data"]["publisher_platform"]==4);
+     }
      out["roomJoined"]=json!(true);out["joinHttp"]=json!(c.last_http);out["joinCode"]=json!(c.last_code);out["joinPassed"]=json!(true);out
     },
     Err(e)=>{
@@ -1289,6 +1292,7 @@ pub fn cleanup(){
     } else {
      assert_eq!(joined["joinPassed"],true);
      assert_eq!(joined["cursorTarget"],"mac");
+     assert_eq!(joined["macPublisher4"],publisher==4);
      assert!(lab().lock().unwrap().signal.active());
     }
     assert!(unlock_context_for(&c,1).is_none()&&unlock_context_for(&c,4).is_none());

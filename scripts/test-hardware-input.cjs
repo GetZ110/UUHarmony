@@ -46,6 +46,100 @@ const ALT_LEFT = 2045;
 const DPAD_RIGHT = 2015;
 const same = (actual, expected) => assert.equal(JSON.stringify(actual), JSON.stringify(expected));
 
+test('Mac physical swaps are bidirectional and side preserving, other targets retain every VK', () => {
+  const { api } = load();
+  const codes = [2072,2073,2045,2046,2076,2077,2047,2048,2119,2120];
+  const expected = {
+    standard:[162,163,164,165,91,92,160,161,0xe8,0x92],
+    ctrl:[91,92,164,165,162,163,160,161,0xe8,0x92],
+    alt:[162,163,91,92,164,165,160,161,0xe8,0x92],
+  };
+  for (const [mode, keys] of Object.entries(expected)) {
+    assert.deepEqual(codes.map(code => api.harmonyKeyToVk(code,true,mode)),keys);
+    const events=[];
+    const input = new api.HardwareInput(batch => {events.push(...batch);return true;},()=>true);
+    input.setGate(true,true,true);
+    input.setKeyboardContext('mac',mode);
+    for (const code of codes) {
+      assert.ok(input.key(code,true));
+      assert.ok(input.key(code,false));
+    }
+    assert.deepEqual(events.map(e=>e.key),keys.flatMap(key=>[key,key]));
+    assert.equal(input.pressedCount(),0);
+    for (const target of ['windows','harmony']) {
+      const output=[];
+      const other=new api.HardwareInput(batch=>{output.push(...batch);return true;},()=>false);
+      other.setGate(true,true,true);
+      other.setKeyboardContext(target,mode);
+      for(const code of codes) other.key(code,true);
+      assert.deepEqual(output.map(e=>e.key),[162,163,164,165,91,92,160,161,13]);
+      assert.ok(other.cancel());
+    }
+  }
+});
+
+test('mapping, focus, device and platform changes release original logical modifiers once', () => {
+  const {api}=load();
+  let mac=true, accepting=true;
+  const events=[];
+  const input=new api.HardwareInput(batch=>{
+    if(!accepting)return false;
+    events.push(...batch);return true;
+  },()=>mac);
+  input.setGate(true,true,true);
+  input.setKeyboardContext('one','ctrl');
+  input.key(2073,true);input.key(2076,true);
+  accepting=false;
+  assert.equal(input.setKeyboardContext('one','alt'),false);
+  assert.equal(input.pressedCount(),2);
+  accepting=true;
+  assert.ok(input.setKeyboardContext('one','alt'));
+  assert.equal(input.key(2073,false),false);
+  input.key(2045,true);
+  input.setGate(true,false,true);
+  assert.equal(input.pressedCount(),0);
+  input.setGate(true,true,true);
+  input.key(2077,true);
+  input.setKeyboardContext('two','alt');
+  input.key(2046,true);
+  mac=false;
+  input.setKeyboardContext('two','alt');
+  input.key(2046,true);
+  input.cancel();
+  assert.deepEqual(events.filter(e=>e.action==='kbd_release').map(e=>e.key),[162,92,91,165,92,165]);
+  assert.equal(input.pressedCount(),0);
+});
+
+test('physical Ctrl+Alt+Enter always exits Mac fullscreen and capture, swapped Meta combos do not', () => {
+  const {api}=load();
+  const desktop=source('RemoteDesktop.ets');
+  const method=desktop.slice(desktop.indexOf('  private physicalKey('),desktop.indexOf("  @State private desktopFileProgress"));
+  for(const mode of ['standard','ctrl','alt']){
+    for(const side of [0,1]){
+      const events=[];
+      let exits=0;
+      const input=new api.HardwareInput(batch=>{events.push(...batch);return true;},()=>true);
+      input.setGate(true,true,true);input.setKeyboardContext('mac',mode);
+      const page=vm.runInNewContext(stripTypeScriptTypes('new class { '+method+' }()'),{
+        session:{macTarget:true},pcHost:{supported:true},windowPolicy:{exitRemoteImmersive(){exits++;}},
+        KeySource:{Keyboard:1,JOYSTICK:2},KeyType:{Down:1,Up:2},harmonyKeyToVk:api.harmonyKeyToVk
+      });
+      Object.assign(page,{hardware:input,externalKeyboard:true,remoteFullscreen:true,hardwareGates(){},safeReset(){input.cancel();}});
+      const press=code=>page.physicalKey({keyCode:code,keySource:1,type:1,stopPropagation(){}});
+      if(mode!=='standard'){
+        press(2076+side);press((mode==='ctrl'?2045:2072)+side);press(2054);
+        assert.equal(exits,0);input.cancel();events.length=0;
+      }
+      press(2072+side);press(2045+side);
+      assert.equal(press(side?2119:2054),true);
+      assert.equal(exits,1);
+      assert.equal(page.externalKeyboard,false);
+      assert.equal(input.pressedCount(),0);
+      assert.ok(events.every(e=>e.key!==13&&e.key!==0xe8));
+    }
+  }
+});
+
 function recorder(accept = true) {
   const batches = [];
   const sink = events => {

@@ -16,8 +16,8 @@ pub(crate) const FPS_TIERS: [u64; 4] = [30, 60, 90, 144];
 pub(crate) fn fps_option(fps:u64)->u64 { FPS_TIERS.iter().position(|&rate|rate==fps).map_or(1, |index|index as u64+1) }
 pub(crate) fn tier_at_most(limit:u64)->u64 { FPS_TIERS.iter().rev().copied().find(|&f|f<=limit).unwrap_or(30) }
 #[derive(Clone)]pub struct Setting {pub seq:u64,pub request:Value,pub sent:usize,pub total:usize,pub ack:Option<bool>,pub rpc:bool}
-pub struct Center {codec:u64,chroma:u64,cursor_capture:bool,mac_target:bool,decoder_width:u32,decoder_height:u32,observed_size:Option<(u32,u32)>,decoder_fps:u64,initial_fps:u64,unlock:crate::unlock::UnlockLifecycle,mac_unlock:crate::unlock::MacUnlockGate,pub next:u64,pub history:VecDeque<Setting>,pub reported:Value,pub sync_count:u64,pub remote_fps:Option<u64>,pub remote_width:Option<u64>,pub remote_height:Option<u64>,pub remote_codec:Option<u64>,pub codec_negotiation_count:u64,pub privacy_support:Option<u64>,pub privacy_current:Option<u64>,privacy_live:bool,pub privacy_owned:bool,pub remote_auto_lock:Option<bool>,pub auto_lock_supported:bool,pub remote_locked:Option<bool>,pub auto_unlock_supported:Option<bool>,metrics_version:u64,media_ended:bool,privacy_reply:Option<u64>,privacy_saver:Option<(u64,Option<bool>)>,privacy_error:Option<&'static str>,privacy_reply_error:Option<i64>,privacy_saver_error:Option<i64>,display_mode:Option<Value>,super_screen:Value,super_screen_began:Option<Instant>,pub last_capture_sent:Value}
-impl Default for Center {fn default()->Self{Self{codec:1,chroma:1,cursor_capture:true,mac_target:false,decoder_width:1280,decoder_height:720,observed_size:None,decoder_fps:30,initial_fps:30,unlock:crate::unlock::UnlockLifecycle::default(),mac_unlock:crate::unlock::MacUnlockGate::default(),next:3_000_000,history:VecDeque::new(),reported:json!({}),sync_count:0,remote_fps:None,remote_width:None,remote_height:None,remote_codec:None,codec_negotiation_count:0,privacy_support:None,privacy_current:None,privacy_live:false,privacy_owned:false,remote_auto_lock:None,auto_lock_supported:false,remote_locked:None,auto_unlock_supported:None,metrics_version:0,media_ended:false,privacy_reply:None,privacy_saver:None,privacy_error:None,privacy_reply_error:None,privacy_saver_error:None,display_mode:None,super_screen:json!({"state":"idle","enter":Value::Null,"seq":Value::Null,"errorCode":Value::Null,"error":Value::Null}),super_screen_began:None,last_capture_sent:Value::Null}}}
+pub struct Center {codec:u64,chroma:u64,cursor_capture:bool,mac_target:bool,decoder_width:u32,decoder_height:u32,observed_size:Option<(u32,u32)>,decoder_fps:u64,initial_fps:u64,unlock:crate::unlock::UnlockLifecycle,mac_unlock:crate::unlock::MacUnlockGate,pub next:u64,pub history:VecDeque<Setting>,pub reported:Value,pub sync_count:u64,pub remote_fps:Option<u64>,pub remote_width:Option<u64>,pub remote_height:Option<u64>,pub remote_codec:Option<u64>,pub codec_negotiation_count:u64,pub privacy_support:Option<u64>,pub privacy_current:Option<u64>,privacy_live:bool,pub privacy_owned:bool,pub remote_auto_lock:Option<bool>,pub auto_lock_supported:bool,pub remote_locked:Option<bool>,video_unlocked:bool,pub auto_unlock_supported:Option<bool>,metrics_version:u64,media_ended:bool,privacy_reply:Option<u64>,privacy_saver:Option<(u64,Option<bool>)>,privacy_error:Option<&'static str>,privacy_reply_error:Option<i64>,privacy_saver_error:Option<i64>,display_mode:Option<Value>,super_screen:Value,super_screen_began:Option<Instant>,pub last_capture_sent:Value}
+impl Default for Center {fn default()->Self{Self{codec:1,chroma:1,cursor_capture:true,mac_target:false,decoder_width:1280,decoder_height:720,observed_size:None,decoder_fps:30,initial_fps:30,unlock:crate::unlock::UnlockLifecycle::default(),mac_unlock:crate::unlock::MacUnlockGate::default(),next:3_000_000,history:VecDeque::new(),reported:json!({}),sync_count:0,remote_fps:None,remote_width:None,remote_height:None,remote_codec:None,codec_negotiation_count:0,privacy_support:None,privacy_current:None,privacy_live:false,privacy_owned:false,remote_auto_lock:None,auto_lock_supported:false,remote_locked:None,video_unlocked:false,auto_unlock_supported:None,metrics_version:0,media_ended:false,privacy_reply:None,privacy_saver:None,privacy_error:None,privacy_reply_error:None,privacy_saver_error:None,display_mode:None,super_screen:json!({"state":"idle","enter":Value::Null,"seq":Value::Null,"errorCode":Value::Null,"error":Value::Null}),super_screen_began:None,last_capture_sent:Value::Null}}}
 fn rpc_request(seq:u64,case:u32,payload:&[u8])->Vec<u8>{let mut header=vec![];int(1,seq,&mut header);let mut rpc=vec![];bytes(1,&header,&mut rpc);bytes(case,payload,&mut rpc);crate::wire::envelope(seq,21,&rpc)}
 fn setting_section(data:&[u8])->bool{let Ok(fields)=decode_wire(data)else{return false};fields.iter().any(|f|match(f.number,&f.value){(1,WireValue::Varint(2))=>true,(1,WireValue::Bytes(b))=>{if b.len()>64{return false;}let mut values=vec![];let mut value=0u64;let mut shift=0;for &byte in *b{if shift>=64{return false;}value|=((byte&127)as u64)<<shift;if byte&128==0{values.push(value);value=0;shift=0;}else{shift+=7;}}shift==0&&values.contains(&2)},_=>false})}
 /// Only reuse this exact target's reported current FOLLOW_REMOTE rectangle.
@@ -227,13 +227,24 @@ impl Center {
  pub fn security_query(&mut self)->Vec<u8>{let seq=self.next;self.next+=1;crate::wire::envelope(seq,13,&[10,3,0,1,2])}
  pub fn tool_lock_allowed(&self,e:&Value)->Result<(),&'static str>{if e["kind"]!="lock_now"||e["confirmed"]!=true{return Err("lock_only_operation_blocked")}if self.history.iter().any(|s|s.request["kind"]=="lock_now"){return Err("lock_already_attempted")}Ok(())}
  pub fn revoke_unlock(&mut self){self.unlock.revoke();}
- pub fn close_security(&mut self){self.unlock.close();self.mac_unlock=crate::unlock::MacUnlockGate::default();self.remote_locked=None;self.auto_unlock_supported=None;}
+ pub fn close_security(&mut self){self.unlock.close();self.video_unlocked=false;self.mac_unlock=crate::unlock::MacUnlockGate::default();self.remote_locked=None;self.auto_unlock_supported=None;}
  pub fn begin_end_media(&mut self)->bool{self.revoke_unlock();if self.media_ended{return false;}self.media_ended=true;true}
  pub fn screensaver_response(&self,seq:u64)->Option<bool>{self.privacy_saver.filter(|(request,_)|*request==seq+1).and_then(|(_,ack)|ack)}
+ pub fn take_video_unlock(&mut self) -> bool {
+  std::mem::take(&mut self.video_unlocked) && !self.media_ended && self.remote_locked == Some(false)
+ }
  fn observe_security(&mut self,data:&[u8]){
   if let Some(action)=body(data,3){if number(action,1).unwrap_or(0)<=1{if let Some(flags)=body(action,4){if let Some(v)=number(flags,3){self.metrics_version=v;self.auto_lock_supported|=v>=2;}}}}
   if let Some(metrics)=body(data,13){if let Some(setting)=body(metrics,4){if decode_wire(setting).is_ok(){let value=number(setting,3);if matches!(value,Some(0|1))||(value.is_none()&&self.metrics_version>=2&&setting_section(metrics)){self.remote_auto_lock=Some(value.unwrap_or(0)==1);self.auto_lock_supported=true;for setting in self.history.iter_mut().filter(|s|s.request["kind"]=="auto_lock"&&s.sent==s.total){setting.ack=Some(setting.request["enabled"].as_bool()==self.remote_auto_lock);}}}}}
-  if let Some(report)=self.unlock.observe(data){self.remote_locked=report.map(|r|r.locked);self.auto_unlock_supported=report.map(|r|r.supported);if report.is_some_and(|r|!r.locked){self.mac_unlock.on_unlocked_readback();}}
+  if let Some(report)=self.unlock.observe(data){
+   let locked=report.map(|r|r.locked);
+   if self.mac_target && self.remote_locked==Some(true) && locked==Some(false) {
+    self.video_unlocked=true;
+   }
+   self.remote_locked=locked;
+   self.auto_unlock_supported=report.map(|r|r.supported);
+   if locked==Some(false){self.mac_unlock.on_unlocked_readback();}
+  }
   self.mac_unlock.expire_stale(Instant::now());
   self.mac_unlock.on_report_packet(data);
  }
@@ -595,6 +606,32 @@ pub fn input_allowed(watch:bool,event:&crate::input::InputEvent)->bool{!watch||m
   }
  }
  fn secure_packet(state:&[u8])->Vec<u8>{let mut change=vec![];bytes(1,state,&mut change);crate::wire::envelope(1,15,&change)}
+ #[test]
+ fn only_valid_mac_lock_to_unlock_edges_signal_video_once() {
+  let locked=secure_packet(&[8,1,40,1]);
+  let unlocked=secure_packet(&[]);
+  for mac in [true,false] {
+   let mut c=Center::default();
+   c.set_mac_target(mac);
+   c.observe(&unlocked);
+   assert!(!c.take_video_unlock());
+   c.observe(&locked);
+   c.observe(&locked);
+   assert!(!c.take_video_unlock());
+   c.observe(&unlocked);
+   c.observe(&unlocked);
+   assert_eq!(c.take_video_unlock(),mac);
+   assert!(!c.take_video_unlock());
+   c.observe(&locked);
+   c.observe(&secure_packet(&[8,2]));
+   c.observe(&unlocked);
+   assert!(!c.take_video_unlock());
+   c.observe(&locked);
+   c.observe(&unlocked);
+   c.begin_end_media();
+   assert!(!c.take_video_unlock());
+  }
+ }
  #[test]fn unlock_lifecycle_unrelated_control_json_heartbeat_and_other_reports_preserve_state(){
   let unrelated=vec![br#"{"action":"kbd_press","key":65}"#.to_vec(),br#"{"heartbeat":"kbd_heartbeat"}"#.to_vec(),br#"{"custom":"~\\u0001"}"#.to_vec(),crate::wire::echo_request(1),crate::wire::echo_response(99,1),crate::wire::envelope(1,13,&[]),crate::wire::envelope(1,15,&[42,0]),vec![0xff]];
   let mut c=Center::default();

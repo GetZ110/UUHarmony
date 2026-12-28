@@ -29,6 +29,10 @@ char* s5_mac_unlock_send(const char*,uint64_t,const uint8_t*,size_t);
 void S4VideoExports(napi_env,napi_value);
 namespace {
 std::mutex gate;
+// Mac status may also clear a pending label. Serialize it with Mac vault
+// writes, independently of account restore/save and the input command gate.
+std::mutex macVault;
+constexpr int kMacStatus = 12;
 struct AccountCache {
   bool loaded = false;
   std::array<std::string, 3> saved;
@@ -132,7 +136,7 @@ struct Work {
   napi_async_work work{};
   napi_deferred deferred{};
   std::string input, output, binding;
-  uint64_t generation = 0;
+  uint64_t generation = 0, room = 0;
   int error = 0;
   int vault = 0;
   unsigned account = 0;
@@ -361,6 +365,21 @@ void ExecuteVault(Work *w) {
 }
 void Execute(napi_env, void *data) {
   auto *w = static_cast<Work *>(data);
+  std::unique_lock<std::mutex> vaultLock(macVault, std::defer_lock);
+  if (w->vault >= 10) vaultLock.lock();
+  if (w->vault == kMacStatus) {
+    // Only an already authenticated live room can answer status. Binding
+    // checks and the asset query run off the UI thread without touching accounts.
+    char binding[513]{};
+    if (s5_mac_unlock_binding(binding, sizeof(binding), &w->generation, w->account, w->room) != 0 ||
+        strnlen(binding, sizeof(binding)) != 129) {
+      w->output = R"({"available":false,"enrolled":false,"enabled":false,"reason":"authenticated_owned_mac_required"})";
+      return;
+    }
+    w->binding.assign(binding, 129);
+    ExecuteVault(w);
+    return;
+  }
   std::lock_guard<std::mutex> lock(gate);
   const unsigned account = w->account;
   if (!accounts[account].loaded) {
@@ -533,9 +552,32 @@ napi_value VaultInvoke(napi_env env,napi_callback_info info){size_t argc=3;napi_
       napi_throw_type_error(env,nullptr,"invalid_mac_unlock_context");return nullptr;
     }
     w->account=static_cast<unsigned>(slot);
+    w->room=static_cast<uint64_t>(room);
     argc=offset;
   }
-  {std::lock_guard<std::mutex> lock(gate);const int rc=mac?s5_mac_unlock_binding(binding,sizeof(binding),&w->generation,static_cast<uint32_t>(slot),static_cast<uint64_t>(room)):s5_unlock_binding(binding,sizeof(binding),&w->generation);if(rc!=0){if(op==2){napi_value promise,result;napi_create_promise(env,&w->deferred,&promise);std::string body=std::string("{\"available\":false,\"enrolled\":false,\"enabled\":false,\"reason\":\"")+unboundReason+"\"}";napi_create_string_utf8(env,body.c_str(),NAPI_AUTO_LENGTH,&result);napi_resolve_deferred(env,w->deferred,result);return promise;}napi_throw_error(env,nullptr,unboundReason);return nullptr;}}size_t length=strnlen(binding,sizeof(binding));if(!length||length==sizeof(binding)){napi_throw_error(env,nullptr,"invalid_native_binding");return nullptr;}w->binding.assign(binding,length);
+  if (w->vault != kMacStatus) {
+    std::lock_guard<std::mutex> lock(gate);
+    const int rc = mac ? s5_mac_unlock_binding(binding, sizeof(binding), &w->generation, w->account, w->room)
+                       : s5_unlock_binding(binding, sizeof(binding), &w->generation);
+    if (rc != 0) {
+      if (op == 2) {
+        napi_value promise, result;
+        napi_create_promise(env, &w->deferred, &promise);
+        const char *body = R"({"available":false,"enrolled":false,"enabled":false,"reason":"authenticated_owned_peer_required"})";
+        napi_create_string_utf8(env, body, NAPI_AUTO_LENGTH, &result);
+        napi_resolve_deferred(env, w->deferred, result);
+        return promise;
+      }
+      napi_throw_error(env, nullptr, unboundReason);
+      return nullptr;
+    }
+    const size_t length = strnlen(binding, sizeof(binding));
+    if (!length || length == sizeof(binding)) {
+      napi_throw_error(env, nullptr, "invalid_native_binding");
+      return nullptr;
+    }
+    w->binding.assign(binding, length);
+  }
 if(op==1){size_t size=0;if(argc!=1||napi_get_value_string_utf8(env,args[0],nullptr,0,&size)!=napi_ok||size==0||size>(mac?1024u:4096u)){napi_throw_type_error(env,nullptr,"bounded account password required");return nullptr;}w->input.resize(size+1);if(napi_get_value_string_utf8(env,args[0],w->input.data(),size+1,&size)!=napi_ok){napi_throw_type_error(env,nullptr,"password_input_failed");return nullptr;}w->input.resize(size);if(w->input.find('\0')!=std::string::npos){napi_throw_type_error(env,nullptr,"invalid_password");return nullptr;}}
 else if(op==3){if(argc!=1||napi_get_value_bool(env,args[0],&w->enabled)!=napi_ok){napi_throw_type_error(env,nullptr,"explicit boolean required");return nullptr;}}
 napi_value promise,name;if(napi_create_promise(env,&w->deferred,&promise)!=napi_ok)return nullptr;napi_create_string_utf8(env,mac?"MacPasswordVault":"WindowsPasswordVault",NAPI_AUTO_LENGTH,&name);if(napi_create_async_work(env,nullptr,name,Execute,Complete,w.get(),&w->work)!=napi_ok){napi_throw_error(env,nullptr,"worker_create_failed");return nullptr;}if(napi_queue_async_work(env,w->work)!=napi_ok){napi_delete_async_work(env,w->work);napi_throw_error(env,nullptr,"worker_queue_failed");return nullptr;}w.release();return promise;}

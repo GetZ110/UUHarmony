@@ -550,12 +550,12 @@ test('menu backdrop dismisses without pass-through and PC panel scrolls align to
 
 test('leave closes overlays and navigates without waiting for teardown, geometry preserves view modes', () => {
   const desktop = read('RemoteDesktop.ets');
-  const leaveIdx = desktop.indexOf('private leave():void');
+  const leaveIdx = desktop.indexOf('private leave(source:string=');
   const leaveBody = desktop.slice(leaveIdx, desktop.indexOf('private restoreViewModes():void', leaveIdx));
   assert.match(leaveBody, /this\.toolsOpen=false;this\.centerOpen=false;this\.monitorsOpen=false;this\.advancedOpen=false;this\.keyboard=false;/);
   assert.match(leaveBody, /if\(this\.exitPending\|\|!this\.visible\)\{return;\}/);
   assert.match(leaveBody, /this\.exitPending=true;[\s\S]*this\.closeTerminal\(true\);this\.stopGamepad\(\);this\.clearLocal\(\);/);
-  assert.match(leaveBody, /session\.clearPrimarySurface[\s\S]*session\.cancel\('user_disconnect'\)[\s\S]*windowPolicy\.applyRemote\(false\)[\s\S]*getRouter\(\)\.back\(\)/);
+  assert.match(leaveBody, /session\.clearPrimarySurface[\s\S]*session\.cancel\('user_disconnect',source\)[\s\S]*windowPolicy\.applyRemote\(false\)[\s\S]*getRouter\(\)\.back\(\)/);
   assert.doesNotMatch(leaveBody, /\bawait\b|\.then\(|setTimeout/);
   assert.equal(desktop.match(/getRouter\(\)\.back\(\)/g)?.length, 1);
   assert.match(desktop, /\.id\('remoteExitingOverlay'\)/);

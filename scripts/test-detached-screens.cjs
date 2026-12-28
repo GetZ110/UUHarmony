@@ -31,6 +31,7 @@ function setup() {
     multi, busy: true, isClosing: false, primaryScreenId: -1,
     freeRendererSlot: () => slot++,
     registerDetachedScreen() {},
+    observeInputReset() { return () => {}; },
     detachedReleased() {},
     setForeground() {},
     observe(fn) { sessionListeners.add(fn); fn(); return () => sessionListeners.delete(fn); },

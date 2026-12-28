@@ -19,6 +19,18 @@ constexpr bool QueueFull(size_t frames, size_t bytes, size_t nextBytes)
 }
 // The viewer inventory bounds slot IDs. Renderers are allocated on demand.
 constexpr uint32_t kScreenInventoryLimit = 32;
+// Registry-locked. Detach can race both an existing binding and a driver
+// SetSurface call. Neither native window may be leased by another slot.
+struct SurfaceLease {
+    uint64_t requested = 0, bound = 0, binding = 0;
+    constexpr bool Holds(uint64_t id) const {
+        return id && (id == requested || id == bound || id == binding);
+    }
+    constexpr void FinishBinding(bool success) {
+        if (success) bound = binding;
+        binding = 0;
+    }
+};
 constexpr int kMaxViewerDimension = 8192;
 constexpr int64_t kMultiPixelsPerDecoder = 4096LL * 4096;
 struct DecodeSize {

@@ -301,6 +301,31 @@ mod tests {
     }
 
     #[test]
+    fn mac_logical_modifiers_keep_sides_and_release_wire_codes_once() {
+        for (vk, code) in [(91,55),(92,54),(162,59),(163,62),(164,58),(165,61)] {
+            let mut state = InputState::default();
+            let down = || InputEvent::Key { key: vk, down: true };
+            assert_eq!(state.for_target(down(),false).unwrap().wire()["key"], vk);
+            let press = state.for_target(down(),true).unwrap();
+            assert_eq!(press.wire()["key"], code);
+            assert!(state.before_send(&press).unwrap());
+            state.sent(&press);
+            if matches!(vk,91|92) {
+                assert!(state.for_target(InputEvent::Key { key:b'D', down:true },true).is_none());
+            }
+            if matches!(vk,164|165) {
+                assert!(state.for_target(InputEvent::Key { key:9, down:true },true).is_none());
+            }
+            let releases=state.releases();
+            assert_eq!(releases.len(),1);
+            assert_eq!(releases[0].wire(),json!({"action":"kbd_release","key":code}));
+            state.sent(&releases[0]);
+            assert!(state.for_target(InputEvent::Key { key:vk, down:false },true).is_none());
+            assert_eq!(state.held_count(),0);
+        }
+    }
+
+    #[test]
     fn mac_release_retries_wire_codes_and_blocks_windows_combos() {
         let mut state = InputState::default();
         let key = |vk,down| InputEvent::Key {key:vk, down};

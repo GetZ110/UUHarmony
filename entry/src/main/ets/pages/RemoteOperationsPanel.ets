@@ -18,6 +18,7 @@ import { common } from '@kit.AbilityKit';
 import { PrivacyChoice,privacyWallpaperApi,uploadPrivacyWallpaper } from './PrivacyWallpapers';
 import { PortMappingPanel } from './PortMapping';
 import { virtualMousePlateOpacity } from './VirtualMouseControls';
+import { MacModifierMode } from './HardwareInputModel';
 
 @Component
 struct InputPanelChoice {
@@ -149,6 +150,9 @@ export struct RemoteOperationsPanel {
   @Prop railDelay:number=0;
   onRailDelay:(seconds:number)=>void=()=>{};
   @Prop externalKeyboard:boolean=false;
+  @Prop macModifierMode:MacModifierMode='standard';
+  @Prop macModifierAvailable:boolean=false;
+  onMacModifierMode:(mode:MacModifierMode)=>void=()=>{};
   @Prop gamepadEnabled:boolean=false;
   onGamepad:()=>void=()=>{};
   @Prop micActive:boolean=false;
@@ -1084,6 +1088,19 @@ export struct RemoteOperationsPanel {
         controlId: 'externalKeyboardToggle', checked: this.externalKeyboard, available: this.inputControlsAllowed(),
         onToggle: () => { if (this.inputControlsAllowed()) { this.onExternalKeyboard(); } } })
       Text('Ctrl+Alt+Enter 退出直控。系统保留快捷键仍由鸿蒙处理。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
+      if(this.macTarget&&this.macModifierAvailable){
+        this.section('Mac 实体修饰键')
+        Row({space:4}){
+          InputPanelChoice({title:'标准',controlId:'macModifierStandard',segment:true,available:this.inputControlsAllowed(),
+            selected:this.macModifierMode==='standard',onSelect:()=>this.onMacModifierMode('standard')})
+          InputPanelChoice({title:'Ctrl ↔ Cmd',controlId:'macModifierCtrl',segment:true,available:this.inputControlsAllowed(),
+            selected:this.macModifierMode==='ctrl',onSelect:()=>this.onMacModifierMode('ctrl')})
+          InputPanelChoice({title:'Alt ↔ Cmd',controlId:'macModifierAlt',segment:true,available:this.inputControlsAllowed(),
+            selected:this.macModifierMode==='alt',onSelect:()=>this.onMacModifierMode('alt')})
+        }.width('100%').padding(3).borderRadius(UiSpace.controlRadius)
+        Text('标准模式下鸿蒙键（Meta）对应 Cmd。换位仅影响实体键盘，左右键均生效。')
+          .fontSize(UiFont.captionSm).fontColor(UiColor.secondary).width('100%')
+      }
     }
     if(this.route==='mouse'){
       this.section('触控板与虚拟鼠标')

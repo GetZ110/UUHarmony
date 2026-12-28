@@ -156,8 +156,8 @@ struct Request {
     const uint32_t renderSlot, generation;
     const bool legacyMode;
     // A reservation is published before work is queued. Only the registry mutex
-    // mutates startConsumed/surfaceId. A live legacy decoder can change windows
-    // on its own worker. surfaceId always identifies the latest requested lease.
+    // mutates startConsumed and surface leases. A live legacy decoder changes
+    // windows on its own worker.
     bool startConsumed = false;
     std::atomic_uint64_t surfaceRevision{0}, presentedRevision{0};
     uint64_t boundRevision = 0; // decoder thread only
@@ -183,7 +183,7 @@ struct Request {
     napi_deferred deferred = nullptr;
     s5video::DecodeSize desiredSize;
     uint32_t pcTargetFps = 0;
-    uint64_t surfaceId = 0;
+    s5video::SurfaceLease surfaces;
     std::deque<Frame> frames; size_t queueBytes = 0, peakFrames = 0, peakBytes = 0;
     std::atomic_bool needIdr{true}, accepting{false};
     std::atomic_uint rejected{0}, au{0}, accepted{0}, submitted{0}, decoded{0}, rendered{0}, callbackErrors{0};
@@ -347,7 +347,7 @@ bool Initialize(Request &r)
 {
     if (r.Stopping()) return false;
     r.Phase("native_window");
-    const int nc = OH_NativeWindow_CreateNativeWindowFromSurfaceId(r.surfaceId, &r.window);
+    const int nc = OH_NativeWindow_CreateNativeWindowFromSurfaceId(r.surfaces.bound, &r.window);
     r.Record(nc, "CreateNativeWindow"); Log("NATIVE_WINDOW create_code=%d created=%d", nc, r.window != nullptr);
     if (nc || !r.window) { r.Fail(nc ? nc : -5, "CreateNativeWindow", nc != 0); return false; }
     { std::lock_guard<std::mutex> lock(r.diagnosticMutex); r.windowCreated = true; }
@@ -524,6 +524,17 @@ bool Observed(const RequestPtr &r, uint64_t epoch, uint32_t width, uint32_t heig
         r->renderedWidth.load() > 0 && r->renderedHeight.load() > 0 &&
         (!width || (r->renderedWidth.load() == static_cast<int>(width) && r->renderedHeight.load() == static_cast<int>(height)));
 }
+// Sample atomics only. A detached Surface, retired slot or old epoch cannot
+// acknowledge progress or trigger feedback for a replacement renderer.
+bool VideoProgress(const RequestPtr &r, uint64_t epoch, uint32_t *rendered, bool *needIdr)
+{
+    if (!r || !rendered || !needIdr || !r->accepting.load() || r->Stopping() || r->error.load()) return false;
+    const auto revision = r->surfaceRevision.load();
+    if ((revision & 1) || r->videoEpoch.load() != epoch) return false;
+    *rendered = Observed(r, epoch, 0, 0) ? r->rendered.load() : 0;
+    *needIdr = r->needIdr.load();
+    return r->videoEpoch.load() == epoch && r->surfaceRevision.load() == revision;
+}
 bool ObservedSize(const RequestPtr &r, uint64_t epoch, uint32_t *width, uint32_t *height)
 {
     if (!r || !width || !height || r->rendered.load() == 0 || r->presentedRevision.load() != r->surfaceRevision.load() ||
@@ -592,6 +603,10 @@ extern "C" bool s5_video_ready_details(uint32_t *width, uint32_t *height, uint32
     return *width >= 2 && *height >= 2 && (*codec == 1 || *codec == 2) && *level > 0;
 }
 extern "C" bool s5_video_observed(uint64_t epoch, uint32_t w, uint32_t h) { return Observed(Legacy(), epoch, w, h); }
+extern "C" bool s5_video_progress(uint64_t epoch, uint32_t *rendered, bool *needIdr)
+{
+    return VideoProgress(Legacy(), epoch, rendered, needIdr);
+}
 extern "C" bool s5_video_observed_size(uint64_t epoch, uint32_t *w, uint32_t *h) { return ObservedSize(Legacy(), epoch, w, h); }
 // (0,0): current stream, falling back to the negotiated envelope until format is known.
 // Specific size: only return a verified capability of the active decoder, not a guess.
@@ -653,6 +668,10 @@ extern "C" bool s5_video_slot_ready_details(uint32_t slot, uint32_t gen, uint32_
 }
 extern "C" bool s5_video_slot_size_supported(uint32_t slot, uint32_t gen, uint32_t w, uint32_t h) { return SizeSupported(Lookup(slot, gen), w, h); }
 extern "C" bool s5_video_slot_observed(uint32_t slot, uint32_t gen, uint64_t epoch, uint32_t w, uint32_t h) { return Observed(Lookup(slot, gen), epoch, w, h); }
+extern "C" bool s5_video_slot_progress(uint32_t slot, uint32_t gen, uint64_t epoch, uint32_t *rendered, bool *needIdr)
+{
+    return VideoProgress(Lookup(slot, gen), epoch, rendered, needIdr);
+}
 extern "C" bool s5_video_slot_observed_size(uint32_t slot, uint32_t gen, uint64_t epoch, uint32_t *w, uint32_t *h) { return ObservedSize(Lookup(slot, gen), epoch, w, h); }
 extern "C" void s5_video_slot_rtp_queue_sample(uint32_t slot, uint32_t gen, uint64_t ms) { QueueSample(Lookup(slot, gen), ms); }
 extern "C" void s5_video_slot_stop(uint32_t slot, uint32_t gen, bool hard) { RequestStop(Lookup(slot, gen), hard); }
@@ -664,7 +683,7 @@ extern "C" void s5_video_stop_all(bool hard)
 }
 // Never call into the codec on the UI thread or while holding the registry.
 // Keep consuming output while detached, so RTP, decoder state and display
-// epochs survive the mobile XComponent being recreated.
+// epochs survive the desktop XComponent being recreated.
 void UpdateWindow(Request &r)
 {
     // Odd revisions are detached. Only an attach can advance to an even revision.
@@ -674,9 +693,18 @@ void UpdateWindow(Request &r)
     {
         std::lock_guard<std::mutex> lock(gRegistryMutex);
         revision = r.surfaceRevision.load();
-        sid = r.surfaceId;
+        sid = r.surfaces.requested;
+        if (!sid) return;
+        r.surfaces.binding = sid;
     }
-    if (!sid) return;
+    struct Binding {
+        Request &request;
+        bool success = false;
+        ~Binding() {
+            std::lock_guard<std::mutex> lock(gRegistryMutex);
+            request.surfaces.FinishBinding(success);
+        }
+    } binding{r};
     OHNativeWindow *next = nullptr;
     const int created = OH_NativeWindow_CreateNativeWindowFromSurfaceId(sid, &next);
     if (created || !next) {
@@ -698,6 +726,7 @@ void UpdateWindow(Request &r)
     OH_NativeWindow_DestroyNativeWindow(r.window);
     r.window = next;
     r.boundRevision = revision;
+    binding.success = true;
 }
 void Decode(Request &r)
 {
@@ -916,9 +945,9 @@ napi_value StartRequest(napi_env env, const RequestPtr &r, uint64_t sid, uint32_
         if (!r || gSlots[r->renderSlot] != r || !r->running.load() || r->Stopping() || r->startConsumed) failure = "Video reservation is stale or already started";
         else {
             for (const auto &other : gSlots) {
-                if (other && other != r && other->surfaceId == sid && (other->running.load() || other->nativeBlocked.load())) { failure = "Surface is already leased by another renderer"; break; }
+                if (other && other != r && other->surfaces.Holds(sid) && (other->running.load() || other->nativeBlocked.load())) { failure = "Surface is already leased by another renderer"; break; }
             }
-            if (!failure) { r->surfaceId = sid; r->requestedCodec = static_cast<int>(codec); r->desiredSize = desired; r->pcTargetFps = pcTargetFps; r->startConsumed = true; }
+            if (!failure) { r->surfaces = {sid, sid, 0}; r->requestedCodec = static_cast<int>(codec); r->desiredSize = desired; r->pcTargetFps = pcTargetFps; r->startConsumed = true; }
         }
     }
     if (failure) { napi_throw_error(env, nullptr, failure); return nullptr; }
@@ -1099,11 +1128,11 @@ napi_value UpdateVideoSurface(napi_env env, napi_callback_info info)
         std::lock_guard<std::mutex> lock(gRegistryMutex);
         const auto &r = gSlots[0];
         const bool leased = sid && std::any_of(gSlots.begin(), gSlots.end(), [&](const RequestPtr &other) {
-            return other && other != r && other->surfaceId == sid && (other->running.load() || other->nativeBlocked.load());
+            return other && other != r && other->surfaces.Holds(sid) && (other->running.load() || other->nativeBlocked.load());
         });
         if (r && !leased && r->legacyMode && r->generation == generation && r->accepting.load() &&
-            !r->Stopping() && !r->error.load() && ((sid == 0) != (r->surfaceId == 0))) {
-            r->surfaceId = sid;
+            !r->Stopping() && !r->error.load() && ((sid == 0) != (r->surfaces.requested == 0))) {
+            r->surfaces.requested = sid;
             ++r->surfaceRevision;
             r->cv.notify_all();
             accepted = true;

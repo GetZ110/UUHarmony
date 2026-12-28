@@ -22,16 +22,17 @@ function makeSession(overrides={},responder=async()=>({})){
   const ownedLine=lines.find(l=>l.includes('get ownedMacToolsAllowed()'));
   const dataOnlyLine=lines.find(l=>l.includes('private get dataOnly()'));
   const methods=ownedLine+'\n'+dataOnlyLine+'\n'+slice(client,'  windowsUnlockAllowed()','  async windowsUnlock(')+
-    slice(client,'  macUnlockAllowed()', '\n  filesOnly:boolean');
+    slice(client,'  macUnlockAllowed()', '\n  filesOnly:boolean')+
+    slice(client,'  private inputPending:number=', '  private ws:webSocket');
   const auth={activeSlot:()=>0,view:{wallpaperAccountKey:'acct',loggedIn:true,devices:[{key:device,fields:{platform:4,status:'CONNECTED'}}]}};
   const s=run('new class { '+methods+' }()',{
-    client:auth,
+    client:auth,hilog:{info(){}},
     windowsUnlockStatus:async()=>{calls.push(['windows','status']);return JSON.stringify(responder('windows','status'));},
     windowsUnlockEnroll:async p=>{calls.push(['windows','enroll',p]);return JSON.stringify(responder('windows','enroll'));},
     windowsUnlockSetEnabled:async e=>{calls.push(['windows','enable',e]);return JSON.stringify(responder('windows','enable'));},
     windowsUnlockDelete:async()=>{calls.push(['windows','delete']);return JSON.stringify(responder('windows','delete'));},
     windowsUnlockUse:async()=>{calls.push(['windows','use']);return JSON.stringify(responder('windows','use'));},
-    macUnlockStatus:async(slot,room)=>{calls.push(['mac','status',slot,room]);return JSON.stringify(responder('mac','status'));},
+    macUnlockStatus:async(slot,room)=>{calls.push(['mac','status',slot,room]);return JSON.stringify(await responder('mac','status'));},
     macUnlockEnroll:async p=>{calls.push(['mac','enroll',p]);return JSON.stringify(responder('mac','enroll'));},
     macUnlockSetEnabled:async e=>{calls.push(['mac','enable',e]);return JSON.stringify(responder('mac','enable'));},
     macUnlockDelete:async()=>{calls.push(['mac','delete']);return JSON.stringify(responder('mac','delete'));},
@@ -84,6 +85,60 @@ test('Mac vault binds the active slot and live room even when ownership changes 
   }
   const live=makeSession();await live.session.macUnlock('status');
   assert.deepEqual(live.calls,[['mac','status',0,11]]);
+});
+
+test('a stalled Mac status read cannot delay peer_input or release_all, and stale replies are discarded',async()=>{
+  let resolveStatus;
+  const stalled=new Promise(resolve=>{resolveStatus=resolve;});
+  const sent=[];
+  const {session,calls}=makeSession({
+    peer:true,firstFrame:true,cancelSettingsNow(){},
+    async peerCommand(command){sent.push(command.op);return {};},
+  },()=>stalled);
+  const status=session.macUnlock('status');
+  await new Promise(setImmediate);
+  assert.equal(calls.length,1);
+  assert.equal(session.sendInput([{action:'kbd_press',key:91}]),true);
+  await new Promise(setImmediate);
+  session.releaseInputs();
+  await new Promise(setImmediate);
+  assert.deepEqual(sent,['peer_input','peer_release_all']);
+  assert.equal(session.unlockPending,true);
+  session.peerGeneration++;
+  resolveStatus({available:true,enabled:true,enrolled:true});
+  assert.equal((await status).error,'session_changed');
+  assert.equal(session.unlockPending,false);
+});
+
+test('every libs3c API is registered exactly once and each registration uses the complete array',()=>{
+  const native=name=>fs.readFileSync(path.join(pages,'../../cpp',name),'utf8');
+  const declared=[...native('types/libs3c/index.d.ts').matchAll(/export const (\w+):/g)].map(m=>m[1]);
+  const names=[];
+  for(const file of ['napi_init.cpp','video.cpp','native_audio.cpp']){
+    const cpp=native(file);
+    const arrays=[...cpp.matchAll(/napi_property_descriptor\s+(\w+)\[\]\s*=\s*\{([\s\S]*?)\};/g)];
+    assert.equal(arrays.length,file==='napi_init.cpp'?2:1);
+    for(const [,array,body] of arrays){
+      assert.ok(cpp.replace(/\s/g,'').includes('napi_define_properties(env,exports,sizeof('+array+')/sizeof('+array+'[0]),'+array+')'));
+      names.push(...Array.from(body.matchAll(/\{\s*"(\w+)"\s*,\s*nullptr\s*,\s*\w+/g),m=>m[1]));
+    }
+  }
+  assert.equal(names.length,34);
+  assert.equal(new Set(names).size,names.length);
+  assert.deepEqual(names.sort(),declared.sort());
+  assert.match(native('napi_init.cpp'),/S4VideoExports\(env,exports\);InitAdvancedAudio\(env,exports\)/);
+});
+
+test('native Mac status binds in the worker outside the shared input gate and keeps vault serialization',()=>{
+  const cpp=fs.readFileSync(path.join(pages,'../../cpp/napi_init.cpp'),'utf8');
+  const worker=slice(cpp,'void Execute(napi_env','void Complete(');
+  const status=slice(worker,'if (w->vault == kMacStatus)', 'std::lock_guard<std::mutex> lock(gate)');
+  assert.match(worker,/vaultLock\(macVault,[\s\S]+vaultLock\.lock\(\)/);
+  assert.match(status,/s5_mac_unlock_binding\(.+w->account, w->room\)/);
+  assert.match(status,/ExecuteVault\(w\);\s+return;/);
+  assert.doesNotMatch(status,/accounts\[|s3a_call\(/);
+  const bridge=slice(cpp,'napi_value VaultInvoke(', 'void Cleanup(');
+  assert.match(bridge,/if \(w->vault != kMacStatus\) \{\s+std::lock_guard<std::mutex> lock\(gate\)/);
 });
 
 test('Mac vault methods use only macUnlock* native functions and never Windows aliases',async()=>{

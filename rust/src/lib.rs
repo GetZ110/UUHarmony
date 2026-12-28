@@ -32,6 +32,7 @@ mod orientation;
 #[cfg(any(feature="rtp-diagnostics",test))] mod rtp_diagnostics;
 #[cfg(any(target_env="ohos",test))] mod media;
 mod multistream;
+#[cfg(any(target_env="ohos",test))] mod keyframe;
 #[cfg(target_env="ohos")] mod capture;
 #[cfg(target_env="ohos")] mod connection_info;
 // SPDX-License-Identifier: GPL-3.0-only

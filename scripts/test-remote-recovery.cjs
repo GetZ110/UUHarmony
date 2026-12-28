@@ -15,8 +15,12 @@ const code = stripTypeScriptTypes(arkCode('ConnectionDiagnostics.ets') + arkCode
   arkCode('SessionClient.ets') + `
   class DesktopPage {
     ${retryMethods}
+    ${desktop.slice(desktop.indexOf('  private async changeMacModifierMode('),desktop.indexOf('  private hardwareGates()'))}
+    ${desktop.slice(desktop.indexOf('  private safeReset('),desktop.indexOf('  private geometryKey:'))}
+    ${desktop.slice(desktop.indexOf('  private canvasBlur()'),desktop.indexOf('  private toggleExternalKeyboard()'))}
     ${desktop.slice(desktop.indexOf('  private beginWatch():void'),desktop.indexOf('  private toggleViewport():void'))}
-    ${desktop.slice(desktop.indexOf('  private leave():void'), desktop.indexOf('  private restoreViewModes():void'))}
+    ${desktop.slice(desktop.indexOf('  private switchingDisplay():boolean'),desktop.indexOf('  private cancelExit():void'))}
+    ${desktop.slice(desktop.indexOf('  private leave(source:string='), desktop.indexOf('  private restoreViewModes():void'))}
     ${desktop.slice(desktop.indexOf('  aboutToDisappear():void'), desktop.indexOf('  onPageShow():void'))}
   }
   ({ session, DesktopPage, offerAvcRetry, RemotePreferences, diag, joinRequestProfile });
@@ -73,10 +77,415 @@ function setup(bridgeReply = () => undefined, overrides = {}) {
   const page = new DesktopPage();
   const route = { confirmed: true, deviceKey: key };
   Object.assign(page, { getUIContext: () => ({ getRouter: () => ({ getParams: () => route }) }),
-    safeReset() {}, retryRevision: 0, visible: true, surfaceId: 'surface', codecPreference: 0,
+    safeReset() {}, centerView: {}, retryRevision: 0, visible: true, surfaceId: 'surface', codecPreference: 0,
     desktopName: 'Test desktop', failureText: '', confirmedPlatform:{macTarget:false,harmonyHost:false} });
   return { session, page, route, view, calls, offerAvcRetry, RemotePreferences, diag, advanceTime: ms => { now += ms; } };
 }
+
+const diagnosticText = diag => diag.render('1.2.10(1002010)', 'HarmonyOS / 2in1');
+const liveMetrics = () => ({ rendered: 17, decoded: 18, generation: 73, videoEpoch: 2, renderedEpoch: 2,
+  width: 1920, height: 1080, running: true, nowMs: 3000, lastFrameMs: 2990 });
+const sampleNetwork = display => ({ center: { settings: [], reported: {} }, loss: { lossPercent: null }, display });
+const goodList = () => ({ displayEpoch: 2, screens: [], inventoryReceived: true, displayPending: false, inputBlocked: false });
+const badList = (reason, count = 1) => ({ ...goodList(), inventoryReceived: false, inventoryReadOnly: true, inputBlocked: true,
+  rejectedInventories: count, lastInventoryRejection: reason });
+const videoState = () => JSON.stringify({ running: true, ready: true, generation: 73, error: 0 });
+
+test('Mac invalid inventories keep current renders visible without granting input or tripping the first-frame deadline', async () => {
+  const metrics = liveMetrics();
+  let display;
+  const ctx = setup(c => {
+    if (c.op === 'peer_metrics') return sampleNetwork(display);
+    if (c.op === 'peer_poll') return { controlOpen: true, echoReceived: true, mediaPackets: 3, accessUnits: 1 };
+  }, { pcHost: { supported: true }, videoStatus: videoState, videoMetrics: () => JSON.stringify(metrics), center: { sample() {} } });
+  const { session, page, diag, advanceTime } = ctx;
+  Object.assign(session, { peer: true, answered: true, cursorTargetOs: 'mac', firstFrame: false, controlOpenedAt: 10000 });
+  session.recordContext();
+  page.recordMask();
+  let count = 0;
+  for (const reason of ['screen_inventory_empty', 'screen_type_missing', 'screen_current_filtered', 'screen_geometry_missing']) {
+    display = badList(reason, ++count);
+    advanceTime(1100);
+    session.pollTick(session.generation);
+    await session.chain;
+    page.hasFrame = session.firstFrame;
+    page.centerView.display = display;
+    page.recordMask();
+    assert.equal(page.hasFrame, true);
+    assert.equal(page.waitingMask(), false);
+    assert.match(session.displayText, /输入已暂停/);
+    assert.equal(session.sendInput(mouse), false);
+    assert.equal(session.displayBlocked, true);
+    advanceTime(21170);
+    assert.equal(session.initialFrameTimedOut(), false);
+    display = { ...goodList(), rejectedInventories: count };
+    session.pollTick(session.generation);
+    await session.chain;
+    assert.equal(session.firstFrame, true);
+    assert.equal(session.sendInput(mouse), true);
+    await session.chain;
+    assert.ok(diagnosticText(diag).includes('inventory_rejected reason=' + reason));
+  }
+  assert.match(desktop, /id\('macInventoryReadOnly'\)[\s\S]{1,360}hitTestBehavior\(HitTestMode.None\)/);
+  const text = diagnosticText(diag);
+  assert.match(text, /target_platform=mac role=desktop/);
+  assert.match(text, /CONTROL=open echo=1 RTP=received AU=received/);
+  assert.match(text, /mask_on reason=awaiting_frame/);
+  assert.match(text, /mask_off reason=rendered/);
+  assert.match(text, /inventory_restored/);
+  assert.equal(text.match(/first_render/g).length, 1);
+  assert.equal(ctx.calls.some(c => c.op === 'session_cancel'), false);
+  assert.equal(ctx.calls.filter(c => c.op === 'peer_release_all').length, 4);
+});
+
+test('read-only video expires on silence, never revives stale decoder frames, and resumes after a fresh render', async () => {
+  const metrics = liveMetrics();
+  let generation = metrics.generation;
+  let display = badList('screen_inventory_empty');
+  const {session,advanceTime} = setup(c=>c.op==='peer_metrics'?sampleNetwork(display):undefined,{
+    videoStatus:()=>JSON.stringify({ready:true,running:true,generation}),
+    videoMetrics:()=>JSON.stringify(metrics),center:{sample(){}},
+  });
+  Object.assign(session,{peer:true,cursorTargetOs:'mac',answered:true});
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.firstFrame,true);
+  metrics.nowMs=metrics.lastFrameMs+500;
+  session.readVideo();
+  assert.equal(session.firstFrame,false);
+  assert.equal(session.sendInput(mouse),false);
+  display={...goodList(),rejectedInventories:1};
+  advanceTime(250);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(session.sendInput(mouse),false);
+  metrics.lastFrameMs=metrics.nowMs;
+  metrics.rendered++;
+  generation=metrics.generation=74;
+  session.readVideo();
+  assert.equal(session.firstFrame,false);
+  generation=metrics.generation=73;
+  session.readVideo();
+  assert.equal(session.sendInput(mouse),true);
+  await session.chain;
+});
+
+test('a rejected and already restored list invalidates queued input and retries incomplete releases',async()=>{
+  let releases=0;
+  const {session,advanceTime,calls}=setup(c=>{
+    if(c.op==='peer_metrics')return sampleNetwork({...goodList(),rejectedInventories:1});
+    if(c.op==='peer_release_all'&&++releases===1)return {error:'input_release_incomplete'};
+  },{videoStatus:videoState,videoMetrics:()=>JSON.stringify(liveMetrics()),center:{sample(){}}});
+  Object.assign(session,{peer:true,peerGeneration:8,cursorTargetOs:'mac',displayEpoch:2});
+  let resume;
+  session.chain=new Promise(resolve=>{resume=resolve;});
+  assert.ok(session.sendInput(mouse));
+  await session.readMetrics();
+  resume();await session.chain;
+  assert.equal(session.sendInput(mouse),false);
+  assert.equal(calls.some(c=>c.op==='peer_input'),false);
+  advanceTime(250);
+  await session.readMetrics();
+  session.readVideo();
+  assert.equal(releases,2);
+  assert.ok(session.sendInput(mouse));
+  assert.ok(session.sendInput([...mouse,{action:'mouse_release',button:1}]));
+  await session.chain;
+  for(const op of ['peer_input','peer_input_batch']){
+    const command=calls.find(c=>c.op===op);
+    assert.equal(command.roomGeneration,8);
+    assert.equal(command.displayEpoch,2);
+    assert.equal(command.rejectedInventories,1);
+  }
+});
+
+test('no frame bypass on stale epochs, active switches, primary fallback, super transitions, Windows or watch input', () => {
+  const metrics = liveMetrics();
+  const { session } = setup(undefined, { videoStatus: videoState, videoMetrics: () => JSON.stringify(metrics) });
+  Object.assign(session, { peer: true, cursorTargetOs: 'mac' });
+  const bad = badList('screen_inventory_empty');
+  for (const changes of [{ displayPending: true }, { displayError: 'screen_removed' }, { changeKind: 'switch' },
+    { superScreen: { state: 'pending' } }, { changeKind: 'switch', screenFallback: {screenId: 0},
+      remoteSwitchConfirmed: true, videoFrameObserved: false }]) {
+    session.displayState({ ...bad, ...changes });
+    session.readVideo();
+    assert.equal(session.firstFrame, false);
+  }
+  for (const changes of [{ videoEpoch: 1 }, { renderedEpoch: 1 }, { generation: 72 }, { rendered: 0 }, { width: 0 }]) {
+    Object.assign(metrics, liveMetrics(), changes);
+    session.displayState(bad);
+    session.readVideo();
+    assert.equal(session.firstFrame, false);
+  }
+  Object.assign(metrics, liveMetrics());
+  session.cursorTargetOs = 'win';
+  session.displayState(bad);
+  session.readVideo();
+  assert.equal(session.firstFrame, false);
+  Object.assign(session, { cursorTargetOs: 'mac', watch: true });
+  session.displayState(goodList());
+  session.readVideo();
+  assert.equal(session.firstFrame, true);
+  assert.equal(session.sendInput(mouse), false);
+  assert.equal(session.ownedMacToolsAllowed, false);
+});
+
+function pcRebind() {
+  const leases = [], timers = [], metrics = liveMetrics();
+  const ctx = setup(undefined, {
+    pcHost: { supported: true }, videoStatus: videoState, videoMetrics: () => JSON.stringify(metrics),
+    setTimeout(fn,ms) { timers.push({fn,ms}); return timers.length; }, clearTimeout() {},
+    updateVideoSurface(gen, id) { leases.push([gen, id]); metrics.rendered = 0; return true; },
+  });
+  Object.assign(ctx.session, { peer: true, answered: true, legacyEverFrame: true, primaryAttached: true,
+    displayEpoch: 2, pcAccount: 'account', pcTarget: key, pcSlot: 0, surface: 'surface', surfaceOwner: 9 });
+  Object.assign(ctx.page, { screenOwner: 9, joining: true, syncScreenOn() {},
+    surfaceController: { getXComponentSurfaceId: () => 'second' } });
+  return { ...ctx, leases, timers, metrics };
+}
+
+test('PC page rebinds its own decoder, waits for the new render and ignores expired deadlines', async () => {
+  const { session, page, leases, timers, metrics, calls, diag } = pcRebind();
+  const run = session.generation;
+  page.onSurfaceDestroyed();
+  assert.equal(session.isClosing, false);
+  assert.equal(session.sendInput(mouse), false);
+  assert.equal(session.setSurface('foreign', 10), false);
+  assert.equal(session.setSurface('preview'), false);
+  page.onSurfaceLoaded();
+  timers[0].fn();
+  await session.chain;
+  session.readVideo();
+  assert.equal(session.firstFrame, false);
+  metrics.generation = 72; metrics.rendered = 18;
+  session.readVideo();
+  assert.equal(session.firstFrame, false);
+  metrics.generation = 73;
+  session.readVideo();
+  assert.equal(session.firstFrame, true);
+  assert.equal(session.rebindingSurface, false);
+  timers[1].fn();
+  assert.equal(session.generation, run);
+  assert.deepEqual(leases, [[73,''],[73,'second']]);
+  assert.ok(calls.some(c => c.op === 'peer_video_request'));
+  assert.equal(calls.some(c => c.op === 'session_cancel' || c.op === 'join'), false);
+  assert.match(diagnosticText(diag), /surface_destroy[\s\S]+surface_rebind[\s\S]+surface_frame/);
+});
+
+test('PC rebind checks the lease at the 10s deadline even when the peer poll is delayed',async()=>{
+  for (const rendered of [18,0]) {
+    const {session,page,timers,metrics,diag}=pcRebind();
+    page.onSurfaceDestroyed();
+    page.onSurfaceLoaded();
+    assert.deepEqual(timers.map(t=>t.ms),[5000,10000]);
+    session.readVideo();
+    metrics.rendered=rendered;
+    timers[1].fn();
+    assert.equal(session.isClosing,rendered===0);
+    if(rendered){
+      assert.equal(session.firstFrame,true);
+      assert.equal(session.rebindingSurface,false);
+    }else{
+      await session.cleanupTask;
+      assert.match(diagnosticText(diag),/cancel source=surface_timeout/);
+    }
+    await session.chain;
+  }
+});
+
+test('PC can reattach before CONTROL opens and a missing stats sample cannot expire a reattached surface', async () => {
+  const { session, page, timers, metrics, calls } = pcRebind();
+  Object.assign(session, { controlOpen: false, legacyEverFrame: false, firstFrame: false });
+  page.onSurfaceDestroyed();
+  page.onSurfaceLoaded();
+  assert.equal(session.rebindingSurface, true);
+  assert.equal(calls.some(c => c.op === 'peer_video_request'), false);
+  session.controlOpen = true;
+  metrics.rendered = null;
+  session.readVideo();
+  timers[1].fn();
+  assert.equal(session.isClosing, false);
+  metrics.rendered = 1;
+  session.readVideo();
+  assert.equal(session.firstFrame, true);
+  assert.equal(session.rebindingSurface, false);
+  await session.chain;
+});
+
+test('an explicit no-active-peer metrics reply is a disconnect even if the optional center update throws',async()=>{
+  const {session,calls}=setup(c=>c.op==='peer_metrics'?{error:'no_active_peer'}:undefined,{
+    videoMetrics:()=>JSON.stringify(liveMetrics()),center:{updateConnection(){throw Error('stats unavailable');}},
+  });
+  Object.assign(session,{peer:true,answered:true,cursorTargetOs:'mac',legacyEverFrame:true});
+  await session.readMetrics();
+  assert.equal(session.lastFailure,'peer_failed');
+  assert.equal(calls.filter(c=>c.op==='session_cancel').length,1);
+});
+
+test('unexpected native decoder release still closes when optional metrics fail',async()=>{
+  const {session,calls}=setup(c=>c.op==='peer_poll'?{controlOpen:true}:undefined,{
+    videoStatus:()=>'{"released":true,"running":false,"error":0}',videoMetrics:()=>'invalid',
+  });
+  Object.assign(session,{peer:true,answered:true,cursorTargetOs:'mac',legacyEverFrame:true});
+  session.pollTick(session.generation);
+  await session.chain;
+  assert.equal(session.lastFailure,'video/native_released');
+  assert.equal(calls.filter(c=>c.op==='session_cancel').length,1);
+});
+
+test('PC surface guard excludes preview and lock sessions and leaves detached render slots independent', async () => {
+  for (const flow of [{detailOwner: 1}, {directLockIntent: true}]) {
+    const { session, page, leases } = pcRebind();
+    Object.assign(session, flow);
+    page.onSurfaceDestroyed();
+    assert.equal(session.isClosing, true);
+    assert.deepEqual(leases, []);
+    await session.cleanupTask;
+  }
+  let closed = false;
+  const { session, page } = setup(undefined, { pcHost: { supported: true }, detached: { hasPane: () => true } });
+  Object.assign(session, { surface: 'surface', multi: {}, closeMultiPrimary() { closed = true; } });
+  page.syncScreenOn = () => {};
+  page.onSurfaceDestroyed();
+  assert.equal(closed, true);
+  assert.equal(session.isClosing, false);
+  assert.equal(session.rebindingSurface, false);
+});
+
+test('PC detach timeout, account switch, logout and real exits invalidate all pending surface callbacks', async () => {
+  for (const source of ['surface_timeout', 'account_switch', 'logout', 'page_pop', 'window_close']) {
+    const { session, page, timers, view, leases, diag, calls } = pcRebind();
+    page.onSurfaceDestroyed();
+    if (source === 'surface_timeout') timers[0].fn();
+    else if (source === 'account_switch' || source === 'logout') {
+      if (source === 'logout') view.loggedIn = false;
+      else view.wallpaperAccountKey = 'other';
+      session.checkPcAccount();
+    } else if (source === 'page_pop') {
+      Object.assign(page, { dialog: { close() {} }, mic: { observe() {}, dispose() {} }, clearProxyPaste() {},
+        clearToolsTimer() {}, closeTerminal() {}, stopGamepad() {}, releasePageBindings() {} });
+      page.aboutToDisappear();
+    } else session.cancel('user_disconnect',source);
+    assert.equal(session.isClosing, true);
+    page.onSurfaceLoaded();
+    await session.cleanupTask;
+    timers[0].fn();
+    assert.equal(session.rebindingSurface, false);
+    assert.deepEqual(leases, [[73,'']]);
+    assert.equal(calls.filter(c => c.op === 'session_cancel').length, 1);
+    assert.ok(diagnosticText(diag).includes('cancel source=' + source));
+  }
+});
+
+test('exit sources survive real cancellation and each page action is wired separately', async () => {
+  const entry = source('../entryability/EntryAbility.ets');
+  assert.match(entry, /session.cancel\('user_disconnect','window_close'\)/);
+  assert.match(source('DetachedCoordinator.ets'), /!this.hasPane\(\).*'detached_last_close'/);
+  assert.match(desktop, /onBackPress\(\).*requestExit\('back_button'\)/);
+  assert.match(desktop, /onDisconnect:.*requestExit\('toolbar_disconnect'\)/);
+  assert.match(desktop, /bindRemoteClose\(.*requestExit\('titlebar_close'\)/);
+  assert.match(desktop, /id\('cancelConnection'\).*leave\('waiting_back'\)/);
+  for (const source of ['back_button', 'toolbar_disconnect', 'titlebar_close', 'waiting_back', 'detached_last_close',
+    'live_preview_blur', 'lock_screen']) {
+    const { session, diag } = setup();
+    if (source === 'live_preview_blur' || source === 'lock_screen') {
+      Object.assign(session, { detailOwner: 1, detailLock: source === 'lock_screen', windowActive: false });
+      await session.cancelDetailSession(1);
+    } else await session.cancel('user_disconnect', source);
+    assert.ok(diagnosticText(diag).includes('cancel source=' + source));
+  }
+});
+
+test('session diagnostics allow only fixed labels and numbers even for hostile input', () => {
+  const { session, diag } = setup();
+  const addresses = [[10,2,3,4],['010',0,0,1],[172,'016',5,7],[100,64,0,1],[192,168,2,9],[169,254,3,4]]
+    .map(parts => parts.join('.'));
+  const secret = 'token=hidden password=pw user' + '@example.net ' + key + ' ' + path.resolve('private', 'file') + ' ' + addresses[0];
+  diag.addSession(1, 'cancel', secret);
+  diag.addSession(1, secret, secret);
+  diag.addSession(1, 'inventory_rejected', secret);
+  diag.addContext(1, secret, secret);
+  diag.addDecoder(1, -7, -8, 10, 9);
+  diag.addDecoder(1, secret, secret, secret, secret, secret);
+  diag.addTransport(1, secret, secret, secret, secret);
+  for (const ip of addresses) {
+    diag.addJoin(secret, { 'x-param-vn': ip, 'x-param-vc': secret }, 200, 10, secret, 1);
+    assert.ok(!diagnosticText(diag).includes(ip));
+  }
+  for (const [target,role] of [['mac','assist'],['harmony','watch'],['win','filesOnly']]) {
+    Object.assign(session, { selected: role==='assist'?'assistance':key, cursorTargetOs: target,
+      harmonyTargetKey: target==='harmony'?key:'', watch: role==='watch', filesOnly: role==='filesOnly' });
+    session.recordContext();
+    assert.ok(diagnosticText(diag).includes('target_platform=' + target + ' role=' + role));
+  }
+  const report = diag.render(secret, secret, secret);
+  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.6/);
+  assert.match(report, /decoder_error code=-7 system=-8 decoded=10 rendered=9/);
+  assert.doesNotMatch(report, /hidden|token=|password=|example\.net|a{64}|private/);
+  for (const ip of addresses) assert.ok(!report.includes(ip));
+});
+
+test('multi-video stats exceptions do not close a room or swallow an ICE disconnect',async()=>{
+  let failed=false;
+  const {session,diag,advanceTime}=setup(c=>c.op==='peer_poll'?
+    {controlOpen:true,iceState:failed?'disconnected':'connected'}:undefined);
+  Object.assign(session,{peer:true,answered:true,cursorTargetOs:'mac',multi:{
+    async poll(){},snapshot(){return {streams:[],screens:[]};},log(){throw Error('bad optional stats');},seal(){},
+    async dispose(){},
+  }});
+  session.pollTick(session.generation);
+  await session.chain;
+  assert.equal(session.isClosing,false);
+  assert.equal(session.busy,true);
+  assert.match(diagnosticText(diag),/stats_skipped reason=rtp_stats/);
+  failed=true;
+  advanceTime(1100);
+  session.pollTick(session.generation);
+  await session.chain;
+  assert.equal(session.lastFailure,'peer_failed');
+});
+
+test('malformed or throwing optional stats never escape pollTick, genuine decoder errors still close', async () => {
+  for (const failure of ['video_status','video_metrics','peer_metrics','loss','sample','video_stats','rtp_stats','display_frame']) {
+    let broken = true;
+    const fault = () => { throw new Error('private-stats'); };
+    const ctx = setup(c => {
+      if (c.op === 'peer_poll') return { controlOpen: true, mediaPackets: 10 };
+      if (c.op === 'peer_metrics') {
+        if (broken && failure === 'peer_metrics') fault();
+        return { ...sampleNetwork(goodList()), loss: {lossPercent: broken && failure === 'loss'?'private-stats':null} };
+      }
+    }, {
+      videoMetrics: () => broken && failure==='video_metrics'?'invalid':JSON.stringify(liveMetrics()),
+      videoStatus: () => broken && failure==='video_status'?'invalid':videoState(),
+      center: { sample() { if(broken && failure==='sample') fault(); },
+        updateConnection() { if(broken && failure==='rtp_stats') fault(); } },
+      hilog: { info(_,tag,fmt) { if(broken && failure==='video_stats' && fmt.startsWith('video_stats=')) fault(); },
+        warn() {}, error() {} },
+    });
+    const { session, calls, diag } = ctx;
+    Object.assign(session, { peer:true, answered:true, legacyEverFrame:true, displayEpoch:2, cursorTargetOs:'mac' });
+    if (failure === 'display_frame') session.logDisplayFrame = () => { if (broken) fault(); };
+    session.pollTick(session.generation);
+    await session.chain;
+    assert.match(diagnosticText(diag), /stats_skipped/, failure);
+    assert.doesNotMatch(diagnosticText(diag), /private-stats|cancel source=/);
+    assert.equal(session.busy, true);
+    broken = false;
+    ctx.advanceTime(1200);
+    session.pollTick(session.generation);
+    await session.chain;
+    assert.equal(session.firstFrame, true);
+    assert.equal(calls.some(c=>c.op==='session_cancel'), false);
+  }
+  const { session, diag } = setup(c => c.op==='peer_poll'?{controlOpen:true}:undefined,
+    { videoStatus: ()=>'{"error":-8,"systemCode":-67,"decoded":12,"rendered":10}', videoMetrics: ()=>'bad' });
+  Object.assign(session, { peer:true, answered:true });
+  session.pollTick(session.generation);
+  await session.chain;
+  assert.match(diagnosticText(diag), /decoder_error code=-8 system=-67 decoded=12 rendered=10/);
+  assert.match(diagnosticText(diag), /cancel source=video_failure/);
+});
 
 test('platform conflict before peer creation refreshes our participant and compensates leave once',async()=>{
   const events=[];
@@ -479,7 +888,7 @@ test('Mac release and media teardown revoke clipboard before cloud leave',async(
   assert.match(watch,/p\.state\.hold\.stop\(\)[\s\S]*clipboard\.lock\(\)\.unwrap\(\)\.disable\(\)[\s\S]*if !p\.mac_target \{let _=microphone/);
   assert.match(peer,/generation\.changed\(\)=>break,[\s\S]*?send_text_bytes\(&packet\)/);
   const input=peer.slice(peer.indexOf('async fn input('),peer.indexOf('async fn touch_send('));
-  assert.match(input,/starts_hold\(&event,p\.mac_target\)\{transmit_one\(p,&InputEvent::Heartbeat\)\.await\?;\}[\s\S]*?transmit\(p,&event\)\.await\?;[\s\S]*?hold\.sent/);
+  assert.match(input,/starts_hold\(&event,p\.mac_target\)\{transmit_one\(p,&InputEvent::Heartbeat,Some\(command\)\)\.await\?;\}[\s\S]*?transmit\(p,&event,Some\(command\)\)\.await\?;[\s\S]*?hold\.sent/);
   assert.match(peer,/if !\*held\.borrow_and_update\(\)[\s\S]*?held\.changed\(\)=>continue/);
   assert.match(peer,/Ice::Disconnected\|Ice::Failed\|Ice::Closed=>\{[\s\S]*?observed\.hold\.stop\(\)[\s\S]*?observed\.clipboard\.lock\(\)\.unwrap\(\)\.disable\(\)/);
   assert.match(peer,/p\.mac_target && p\.room_generation==generation[\s\S]*?p\.ending=true/);
@@ -636,6 +1045,39 @@ test('Mac TERM and Message 27 gates stay owned-desktop only and preserve stop-be
   assert.match(terminalClient,/v\.get\("session_id"\)\.or_else\(\|\| v\.get\("sessionId"\)\)/);
 });
 
+test('Mac modifier changes require platform 4 and release inputs on change, blur, platform switch and exit', async () => {
+  const {session,page,calls}=setup(undefined,{TrackpadEnd:{Reset:0}});
+  const saved=[];
+  Object.assign(session,{cursorTargetOs:'mac',peer:true,macTools:false,macPublisher4:false});
+  delete page.safeReset;
+  Object.assign(page,{macModifierMode:'standard',hardwareGates(){},clearLocal(){},clearProxyPaste(){},
+    preferences:{saveMacModifierMode:async mode=>{saved.push(mode);return true;}}});
+  await page.changeMacModifierMode('ctrl');
+  assert.equal(session.effectiveMacModifierMode,'standard','OS-name fallback alone cannot enable swapping');
+  assert.deepEqual(saved,[]);
+  session.macPublisher4=true;
+  await page.changeMacModifierMode('ctrl');
+  await session.chain;
+  assert.equal(session.effectiveMacModifierMode,'ctrl');
+  assert.equal(calls.filter(c=>c.op==='peer_release_all').length,1);
+  session.macPublisher4=false;
+  assert.equal(session.effectiveMacModifierMode,'standard');
+  session.macTools=true;
+  await page.changeMacModifierMode('alt');
+  assert.equal(session.effectiveMacModifierMode,'alt');
+  page.canvasBlur();
+  session.applyCursorTarget('win');
+  await session.chain;
+  assert.equal(calls.filter(c=>c.op==='peer_release_all').length,4);
+  assert.equal(session.effectiveMacModifierMode,'standard');
+  await page.changeMacModifierMode('ctrl');
+  assert.deepEqual(saved,['ctrl','alt']);
+  await session.cancel('user_exit');
+  const ops=calls.map(c=>c.op);
+  assert.equal(ops.filter(op=>op==='peer_release_all').length,5);
+  assert.ok(ops.lastIndexOf('peer_release_all')<ops.indexOf('peer_close'));
+});
+
 test('Mac selection disables Windows helpers before video setup and does not leak into the next session', async () => {
   const {session,calls}=setup(command=>command.op==='select_device'
     ? {selectionValid:true,macTarget:command.deviceKey===key,harmonyHost:false} : undefined);
@@ -751,7 +1193,7 @@ function surfaceHarness() {
       return accept;
     },
     videoStatus: () => JSON.stringify({ generation: 77, ready: true, running: true }),
-    videoMetrics: () => JSON.stringify({ rendered, renderedEpoch: 3, videoEpoch: 3, width: 1280, height: 720 }),
+    videoMetrics: () => JSON.stringify({ generation: 77, rendered, renderedEpoch: 3, videoEpoch: 3, width: 1280, height: 720 }),
     setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
     clearTimeout(id) { timers[id - 1].cleared = true; },
     async invokeNative(raw, _, slot) {
@@ -780,10 +1222,10 @@ test('mobile decoder rebinds across either lifecycle ordering, gates input until
     assert.ok(session.busy && !session.isClosing);
     assert.equal(session.firstFrame, false);
     assert.equal(session.sendInput(mouse), false);
-    if (loadFirst) page.onSurfaceReady();
+    if (loadFirst) page.onSurfaceLoaded();
     session.resumeMobileDesktop(Promise.resolve());
-    if (!loadFirst) page.onSurfaceReady();
-    page.onSurfaceReady();
+    if (!loadFirst) page.onSurfaceLoaded();
+    page.onSurfaceLoaded();
     session.surfaceDestroyed('100');
     assert.deepEqual(updates, [[77, ''], [77, '101']]);
     assert.equal(session.sendInput(mouse), false);
@@ -805,7 +1247,7 @@ test('rebind failure or foreground frame timeout takes the single recovery path 
     ctx.page.onSurfaceDestroyed();
     ctx.session.resumeMobileDesktop(Promise.resolve());
     if (refuse) ctx.refuse();
-    ctx.page.onSurfaceReady();
+    ctx.page.onSurfaceLoaded();
     if (!refuse) ctx.timers.at(-1).fn();
     await ctx.session.cleanupTask;
     assert.equal(ctx.session.lastFailure, 'surface_destroyed');
@@ -822,14 +1264,14 @@ test('an interrupted rebind ignores the previous foreground deadline and preserv
   session.suspendMobileDesktop();
   page.onSurfaceDestroyed();
   session.resumeMobileDesktop(Promise.resolve());
-  page.onSurfaceReady();
+  page.onSurfaceLoaded();
   const prior = timers.at(-1);
   session.suspendMobileDesktop();
   session.resumeMobileDesktop(Promise.resolve());
   prior.fn();
   assert.equal(session.isClosing, false);
   page.onSurfaceDestroyed();
-  page.onSurfaceReady();
+  page.onSurfaceLoaded();
   draw();
   timers.forEach(timer => timer.fn());
   assert.deepEqual(updates, [[77, ''], [77, '101'], [77, ''], [77, '101']]);

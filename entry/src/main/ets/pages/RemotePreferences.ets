@@ -4,6 +4,7 @@ import { TouchMode } from './MobileTouch';
 import { RemoteInputPreferences, normalizeInputPreferences } from './RemoteInteractionModel';
 import { FPS_TIERS } from './FrameRate';
 import { KeyboardDockOffset } from './KeyboardShortcutModel';
+import { MacModifierMode } from './HardwareInputModel';
 
 // Local interaction preferences and the last explicitly selected FPS for each owned target.
 export class RemotePreferences {
@@ -228,6 +229,24 @@ export class RemotePreferences {
     const next=value===3?3:1;
     const job=this.tail.then(async()=>{try{const store=this.getStore();store.putSync('videoChroma',next);await store.flush();return true;}catch(_){return false;}});
     this.tail=job;return job;
+  }
+  loadMacModifierMode():MacModifierMode {
+    try {
+      const value=this.getStore().getSync('macModifierMode','standard');
+      return value==='ctrl'||value==='alt'?value:'standard';
+    } catch (_) {return 'standard';}
+  }
+  saveMacModifierMode(mode:MacModifierMode):Promise<boolean> {
+    const next=this.tail.then(async()=>{
+      try {
+        const store=this.getStore();
+        const previous=this.loadMacModifierMode();
+        store.putSync('macModifierMode',mode);
+        try {await store.flush();return true;}
+        catch (_) {store.putSync('macModifierMode',previous);return false;}
+      } catch (_) {return false;}
+    });
+    this.tail=next;return next;
   }
   loadExternalKeyboard(defaultValue:boolean):boolean {
     try {const value=this.getStore().getSync('externalKeyboard',defaultValue);return typeof value==='boolean'?value:defaultValue;} catch (_) {return defaultValue;}

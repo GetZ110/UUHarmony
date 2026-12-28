@@ -3,6 +3,23 @@
 namespace {
 using s5video::DecodeSize;
 
+constexpr bool RebindLease()
+{
+    s5video::SurfaceLease lease{11,11,0};
+    lease.requested = 0;
+    if (!lease.Holds(11) || lease.Holds(0)) return false;
+    lease.binding = lease.requested = 22;
+    lease.requested = 33; // another detach/attach during SetSurface
+    if (!lease.Holds(11) || !lease.Holds(22) || !lease.Holds(33)) return false;
+    lease.FinishBinding(true);
+    if (lease.Holds(11) || !lease.Holds(22) || !lease.Holds(33)) return false;
+    lease.binding = 33;
+    lease.requested = 0;
+    lease.FinishBinding(false);
+    return lease.Holds(22) && !lease.Holds(33);
+}
+static_assert(RebindLease());
+
 constexpr int HeightForWidth(int width, int64_t bound)
 {
     return static_cast<int>(std::min<int64_t>(width <= 2160 ? 3840 : 2160, bound));

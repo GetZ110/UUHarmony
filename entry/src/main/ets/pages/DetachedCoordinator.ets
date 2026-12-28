@@ -81,7 +81,7 @@ class DetachedCoordinator {
   const e=this.lookup(lease),multi=session.multi;if(!e||e.closing){return;}if(merge&&(!session.primarySurfaceAvailable||!await windowPolicy.showMainWindow())){throw new Error('主窗口不可用');}if(this.lookup(lease)!==e||e.closing||session.multi!==multi){return;}e.closing=true;e.focused=false;this.changed();
   try{await multi?.revoke(lease);if(multi&&e.surface){await multi.close(e.screenId,e.slot);}if(this.lookup(lease)!==e||session.multi!==multi){return;}session.detachedReleased(e.screenId);
    if(merge&&session.busy&&!await session.switchMultiPrimary(e.screenId)){session.registerDetachedScreen(e.screenId,e.slot);if(multi&&e.surface){await multi.open(e.screenId,e.slot,e.surface);}throw new Error('merge_failed');}
-   this.abandon(e);if(session.busy&&session.primaryScreenId<0&&!this.hasPane()){await session.cancel('user_disconnect');}
+   this.abandon(e);if(session.busy&&session.primaryScreenId<0&&!this.hasPane()){await session.cancel('user_disconnect','detached_last_close');}
   }catch(error){e.closing=false;this.changed();throw new Error((error as Error).message||'screen_close_failed');}
  }
  disconnected():void{const values:DetachedLease[]=[];this.entries.forEach((e:DetachedLease)=>values.push(e));this.entries.clear();values.forEach((e:DetachedLease)=>{clearTimeout(e.timer);session.detachedReleased(e.screenId);e.finish('远程会话已结束。');e.terminate?.();});this.changed();}

@@ -1,10 +1,20 @@
 import { MobileInput, RemoteInput } from './MobileInput';
 
+export type MacModifierMode = 'standard' | 'ctrl' | 'alt';
+
 // KeyCode values are from the installed API26 @ohos.multimodalInput.keyCode.d.ts.
 // These are physical Windows VK positions; text/IME entry remains in TextInput.
 // System Home/Back/power/media keys and ambiguous locale symbols stay local.
-export function harmonyKeyToVk(code:number,mac:boolean=false):number|undefined {
+export function harmonyKeyToVk(code:number,mac:boolean=false,mode:MacModifierMode='standard'):number|undefined {
   if(!Number.isInteger(code)){return undefined;}
+  // Swap only physical modifier positions, preserving left/right. Soft keys
+  // and saved shortcuts already contain the intended logical VKs.
+  if(mac && mode!=='standard'){
+    const physical=mode==='ctrl'?2072:2045;
+    const logical=mode==='ctrl'?162:164;
+    if(code===physical||code===physical+1){return 91+(code-physical);}
+    if(code===2076||code===2077){return logical+(code-2076);}
+  }
   if(code>=2000&&code<=2009){return 48+code-2000;}
   if(code>=2017&&code<=2042){return 65+code-2017;}
   if(code>=2090&&code<=2101){return 112+code-2090;}
@@ -52,7 +62,24 @@ export class HardwareInput {
   private lastAtomicRepeatAt:number=0;
   private congested:()=>boolean=()=>false;
   private macTarget:()=>boolean;
+  private keyboardDevice:string='';
+  private keyboardMac:boolean=false;
+  private modifierMode:MacModifierMode='standard';
   constructor(sink:(events:RemoteInput[])=>boolean,macTarget:()=>boolean=()=>false){this.macTarget=macTarget;this.sink=sink;this.pointer=new MobileInput(sink);}
+  setKeyboardContext(device:string,mode:MacModifierMode):boolean {
+    const mac=this.macTarget();
+    const next:MacModifierMode=mac?mode:'standard';
+    if(device===this.keyboardDevice&&mac===this.keyboardMac&&next===this.modifierMode){return true;}
+    // Release the VKs recorded on Down before accepting a different mapping.
+    // A failed sink requires the owning window's native release-all fallback.
+    if(this.keys.size>0&&!this.cancel()){return false;}
+    this.keyboardDevice=device;this.keyboardMac=mac;this.modifierMode=next;
+    return true;
+  }
+  physicalCaptureExit(code:number):boolean {
+    return harmonyKeyToVk(code)===13&&(this.keys.has(2072)||this.keys.has(2073))&&
+      (this.keys.has(2045)||this.keys.has(2046));
+  }
   private allowed():boolean{return this.capture&&this.focused&&this.ready;}
   setGate(capture:boolean,focused:boolean,ready:boolean):void {
     const next=capture&&focused&&ready;
@@ -64,7 +91,7 @@ export class HardwareInput {
   key(code:number,down:boolean):boolean {
     if(!this.allowed()){return false;}
     const held=this.keys.get(code);
-    const vk=held??harmonyKeyToVk(code,this.macTarget());if(vk===undefined){return false;}
+    const vk=held??harmonyKeyToVk(code,this.macTarget(),this.modifierMode);if(vk===undefined){return false;}
     if(down){
       // Native already suppresses duplicate presses. Consume OS auto-repeat
       // locally rather than generating artificial key-up transitions.

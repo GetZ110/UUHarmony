@@ -54,6 +54,7 @@ struct DetachedView {
   private controller: XComponentController = new XComponentController();
   private off: () => void = () => {};
   private offSession: () => void = () => {};
+  private offKeyboardContext: () => void = () => {};
   private canvasFocused: boolean = false;
   private input:HardwareInput=new HardwareInput((events:RemoteInput[])=>this.dispatchOwned('hardware',events),()=>session.macTarget);
   private sendNative(events:RemoteInput[]):boolean {const pane=detached.lookup(this.lease);return !!pane&&!!session.multi&&session.multi.send(pane.screenId,this.lease,events);}
@@ -107,6 +108,7 @@ struct DetachedView {
 
 
   aboutToAppear(): void {
+    this.offKeyboardContext=session.observeInputReset(()=>this.syncKeyboardContext());
     this.offVirtualAccount=client.monitor((view:AuthView)=>{const scope=view.loggedIn?(view.wallpaperAccountKey||'unavailable'):'offline';if(this.virtualAccount&&scope!==this.virtualAccount){this.releaseWindowInputs();this.virtualKeysOn=false;this.virtualPlan=undefined;}this.virtualAccount=scope;});
     this.offCoordinator = detached.observe(() => { this.updateScreenShortcuts(); this.gate(); });
     this.policy = detached.getPolicy(this.lease);
@@ -162,6 +164,7 @@ struct DetachedView {
     this.policy?.applyRemote(false);
     this.off();
     this.offSession();
+    this.offKeyboardContext();
     this.input.resetLocal();
     detached.focus(this.lease, false);
   }
@@ -174,7 +177,11 @@ struct DetachedView {
     }
   }
 
+  private syncKeyboardContext():void {
+    if(!this.input.setKeyboardContext(session.selected,session.effectiveMacModifierMode)){this.releaseWindowInputs();}
+  }
   private gate(): void {
+    this.syncKeyboardContext();
     const pane = detached.lookup(this.lease);
     const gateLog = (pane?.focused ? '1' : '0') + (this.canvasFocused ? '1' : '0') + (this.ready ? '1' : '0') + (session.multi?.isOwner(this.screenId, this.lease) ? '1' : '0');
     if (gateLog !== this.lastGateLog) {

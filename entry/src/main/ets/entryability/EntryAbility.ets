@@ -41,7 +41,7 @@ export default class EntryAbility extends UIAbility {
     try{
       if(current!==this.mainWindow||this.destroyed){return;}
       if(primaryOnly){await session.closeMultiPrimary();}
-      else if(session.busy){await session.cancel('user_disconnect');}
+      else if(session.busy){await session.cancel('user_disconnect','window_close');}
       if(current!==this.mainWindow||this.destroyed){return;}
       try{if(await this.tray?.hide()){return;}}catch(_){}
       if(current===this.mainWindow&&!this.destroyed){await current.minimize();}

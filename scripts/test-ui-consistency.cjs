@@ -1147,8 +1147,8 @@ test('all devices use system symbols, only confirmed tablets use pad', () => {
 
 test('leave seals input and the renderer before back, keeps the acknowledged room-clear window', () => {
   const desktop = page('RemoteDesktop'), client = page('SessionClient');
-  const leave = desktop.slice(desktop.indexOf('  private leave():void'), desktop.indexOf('  private restoreViewModes()'));
-  assert.match(leave, /this.exitPending=true;[\s\S]*session.cancel\('user_disconnect'\)[\s\S]*windowPolicy.applyRemote\(false\);[\s\S]*getRouter\(\).back\(\)/);
+  const leave = desktop.slice(desktop.indexOf('  private leave(source:string='), desktop.indexOf('  private restoreViewModes()'));
+  assert.match(leave, /this.exitPending=true;[\s\S]*session.cancel\('user_disconnect',source\)[\s\S]*windowPolicy.applyRemote\(false\);[\s\S]*getRouter\(\).back\(\)/);
   assert.doesNotMatch(leave, /await |setTimeout|\.then\(/);
   assert.equal(desktop.match(/getRouter\(\).back\(/g)?.length, 1);
   assert.match(desktop, /if\(this.exitPending\|\|!surface\)\{return;\}\s*if\(session.isClosing\)\{session.clearPrimarySurface\(surface\)/);

@@ -18,7 +18,6 @@ interface DiagEvent {
   phase: string;
   sdkCode: number;
   detail?: string;
-  gapMs?: number;
 }
 
 export interface JoinRequestProfile {
@@ -28,15 +27,27 @@ export interface JoinRequestProfile {
   build: string;
 }
 
+// Set explicitly for each prerelease. The bundle version stays independent.
+const BUILD_TAG: string = 'v1.2.11-macos-beta.6';
+const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
+  'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
+  'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
+const SESSION_SOURCES: string[] = ['back_button', 'toolbar_disconnect', 'waiting_back', 'titlebar_close',
+  'window_close', 'live_preview_blur', 'live_preview_close', 'lock_screen', 'detached_last_close',
+  'disconnect_all', 'terminal_return', 'page_pop', 'account_switch', 'logout', 'tray_exit', 'surface_destroyed',
+  'surface_rebind_failed', 'surface_timeout', 'application_background', 'window_stage_destroyed',
+  'application_destroyed', 'desktop_reconnect', 'codec_fallback', 'user_cancel', 'user_disconnect',
+  'control_channel_closed', 'peer_failed', 'peer_poll_failure', 'join_transport_failure', 'remote_socket_closed',
+  'video_failure', 'media_error', 'connecting', 'awaiting_frame', 'display_change', 'retry', 'rendered',
+  'failure', 'surface', 'no_primary', 'screen_inventory_empty', 'screen_current_filtered', 'screen_type_missing',
+  'screen_current_not_in_inventory', 'screen_geometry_missing', 'screen_track_invalid', 'screen_inventory_limit',
+  'screen_id_invalid_or_duplicate', 'screen_name_utf8', 'screen_name_limit', 'screen_message_limit',
+  'screen_invalid_wire', 'peer_metrics', 'video_stats', 'video_status', 'video_metrics', 'display_frame',
+  'rtp_stats', 'none', 'user_exit', 'surface_destroy', 'auto_recover', 'manual_retry', 'remote_page_closed',
+  'ws_reset', 'websocket_transport_error', 'remote_socket_lost', 'signal_timeout', 'signal_closed',
+  'handshake_deadline', 'primary_retry', 'transport_change', 'text_limit', 'binary_limit'];
 const MAX_EVENTS: number = 80;
 const MAX_REPORT_CHARS: number = 16 * 1024;
-const SESSION_EVENTS: string[] = ['onBackground', 'onForeground', 'surface_destroy', 'surface_ready',
-  'surface_rebind', 'surface_frame', 'heartbeat', 'stopRust', 'cancel', 'reconnect'];
-const SESSION_SOURCES: string[] = ['none', 'user_exit', 'surface_destroy', 'surface_rebind_failed', 'account_switch',
-  'logout', 'auto_recover', 'manual_retry', 'codec_fallback', 'application_background', 'application_destroyed',
-  'window_stage_destroyed', 'remote_page_closed', 'ws_reset', 'websocket_transport_error', 'remote_socket_closed',
-  'remote_socket_lost', 'signal_timeout', 'signal_closed', 'peer_failed', 'control_channel_closed', 'peer_poll_failure',
-  'handshake_deadline', 'join_transport_failure', 'primary_retry', 'transport_change', 'text_limit', 'binary_limit'];
 const REASONS: string[] = ['controller_version_too_low', 'empty_or_missing', 'unrecognized'];
 const WS_DETAILS: string[] = ['http', 'tls', 'timeout', 'refused', 'reset', 'eof', 'io',
   'protocol', 'url', 'limit', 'invalid', 'send_failed', 'send_timeout', 'closed', 'none'];
@@ -67,7 +78,16 @@ function safeVersion(value: string | undefined): string {
   if (value === undefined || value.length < 5 || value.length > 32) {
     return 'invalid';
   }
-  return /^\d{1,4}(\.\d{1,4}){1,3}$/.test(value) ? value : 'invalid';
+  if (!/^\d{1,4}(\.\d{1,4}){1,3}$/.test(value)) { return 'invalid'; }
+  const parts = value.split('.');
+  if (parts.length === 4) {
+    const first = Number(parts[0]);
+    const second = Number(parts[1]);
+    if (first === 10 || first === 127 || (first === 192 && second === 168) ||
+        (first === 169 && second === 254) || (first === 172 && second >= 16 && second <= 31) ||
+        (first === 100 && second >= 64 && second <= 127)) { return 'invalid'; }
+  }
+  return value;
 }
 
 function safeBuild(value: string | undefined): string {
@@ -125,18 +145,6 @@ export class ConnectionDiagnostics {
   private events: DiagEvent[] = [];
   private began: number = Date.now();
 
-  // Do not pass arbitrary native error strings or identifiers into the event ring.
-  addSession(epoch: number, event: string, source: string = 'none', gapMs: number = 0): void {
-    this.push({
-      at: Date.now(), tag: 'session', event: SESSION_EVENTS.includes(event) ? event : 'unknown',
-      epoch: Number.isInteger(epoch) && epoch >= 0 && epoch <= 999999 ? epoch : 0,
-      kind: '', platform: '', platformWire: '', version: '', build: '', phase: '',
-      httpStatus: 0, apiCode: -1, sdkCode: 0,
-      reason: SESSION_SOURCES.includes(source) ? source : 'other',
-      gapMs: Number.isSafeInteger(gapMs) && gapMs >= 0 && gapMs <= 86400000 ? gapMs : 0
-    });
-  }
-
   // Process-local cache scope only. Never emit netId, an endpoint or interface details here.
   networkScope(): string {
     try {
@@ -146,6 +154,60 @@ export class ConnectionDiagnostics {
       if (!types.length || !iface || net.netId <= 0) { return ''; }
       return net.netId + '/' + types.slice().sort().join('+') + '/' + iface;
     } catch (_) { return ''; }
+  }
+
+  private lastStates: Map<string, string> = new Map<string, string>();
+  private stateEpoch: number = -1;
+
+  // Only fixed vocabulary and bounded numeric counters enter the report. Never
+  // pass through raw bridge JSON, error messages, screen names or identifiers.
+  private record(epoch: number, event: string, detail: string, group: string): void {
+    const id = safeCode(epoch);
+    if (id !== this.stateEpoch) {
+      this.stateEpoch = id;
+      this.lastStates.clear();
+    }
+    if (group && this.lastStates.get(group) === event + detail) { return; }
+    if (group) { this.lastStates.set(group, event + detail); }
+    this.push({ at: Date.now(), tag: 'session', epoch: id, event: event, detail: detail,
+      kind: '', platform: '', platformWire: '', version: '', build: '', httpStatus: 0,
+      apiCode: -1, reason: '', phase: '', sdkCode: 0 });
+  }
+
+  addSession(epoch: number, event: string, source: string = '', gapMs: number = 0): void {
+    if (!SESSION_EVENTS.includes(event)) { return; }
+    const value = SESSION_SOURCES.includes(source) ? source : 'other';
+    const gap = Number.isSafeInteger(gapMs) && gapMs >= 0 && gapMs <= 86400000 ? gapMs : 0;
+    const isSource = event === 'cancel' || event === 'stopRust' || event === 'reconnect';
+    const detail = event === 'heartbeat' ? ' gapMs=' + gap :
+      (!source || source === 'none' ? '' : (isSource ? ' source=' : ' reason=') + value);
+    const group = event.startsWith('mask_') ? 'mask' : event.startsWith('inventory_') ? 'inventory' :
+      event === 'stats_skipped' ? event + value : event === 'first_render' ? event : '';
+    this.record(epoch, event, event.startsWith('inventory_') ? detail + ' message=7' : detail, group);
+  }
+
+  addContext(epoch: number, platform: string, role: string): void {
+    const target = ['mac', 'win', 'harmony'].includes(platform) ? platform : 'unknown';
+    const mode = ['desktop', 'watch', 'assist', 'filesOnly', 'lock', 'catalog', 'terminal', 'portMapping']
+      .includes(role) ? role : 'unknown';
+    this.record(epoch, 'session', ' target_platform=' + target + ' role=' + mode, 'context');
+  }
+
+  addTransport(epoch: number, open: boolean, echo: boolean, packets: number, units: number): void {
+    const control = open ? 'open' : 'closed';
+    const rtp = packets > 0 ? 'received' : 'waiting';
+    this.record(epoch, 'transport', ' CONTROL=' + control + ' echo=' + (echo ? 1 : 0) +
+      ' RTP=' + rtp + ' AU=' + (units > 0 ? 'received' : 'waiting'), 'transport');
+  }
+
+  addDecoder(epoch: number, error: number, system: number, decoded: number, rendered: number, stage: string = ''): void {
+    const code = (n: number): number => Number.isInteger(n) && n >= -2147483648 && n <= 2147483647 ? n : 0;
+    // A recovered codec can retain the first failure as its frame counters grow.
+    if (this.stateEpoch === epoch && this.lastStates.has('decoder') && !error) { return; }
+    const location = ['RebindWindow', 'RebindSurface', 'RenderOutputBuffer', 'CreateNativeWindow', 'SetSurface',
+      'SetVideoOrientation', 'Start', 'Configure', 'PushInputBuffer', 'OnError'].includes(stage) ? stage : 'unknown';
+    this.record(epoch, 'decoder_error', ' code=' + code(error) + ' system=' + code(system) +
+      ' decoded=' + safeCode(decoded) + ' rendered=' + safeCode(rendered) + ' stage=' + location, 'decoder');
   }
 
   addJoin(kind: string, headers: Record<string, string>, httpStatus: number, apiCode: number,
@@ -248,6 +310,7 @@ export class ConnectionDiagnostics {
 
   clear(): void {
     this.events = [];
+    this.lastStates.clear();
     this.began = Date.now();
   }
 
@@ -255,15 +318,15 @@ export class ConnectionDiagnostics {
     return this.events.length;
   }
 
-  render(appVersion: string, device: string, env: string = ''): string {
+  render(appVersion: string, device: string): string {
     const lines: string[] = [];
     lines.push('UUHarmony connection diagnostics (local only)');
     lines.push('generated: ' + clock(Date.now()));
-    lines.push('app: ' + appVersion);
-    lines.push('device: ' + device);
-    if (env.length > 0) {
-      lines.push(env);
-    }
+    const version = /^(\d{1,4}(?:\.\d{1,4}){2})\((\d{1,10})\)$/.exec(appVersion);
+    lines.push('app: ' + (version ? version[0] : 'unknown') + ' buildTag=' + BUILD_TAG);
+    const type = device.split(' / ').pop() || '';
+    lines.push('device: ' + (['phone', 'tablet', '2in1', 'pc', 'default', 'wearable', 'tv'].includes(type) ? type : 'unknown'));
+    lines.push(this.environment());
     lines.push('---');
     lines.push('reason=unrecognized means the current whitelist cannot classify this rejection; it does not rule out a version problem.');
     lines.push('after_engineio requires the Rust signaling core to confirm Engine.IO; a received message alone stays post_upgrade_waiting_engineio.');
@@ -273,17 +336,15 @@ export class ConnectionDiagnostics {
     for (let i = 0; i < this.events.length; i++) {
       const e: DiagEvent = this.events[i];
       const at: string = ((e.at - this.began) / 1000).toFixed(2) + 's';
-      if (e.tag === 'join') {
+      if (e.tag === 'session') {
+        lines.push('[' + at + '] epoch=' + e.epoch + ' ' + e.event + (e.detail || ''));
+      } else if (e.tag === 'join') {
         lines.push('[' + at + '] join attempt=' + e.epoch + ' kind=' + e.kind +
           ' platform=' + e.platform +
           ' wire=' + e.platformWire + ' version=' + e.version + ' build=' + e.build +
           ' http=' + e.httpStatus + ' code=' + e.apiCode + ' reason=' + e.reason);
       } else if (e.tag === 'version') {
         lines.push('[' + at + '] version override=' + e.event);
-      } else if (e.tag === 'session') {
-        lines.push('[' + at + '] session epoch=' + e.epoch + ' event=' + e.event +
-          (e.reason === 'none' ? '' : ' source=' + e.reason) +
-          (e.event === 'heartbeat' ? ' gapMs=' + e.gapMs : ''));
       } else if (e.tag === 'probe') {
         lines.push('[' + at + '] ws_probe profile=' + e.kind + ' result=' + e.event +
           ' sdk=' + e.sdkCode + ' http=' + e.httpStatus +
@@ -296,7 +357,8 @@ export class ConnectionDiagnostics {
     }
     let text: string = lines.join('\n');
     if (text.length > MAX_REPORT_CHARS) {
-      text = text.slice(text.length - MAX_REPORT_CHARS);
+      const head = lines.slice(0, 5).join('\n') + '\n...\n';
+      text = head + text.slice(head.length - MAX_REPORT_CHARS);
     }
     return text;
   }
@@ -312,7 +374,7 @@ export class ConnectionDiagnostics {
 
   private deviceLabel(): string {
     try {
-      return deviceInfo.osFullName + ' / ' + deviceInfo.deviceType;
+      return deviceInfo.deviceType;
     } catch (err) {
       return 'unknown';
     }
@@ -321,19 +383,9 @@ export class ConnectionDiagnostics {
   private environment(): string {
     const lines: string[] = [];
     try {
-      lines.push('env os=' + deviceInfo.osFullName + ' display=' + deviceInfo.displayVersion +
-        ' dist=' + deviceInfo.distributionOSName + ' ' + deviceInfo.distributionOSVersion +
-        ' api=' + deviceInfo.sdkApiVersion + ' first=' + deviceInfo.firstApiVersion +
-        ' rel=' + deviceInfo.osReleaseType);
+      lines.push('env api=' + safeCode(deviceInfo.sdkApiVersion) + ' first=' + safeCode(deviceInfo.firstApiVersion));
     } catch (err) {
       lines.push('env os=unavailable');
-    }
-    try {
-      lines.push('env model=' + deviceInfo.brand + '/' + deviceInfo.marketName + '/' + deviceInfo.productModel +
-        ' type=' + deviceInfo.deviceType + ' chip=' + deviceInfo.chipType +
-        ' abi=' + deviceInfo.abiList + ' secpatch=' + deviceInfo.securityPatchTag);
-    } catch (err) {
-      lines.push('env model=unavailable');
     }
     try {
       const net = connection.getDefaultNetSync();
@@ -342,16 +394,9 @@ export class ConnectionDiagnostics {
       const map: string[] = ['cellular', 'wifi', 'bluetooth', 'ethernet', 'vpn'];
       for (let i = 0; i < cap.bearerTypes.length; i++) {
         const bearer: number = cap.bearerTypes[i] as number;
-        names.push(bearer >= 0 && bearer < map.length ? map[bearer] : 'bearer' + bearer);
+        names.push(bearer >= 0 && bearer < map.length ? map[bearer] : 'other');
       }
-      let iface: string = '';
-      try {
-        iface = connection.getConnectionPropertiesSync(net).interfaceName;
-      } catch (inner) {
-        iface = '';
-      }
-      lines.push('env net=' + (names.length > 0 ? names.join('+') : 'none') +
-        ' iface=' + (iface.length > 0 ? iface : 'unknown'));
+      lines.push('env net=' + (names.length > 0 ? names.join('+') : 'none'));
     } catch (err) {
       lines.push('env net=unavailable');
     }
@@ -359,7 +404,7 @@ export class ConnectionDiagnostics {
   }
 
   async report(): Promise<string> {
-    return this.render(await this.appVersion(), this.deviceLabel(), this.environment());
+    return this.render(await this.appVersion(), this.deviceLabel());
   }
 
   async copy(): Promise<boolean> {

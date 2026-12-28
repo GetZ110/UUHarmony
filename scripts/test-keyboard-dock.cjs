@@ -219,6 +219,23 @@ test('Mac keypad Enter is isolated from legacy and non-Mac shortcut replay', asy
   assert.deepEqual(sent,[0xe8]);
 });
 
+test('Mac hardware mapping persists separately from the soft keyboard and rolls back a failed flush', async () => {
+  const local=createStore();
+  const {RemotePreferences}=load(local);
+  const prefs=new RemotePreferences({});
+  assert.equal(prefs.loadMacModifierMode(),'standard');
+  local.map.set('macModifierMode','invalid');
+  assert.equal(prefs.loadMacModifierMode(),'standard');
+  for(const mode of ['standard','ctrl','alt']){
+    assert.equal(await prefs.saveMacModifierMode(mode),true);
+    assert.equal(new RemotePreferences({}).loadMacModifierMode(),mode);
+  }
+  local.flush=async()=>{throw new Error('flush failed');};
+  assert.equal(await prefs.saveMacModifierMode('ctrl'),false);
+  assert.equal(prefs.loadMacModifierMode(),'alt');
+  assert.deepEqual([...local.map.keys()],['macModifierMode']);
+});
+
 test('RemotePreferences persists custom shortcuts and dock offsets', async () => {
   const prefs = new RemotePreferences({});
   const shortcuts = serializeCustomShortcuts([

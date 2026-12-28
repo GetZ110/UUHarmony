@@ -29,7 +29,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-const BUILD_TAG: string = 'v1.2.11-macos-beta.8';
+const BUILD_TAG: string = 'v1.2.11-macos-beta.9';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
@@ -46,7 +46,7 @@ const SESSION_SOURCES: string[] = ['back_button', 'toolbar_disconnect', 'waiting
   'screen_invalid_wire', 'peer_metrics', 'video_stats', 'video_status', 'video_metrics', 'display_frame',
   'rtp_stats', 'none', 'user_exit', 'surface_destroy', 'auto_recover', 'manual_retry', 'remote_page_closed',
   'ws_reset', 'websocket_transport_error', 'remote_socket_lost', 'signal_timeout', 'signal_closed',
-  'handshake_deadline', 'primary_retry', 'transport_change', 'text_limit', 'binary_limit'];
+  'handshake_deadline', 'transport_change', 'text_limit', 'binary_limit'];
 const MAX_EVENTS: number = 80;
 const MAX_REPORT_CHARS: number = 16 * 1024;
 const REASONS: string[] = ['controller_version_too_low', 'empty_or_missing', 'unrecognized'];
@@ -147,17 +147,6 @@ export class ConnectionDiagnostics {
   private firstInventoryAnomaly: string = '';
   private lastInventory: string = '';
   private began: number = Date.now();
-
-  // Process-local cache scope only. Never emit netId, an endpoint or interface details here.
-  networkScope(): string {
-    try {
-      const net = connection.getDefaultNetSync();
-      const types = connection.getNetCapabilitiesSync(net).bearerTypes;
-      const iface = connection.getConnectionPropertiesSync(net).interfaceName;
-      if (!types.length || !iface || net.netId <= 0) { return ''; }
-      return net.netId + '/' + types.slice().sort().join('+') + '/' + iface;
-    } catch (_) { return ''; }
-  }
 
   private lastStates: Map<string, string> = new Map<string, string>();
   private stateEpoch: number = -1;
@@ -276,8 +265,7 @@ export class ConnectionDiagnostics {
       tag: 'ws',
       event: event === 'requested' || event === 'upgrade' || event === 'engineio_confirmed' ||
         event === 'first_packet' || event === 'failure' || event === 'closed' ||
-        event === 'connect_false' || event === 'connect_reject' || event === 'primary_timeout' ||
-        event === 'rust_preferred' || event === 'primary_retry' ||
+        event === 'connect_false' || event === 'connect_reject' ||
         event === 'fallback_requested' || event === 'fallback_upgrade' ||
         event === 'fallback_failure' || event === 'fallback_closed' ? event : 'unknown',
       epoch: Number.isInteger(epoch) && epoch >= 0 && epoch <= 999999 ? epoch : 0,

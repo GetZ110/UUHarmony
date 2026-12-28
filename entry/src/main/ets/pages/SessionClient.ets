@@ -1226,8 +1226,7 @@ class SessionClient {
   private ws:webSocket.WebSocket|undefined=undefined;
   private wsInstance:number=0; private wsOpenVerified:boolean=false; private wsEngineConfirmed:boolean=false; private wsFirstPacket:boolean=false;
   private signalUrl:string=''; private signalHeaders:Record<string,string>={};
-  // The settings self-check must still work after a failed connection. Keep its
-  // existing in-memory inputs separate from the credential-free route hint.
+  // Manual self-check has a separate, short-lived copy scoped to the current account.
   private probeUrl:string=''; private probeToken:string='';
   private probeSlot:number=-1; private probeAccount:string=''; private probeUntil:number=0;
   private checkProbeOwner():void {
@@ -1239,29 +1238,8 @@ class SessionClient {
   }
   private rustSig:boolean=false; private rustHandle:number=0; private rustTimer:number=-1; private rustTickBusy:boolean=false; private rustOpened:boolean=false;
   private static wsHandleSeq:number=1000;
-  private wsDeadline:number=-1;
-  private directKey:string='';
-  private directSince:number=0;
-  private attemptKey:string='';
-  private attemptNetwork:string='';
-  private learnDirect:boolean=false;
-  private usingPreferred:boolean=false;
-  private directConfirmedAt:number=0;
-  private forgetDirectRoute():void {
-    if(this.directKey===this.attemptKey){this.directKey='';this.directSince=0;}
-    this.usingPreferred=false;this.learnDirect=false;
-  }
   private lastPingAt:number=0;
   private receivedPings:number=0;
-  private clearWsDeadline():void {
-    if(this.wsDeadline>=0){clearTimeout(this.wsDeadline);this.wsDeadline=-1;}
-  }
-  private routeKey(address:string,network:string):string {
-    // Only retain the authority and path. Reject userinfo, missing network and offline test sockets.
-    const match=/^wss:\/\/(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?(\/[^?#]*)?(?:[?#].*)?$/.exec(address);
-    if(!network||!match){return '';}
-    return network+'|'+match[1].toLowerCase()+':'+(match[2]||'443')+(match[3]||'/');
-  }
   private clearSignalCredentials():void { this.signalUrl=''; this.signalHeaders={}; }
   private wsPhase():string {if(!this.wsOpenVerified){return 'pre_upgrade';}return this.wsEngineConfirmed?'after_engineio':'post_upgrade_waiting_engineio';}
   private static engineConfirmedState(state:string):boolean {return state==='socket_wait'||state==='control_wait'||state==='offer_wait'||state==='ready';}
@@ -1549,9 +1527,7 @@ class SessionClient {
       }
       if(!this.wsEngineConfirmed&&SessionClient.engineConfirmedState(r.signal.state)){
         this.markTiming('engine');this.wsEngineConfirmed=true;
-        this.clearWsDeadline();
-        this.directConfirmedAt=Date.now();
-        this.usingPreferred=false;this.clearSignalCredentials();
+        this.clearSignalCredentials();
         this.lastPingAt=Date.now();
         diag.addSocket(run,'engineio_confirmed',this.wsPhase(),0,0);
       }
@@ -1580,7 +1556,7 @@ class SessionClient {
         }
         if(!sent){throw new Error('send_failed');}
       }
-      else if(a.kind==='close'){if(this.rustSig){this.forgetDirectRoute();}const reason=r.signal?.state==='timed_out'?'signal_timeout':'signal_closed';await this.cancel(this.portMappingOptions?(r.signal?.message||reason):reason);return;}
+      else if(a.kind==='close'){const reason=r.signal?.state==='timed_out'?'signal_timeout':'signal_closed';await this.cancel(this.portMappingOptions?(r.signal?.message||reason):reason);return;}
       a.text='';a.base64='';a.url='';a.headers={};
     }
     if(run!==this.epoch){return;}
@@ -1625,41 +1601,24 @@ class SessionClient {
   }
   private async connect(a:Action,run:number):Promise<void>{
     if(run!==this.epoch||this.closing){return;}
-    this.clearWsDeadline();
     this.stopRust('transport_change');
     this.signalUrl=a.url||'';this.signalHeaders=a.headers||{};
     this.probeUrl=this.signalUrl;this.probeToken=this.signalHeaders['X-NRD-AUTH']||'';
     this.probeSlot=client.activeSlot();this.probeAccount=client.view.wallpaperAccountKey||'';this.probeUntil=0;
-    this.attemptNetwork=diag.networkScope();
-    this.attemptKey=this.routeKey(this.signalUrl,this.attemptNetwork);
-    const age=Date.now()-this.directSince;
-    if(this.attemptKey!==this.directKey||age<0||age>=20*60*1000){this.directKey='';}
-    this.learnDirect=false;this.usingPreferred=!!this.directKey;
     this.receivedPings=0;this.lastPingAt=0;
-    this.wsInstance++;this.wsOpenVerified=false;this.wsEngineConfirmed=false;this.wsFirstPacket=false;
-    this.closeObserved=false;
+    const instance=++this.wsInstance;
+    this.wsOpenVerified=false;this.wsEngineConfirmed=false;this.wsFirstPacket=false;
     const old=this.ws;this.ws=undefined;
     if(old){try{old.close().catch(()=>{});}catch(_){}}
-    if(this.usingPreferred){
-      diag.addSocket(run,'rust_preferred',this.wsPhase(),0,0);
-      this.show('正在建立信令直连');
-      this.startRustSignaling(run);
-      return;
-    }
-    this.startPrimary(run,true);
-  }
-  private startPrimary(run:number,allowFallback:boolean):void{
     if(run!==this.epoch||this.closing){return;}
     this.show('正在握手信令');
     const ws=webSocket.createWebSocket();this.ws=ws;this.closeObserved=false;
-    const instance=this.wsInstance;this.wsOpenVerified=false;this.wsEngineConfirmed=false;this.wsFirstPacket=false;
     let fellBack:boolean=false;
     const current=():boolean=>!fellBack&&run===this.epoch&&instance===this.wsInstance&&!this.closing;
-    const toRust=(learn:boolean):void=>{
+    // Always try NetworkKit first. Only an explicit pre-upgrade HTTP 400 can switch transports.
+    const toRust=():void=>{
       if(!current()||this.wsOpenVerified||this.wsFirstPacket){return;}
-      this.clearWsDeadline();
       fellBack=true;
-      this.learnDirect=learn;
       try{ws.off('open');ws.off('message');ws.off('error');ws.off('close');}catch(_){}
       try{ws.close().catch(()=>{});}catch(_){}
       if(this.ws===ws){this.ws=undefined;}
@@ -1673,11 +1632,10 @@ class SessionClient {
         return;
       }
       const code=(value as SocketOpen).status;
-      if(code===400&&!this.wsOpenVerified&&!this.wsFirstPacket&&allowFallback){
+      if(code===400&&!this.wsOpenVerified&&!this.wsFirstPacket){
         diag.addSocket(run,'failure','pre_upgrade',err?.code||0,400);
-        toRust(true);return;
+        toRust();return;
       }
-      this.clearWsDeadline();
       hilog.info(0x0303,'UUS5','ws_open offline=%{public}d status=%{public}d',this.offline?1:0,code);
       this.wsOpenVerified=code===101;
       if(code===101){this.markTiming('ws');this.clearSignalCredentials();}
@@ -1707,18 +1665,12 @@ class SessionClient {
       if(pre){
         diag.addProbe('live','err',err.code,st,err.message||'');
       }
-      if(pre&&st===400&&allowFallback&&!this.wsFirstPacket){toRust(true);return;}
+      if(pre&&st===400&&!this.wsFirstPacket){toRust();return;}
       this.clearSignalCredentials();
       if(run===this.epoch){this.cancel('websocket_transport_error');}
     });
     const options:webSocket.WebSocketRequestOptions={header:this.signalHeaders,skipServerCertVerification:false,pingInterval:20,pongTimeout:10};
-    // connect() accepts a request; only the open callback proves a 101. Do not
-    // block SignalCore or a replacement socket on a late platform promise.
-    this.wsDeadline=setTimeout(()=>{
-      if(!current()||this.wsOpenVerified||this.wsFirstPacket){return;}
-      diag.addSocket(run,'primary_timeout',this.wsPhase(),0,0,'timeout');
-      if(allowFallback){toRust(false);}else{this.cancel('websocket_transport_error');}
-    },3000);
+    // SignalCore owns the room handshake timeout. Keep signal_tick running while connect is pending.
     const rejected=(event:string):void=>{
       if(!current()||this.wsOpenVerified||this.wsFirstPacket){return;}
       diag.addSocket(run,event,this.wsPhase(),0,0);
@@ -1773,7 +1725,7 @@ class SessionClient {
     this.rustSig=true;this.rustHandle=handle;this.rustOpened=false;this.rustTickBusy=false;
     const token:string=this.signalHeaders['X-NRD-AUTH']||'';
     const url:string=this.signalUrl;
-    if(!this.usingPreferred){this.clearSignalCredentials();}
+    this.clearSignalCredentials();
     diag.addSocket(run,'fallback_requested',this.wsPhase(),0,0);
     hilog.info(0x0303,'UUS5','ws_fallback rust handle=%{public}d',handle);
     const openReq:WsOpenReq={op:'ws_open',handle:handle,url:url,token:token};
@@ -1781,12 +1733,6 @@ class SessionClient {
       if(run!==this.epoch||handle!==this.rustHandle||!this.rustSig||this.closing||this.rustOpened){return;}
       this.rustFailure(run,false,'io');
     };
-    if(this.usingPreferred){
-      this.wsDeadline=setTimeout(()=>{
-        if(run!==this.epoch||handle!==this.rustHandle||!this.rustSig||this.closing||this.wsFirstPacket||this.wsEngineConfirmed){return;}
-        this.rustFailure(run,false,'timeout');
-      },3000);
-    }
     this.rustTimer=setInterval(()=>{void this.rustTick(run);},40);
     try{wsCall(JSON.stringify(openReq)).then((raw:string)=>{
       if((JSON.parse(raw) as WsOkReply).ok===false){failed();}
@@ -1795,16 +1741,6 @@ class SessionClient {
   private rustFailure(run:number,closed:boolean,detail:string,code:number=0,httpCode:number=0):void{
     if(run!==this.epoch||!this.rustSig||this.closing){return;}
     diag.addSocket(run,closed?'fallback_closed':'fallback_failure',this.wsPhase(),closed?1000:code,httpCode,detail);
-    this.clearWsDeadline();
-    const retry=this.usingPreferred&&!this.wsEngineConfirmed&&!this.wsFirstPacket;
-    this.forgetDirectRoute();
-    // Once SignalCore has consumed a frame the room cannot be moved to a fresh WS.
-    if(retry){
-      this.stopRust('primary_retry');
-      diag.addSocket(run,'primary_retry','pre_upgrade',0,0);
-      try{this.startPrimary(run,false);}catch(_){this.cancel('join_transport_failure');}
-      return;
-    }
     const reason=closed?'remote_socket_closed':'websocket_transport_error';
     const source=detail==='reset'?'ws_reset':reason;
     this.stopRust(source);this.cancel(reason,source);
@@ -1826,12 +1762,12 @@ class SessionClient {
       for(let i=0;i<frames.length;i++){const f:WsPollFrame=frames[i];
         if(f.type==='text'){
           if(!this.wsFirstPacket){this.wsFirstPacket=true;diag.addSocket(run,'first_packet',this.wsPhase(),0,0);}
-          if((f.text||'').length>1048576){this.forgetDirectRoute();this.stopRust('text_limit');await this.cancel('text_limit');return;}
+          if((f.text||'').length>1048576){this.stopRust('text_limit');await this.cancel('text_limit');return;}
           this.enqueue({op:'signal_text',text:f.text||''},run);
         }
         else if(f.type==='binary'){
           if(!this.wsFirstPacket){this.wsFirstPacket=true;diag.addSocket(run,'first_packet',this.wsPhase(),0,0);}
-          if((f.base64||'').length>1500000){this.forgetDirectRoute();this.stopRust('binary_limit');await this.cancel('binary_limit');return;}
+          if((f.base64||'').length>1500000){this.stopRust('binary_limit');await this.cancel('binary_limit');return;}
           this.enqueue({op:'signal_binary',base64:f.base64||''},run);
         }
         else if(f.type==='close'||f.type==='error'){
@@ -1840,14 +1776,6 @@ class SessionClient {
       }
       if(r.status==='error'||r.status==='closed'||(r.status==='none'&&this.rustOpened)){
         this.rustFailure(run,r.status==='closed',r.detail||'',r.code,r.http);return;
-      }
-      // Learn only a 400 fallback still open on the original route after 10 seconds.
-      if(this.learnDirect&&this.wsEngineConfirmed&&this.rustOpened&&r.status==='open'&&
-        Date.now()-this.directConfirmedAt>=10000){
-        this.learnDirect=false;
-        if(this.attemptKey&&this.attemptNetwork===diag.networkScope()){
-          this.directKey=this.attemptKey;this.directSince=Date.now();
-        }
       }
     }catch(_){
       if(handle===this.rustHandle){this.rustFailure(run,false,'io');}
@@ -2028,13 +1956,6 @@ class SessionClient {
     if(reason==='codec_fallback'){diag.addSession(this.epoch,'reconnect','codec_fallback');}
     this.clearSurfaceRecovery();
     this.clearSurfaceDeadline();this.detachedGeneration=0;this.waitingSurfaceFrame=false;
-    this.clearWsDeadline();
-    if(this.rustSig&&reason!=='user_disconnect'&&reason!=='user_cancel'&&
-      (this.usingPreferred||['signal_timeout','signal_closed','remote_socket_closed','remote_socket_lost',
-        'websocket_transport_error','join_transport_failure','bridge_failure','handshake_deadline'].includes(reason))){
-      this.forgetDirectRoute();
-    }
-    this.usingPreferred=false;this.learnDirect=false;this.attemptKey='';this.attemptNetwork='';
     if(this.probeUrl){
       this.probeUntil=Date.now()+120000;
       this.checkProbeOwner();

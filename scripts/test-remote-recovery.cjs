@@ -580,7 +580,7 @@ test('session diagnostics allow only fixed labels and numbers even for hostile i
     assert.ok(diagnosticText(diag).includes('target_platform=' + target + ' role=' + role));
   }
   const report = diag.render(secret, secret, secret);
-  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.8/);
+  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.9/);
   assert.match(report, /decoder_error code=-7 system=-8 decoded=10 rendered=9/);
   assert.match(report, /message=7 reason=unknown blocked=0 screens=-1 screen_types=\[-1,-1,-1,99,2\]/);
   assert.doesNotMatch(report, /hidden|token=|password=|example\.net|a{64}|private/);
@@ -2471,48 +2471,171 @@ function signalingHarness(opts = {}) {
     await session.chain;
   };
   const confirm = () => poll({ status: 'open', http: 101, frames: [{ type: 'text', text: '0{}' }] });
-  const learn = async () => {
+  const finishFallback = async () => {
     await connect();
     sockets.at(-1).handlers.error({ code: 200, data: '400' });
-    assert.equal(session.directKey, '');
-    await poll({ status: 'open', http: 101 });
-    assert.equal(session.directKey, '');
     await confirm();
-    assert.equal(session.directKey, '');
-    ctx.advanceTime(10000);
+    ctx.advanceTime(15000);
     await poll({ status: 'open' });
-    assert.ok(session.directKey);
     await session.cancel('user_disconnect');
-    session.epoch++;
   };
   const opens = () => calls.filter(c => c.op === 'ws_open');
-  return { ...ctx, net, sockets, deadlines, connect, poll, confirm, learn, opens };
+  return { ...ctx, sockets, deadlines, connect, poll, confirm, finishFallback, opens };
 }
 
-test('3s bounds stalled NetworkKit, late 400, 101 and rejected connect promise cannot affect Rust', async () => {
-  let reject;
+test('NetworkKit accepts a late 101 until SignalCore declares the handshake timed out', async () => {
+  for (const ms of [2900, 3100, 5000, 11999]) {
+    const ctx = signalingHarness();
+    await ctx.connect();
+    ctx.advanceTime(ms);
+    for (const timer of ctx.deadlines.slice()) if (!timer.cleared && timer.ms <= ms) timer.fn();
+    const primary = ctx.sockets[0];
+    assert.equal(ctx.session.ws, primary);
+    assert.equal(primary.opts.skipServerCertVerification, false);
+    primary.handlers.open({}, { status: 101 });
+    primary.handlers.message(undefined, '0{"sid":"test","pingInterval":25000,"pingTimeout":20000}');
+    await ctx.session.chain;
+    assert.equal(ctx.session.wsEngineConfirmed, true);
+    assert.equal(ctx.opens().length, 0);
+    assert.doesNotMatch(diagnosticText(ctx.diag), /fallback_requested|primary_timeout|rust_preferred/);
+  }
+});
+
+test('SignalCore ticks can expire a pending NetworkKit promise using the room timeout', async () => {
+  let settle;
+  const socket = fakeSocket();
+  socket.connect = () => new Promise(resolve => { settle = resolve; });
+  const { session, calls, advanceTime } = setup(command => {
+    if (command.op === 'signal_tick' && command.nowMs >= 14500) {
+      return { signal: { state: 'timed_out', message: 'handshake_timeout' }, actions: [{ kind: 'close' }] };
+    }
+  }, { webSocket: { createWebSocket: () => socket }, setInterval: () => 1, clearInterval() {} });
+  Object.assign(session, { controlOpen: false, firstFrame: false, began: 10000 });
+  await session.apply({ actions: [{ kind: 'connect', url: 'wss://test.invalid/', headers: syntheticHeaders('test') }] }, session.epoch);
+  const late = { ...socket.handlers };
+  for (const ms of [3100, 1400]) {
+    advanceTime(ms);
+    session.pollTick(session.epoch);
+    await session.chain;
+  }
+  await session.cleanupTask;
+  settle(false);
+  late.open({}, { status: 101 });
+  late.error({ code: 200, data: 400 });
+  await flush();
+  assert.deepEqual(calls.filter(c => c.op === 'signal_tick').map(c => c.nowMs), [13100, 14500]);
+  assert.equal(session.lastFailure, 'signal_timeout');
+  assert.equal(calls.filter(c => c.op === 'session_cancel').length, 1);
+  assert.equal(calls.some(c => c.op === 'ws_open'), false);
+  assert.equal(session.signalUrl, '');
+});
+
+test('NetworkKit creation failures clear credentials without attempting a Rust connection', async () => {
+  for (const fail of [() => Promise.resolve(false), () => Promise.reject(new Error('rejected')),
+    () => { throw new Error('sync'); }]) {
+    const socket = fakeSocket();
+    socket.connect = fail;
+    const { session, calls } = setup(undefined, { webSocket: { createWebSocket: () => socket } });
+    await session.connect({ url: 'wss://test.invalid/', headers: syntheticHeaders('test') }, session.epoch);
+    await flush();
+    await session.cleanupTask;
+    assert.equal(session.lastFailure, 'join_transport_failure');
+    assert.equal(calls.some(c => c.op === 'ws_open'), false);
+    assert.equal(session.signalUrl, '');
+    assert.deepEqual(Object.keys(session.signalHeaders), []);
+  }
+});
+
+
+test('even a stable HTTP 400 fallback returns to NetworkKit with fresh credentials on the next join', async () => {
+  const ctx = signalingHarness();
+  await ctx.finishFallback();
+  await ctx.connect(undefined, 'fresh');
+  assert.equal(ctx.sockets.length, 2);
+  assert.equal(ctx.sockets[1].tokenAtConnect, 'fresh');
+  assert.equal(ctx.opens().length, 1);
+  ctx.sockets[1].handlers.error({ code: 200, data: 400 });
+  assert.equal(ctx.opens().length, 2);
+  assert.equal(ctx.opens()[1].token, 'fresh');
+  assert.doesNotMatch(diagnosticText(ctx.diag), /fresh|room-secret|rust_preferred|primary_retry/);
+});
+
+test('HTTP 400 via open before upgrade switches once and ignores late callbacks', async () => {
   const ctx = signalingHarness();
   await ctx.connect();
   const late = { ...ctx.sockets[0].handlers };
-  assert.equal(ctx.deadlines[0].ms, 3000);
-  ctx.deadlines[0].fn();
-  assert.match(ctx.session.text, /切换信令直连/);
+  late.open({}, { status: 400 });
   late.error({ code: 200, data: 400 });
   late.close({}, { code: 1000 });
   late.open({}, { status: 101 });
   await ctx.confirm();
   assert.equal(ctx.opens().length, 1);
-  assert.equal(ctx.session.directKey, '', 'timeout alone is not a 400');
-  assert.match(ctx.diag.render('', ''), /primary_timeout/);
+  assert.equal(ctx.session.rustSig, true);
+  assert.equal(ctx.session.wsEngineConfirmed, true);
+  assert.equal(ctx.session.signalUrl, '');
+});
+
+test('HTTP 400 after an upgrade or first packet must never move an active session', async () => {
+  for (const upgraded of [true, false]) {
+    const ctx = signalingHarness();
+    await ctx.connect();
+    const handlers = ctx.sockets[0].handlers;
+    if (upgraded) handlers.open({}, { status: 101 });
+    else handlers.message(undefined, '0{}');
+    await ctx.session.chain;
+    handlers.error({ code: 200, data: 400 });
+    await ctx.session.cleanupTask;
+    assert.equal(ctx.opens().length, 0);
+    assert.equal(ctx.session.lastFailure, 'websocket_transport_error');
+  }
+});
+
+test('short and stable Rust sessions record sanitized TLS failures and always retry via NetworkKit', async () => {
+  for (const [ms, detail] of [[920, 'tls_alert'], [10000, 'tls_record'], [920, 'tls_eof'],
+    [15000, 'reset'], [920, 'eof'], [920, 'tls_other']]) {
+    const ctx = signalingHarness();
+    await ctx.connect();
+    ctx.sockets[0].handlers.error({ code: 200, data: 400 });
+    await ctx.confirm();
+    ctx.advanceTime(ms);
+    await ctx.poll({ status: 'open' });
+    await ctx.poll({ status: 'error', detail, frames: [{ type: 'error' }] });
+    await ctx.session.cleanupTask;
+    assert.ok(diagnosticText(ctx.diag).includes('fallback_failure phase=after_engineio sdk=0 http=0 detail=' + detail));
+    await ctx.connect();
+    assert.equal(ctx.sockets.length, 2);
+    assert.equal(ctx.opens().length, 1);
+  }
+  const { diag } = setup();
+  diag.addSocket(2, 'fallback_failure', 'after_engineio', 0, 0, 'tls_alert token=hidden');
+  assert.doesNotMatch(diagnosticText(diag), /token=|hidden/);
+});
+
+test('a missing Rust handle or failed fallback ends the attempt without an in-room retry loop', async () => {
+  for (const status of ['none', 'error', 'closed']) {
+    const ctx = signalingHarness();
+    await ctx.connect();
+    ctx.sockets[0].handlers.error({ code: 200, data: 400 });
+    if (status === 'none') await ctx.confirm();
+    await ctx.poll({ status });
+    await ctx.session.cleanupTask;
+    assert.equal(ctx.sockets.length, 1);
+    assert.equal(ctx.opens().length, 1);
+    assert.equal(ctx.calls.filter(c => c.op === 'session_cancel').length, 1);
+    await ctx.connect();
+    assert.equal(ctx.sockets.length, 2);
+  }
+});
+
+test('late rejected NetworkKit promise cannot cancel a fallback or block signal processing', async () => {
+  let reject;
   const socket = fakeSocket();
   socket.connect = () => new Promise((_, fail) => { reject = fail; });
-  const timers = [];
-  const { session, calls } = setup(undefined, {
-    webSocket: { createWebSocket: () => socket },
-    setTimeout(fn) { timers.push(fn); return 1; }, clearTimeout() {},
+  const { session, calls } = setup(c => c.op === 'ws_open' ? { ok: true } : undefined, {
+    webSocket: { createWebSocket: () => socket }, setInterval: () => 1, clearInterval() {},
   });
   await session.connect({ url: 'wss://test.invalid/', headers: syntheticHeaders('test') }, session.epoch);
-  timers[0]();
+  socket.handlers.error({ code: 200, data: 400 });
   reject(new Error('late'));
   await flush();
   assert.equal(calls.filter(c => c.op === 'ws_open').length, 1);
@@ -2520,154 +2643,22 @@ test('3s bounds stalled NetworkKit, late 400, 101 and rejected connect promise c
   assert.equal(session.isClosing, false);
 });
 
-test('normal 101, stale epochs and stale same-epoch watchdogs cannot switch transport', async () => {
-  const ctx = signalingHarness();
-  await ctx.connect();
-  const old = { ...ctx.sockets[0].handlers };
-  await ctx.connect();
-  ctx.deadlines[0].fn();
-  old.error({ code: 200, data: 400 });
-  ctx.sockets[1].handlers.open({}, { status: 101 });
-  assert.ok(ctx.deadlines[1].cleared);
-  ctx.deadlines[1].fn();
-  assert.equal(ctx.opens().length, 0);
-  await ctx.connect();
-  ctx.session.epoch++;
-  ctx.deadlines[2].fn();
-  ctx.sockets[2].handlers.error({ code: 200, data: 400 });
-  assert.equal(ctx.opens().length, 0);
-});
-
-test('only confirmed 400 fallback learns a bounded network and endpoint preference, using fresh credentials', async () => {
-  const ctx = signalingHarness();
-  await ctx.learn();
-  assert.doesNotMatch(ctx.session.directKey, /secret|must-not-cache|wss:|\?/);
-  assert.equal(ctx.session.signalUrl, '');
-  await ctx.connect('wss://edge.invalid/socket.io/?query=changed', 'fresh');
-  assert.equal(ctx.sockets.length, 1);
-  assert.equal(ctx.opens().at(-1).token, 'fresh');
-  assert.match(ctx.session.text, /信令直连/);
-  const deadline = ctx.deadlines.at(-1);
-  await ctx.confirm();
-  deadline.fn();
-  assert.equal(ctx.sockets.length, 1);
-  assert.equal(ctx.session.signalUrl, '');
-  assert.match(ctx.diag.render('', ''), /rust_preferred/);
-});
-
-test('a pre-upgrade HTTP 400 delivered via open also requires Engine.IO before learning', async () => {
-  const ctx = signalingHarness();
-  await ctx.connect();
-  ctx.sockets[0].handlers.open({}, { status: 400 });
-  assert.equal(ctx.opens().length, 1);
-  assert.equal(ctx.session.directKey, '');
-  await ctx.confirm();
-  ctx.advanceTime(9999);
-  await ctx.poll({ status: 'open' });
-  assert.equal(ctx.session.directKey, '');
-  ctx.advanceTime(1);
-  await ctx.poll({ status: 'open' });
-  assert.ok(ctx.session.directKey);
-});
-
-test('network, interface, endpoint, port, path, unknown scope or TTL invalidate direct preference', async () => {
-  for (const change of [
-    c => { c.net.netId++; }, c => { c.net.interfaceName = 'wlan1'; }, c => { c.net.bearerTypes = [0]; },
-    c => { c.net.interfaceName = ''; }, c => { c.advanceTime(1200000); }, c => { c.advanceTime(-10); },
-    () => 'wss://other.invalid/socket.io/', () => 'wss://edge.invalid:444/socket.io/', () => 'wss://edge.invalid/other',
-  ]) {
-    const ctx = signalingHarness();
-    await ctx.learn();
-    await ctx.connect(change(ctx));
-    assert.equal(ctx.sockets.length, 2);
-    assert.equal(ctx.session.directKey, '');
-  }
+test('a late Rust poll from an old connection cannot tear down its replacement', async () => {
   const ctx = signalingHarness();
   await ctx.connect();
   ctx.sockets[0].handlers.error({ code: 200, data: 400 });
-  ctx.net.netId++;
-  await ctx.confirm();
-  ctx.advanceTime(10000);
-  await ctx.poll({ status: 'open' });
-  assert.equal(ctx.session.directKey, '');
-});
-
-test('a 920ms TLS alert cannot teach a route and a late failure forgets both learned and preferred routes', async () => {
-  for (const [preferred, ms, detail] of [[false, 920, 'tls_alert'], [false, 10000, 'tls_record'],
-    [true, 920, 'tls_eof'], [true, 920, 'reset'], [true, 920, 'eof'], [true, 920, 'tls_other']]) {
-    const ctx = signalingHarness();
-    if (preferred) await ctx.learn();
-    await ctx.connect();
-    if (!preferred) ctx.sockets[0].handlers.error({ code: 200, data: 400 });
-    await ctx.confirm();
-    ctx.advanceTime(ms);
-    await ctx.poll({ status: 'open' });
-    assert.equal(!!ctx.session.directKey, preferred || ms >= 10000);
-    await ctx.poll({ status: 'error', detail, frames: [{ type: 'error' }] });
-    assert.equal(ctx.session.directKey, '');
-    await ctx.session.cleanupTask;
-    assert.ok(diagnosticText(ctx.diag).includes('fallback_failure phase=after_engineio sdk=0 http=0 detail=' + detail));
-    await ctx.connect();
-    assert.equal(ctx.sockets.length, 2);
-  }
-  const { diag } = setup();
-  diag.addSocket(2, 'fallback_failure', 'after_engineio', 0, 0, 'tls_alert token=hidden');
-  assert.doesNotMatch(diagnosticText(diag), /token=|hidden/);
-});
-
-test('preferred Rust drops the route on a vanished handle or a SignalCore timeout but keeps it on user exit', async () => {
-  for (const reason of ['none', 'signal_timeout', 'user_cancel']) {
-    const ctx = signalingHarness();
-    await ctx.learn();
-    await ctx.connect();
-    await ctx.confirm();
-    if (reason === 'none') await ctx.poll({ status: 'none' });
-    else await ctx.session.cancel(reason);
-    await ctx.session.cleanupTask;
-    await ctx.connect();
-    assert.equal(ctx.sockets.length, reason === 'user_cancel' ? 1 : 2);
-  }
-});
-
-test('failed preferred Rust retries primary once in the same epoch and cannot loop back to Rust', async () => {
-  for (const failure of ['error', 'closed', 'timeout']) {
-    const ctx = signalingHarness();
-    await ctx.learn();
-    await ctx.connect();
-    const run = ctx.session.epoch;
-    const directDeadline = ctx.deadlines.at(-1);
-    if (failure === 'timeout') directDeadline.fn();
-    else await ctx.poll({ status: failure, detail: 'tls_other' });
-    directDeadline.fn();
-    assert.equal(ctx.session.epoch, run);
-    assert.equal(ctx.sockets.length, 2);
-    assert.equal(ctx.sockets[1].tokenAtConnect, 'room-secret');
-    assert.equal(ctx.session.directKey, '');
-    ctx.sockets[1].handlers.error({ code: 200, data: '400' });
-    await ctx.session.cleanupTask;
-    assert.equal(ctx.opens().length, 2);
-    assert.equal(ctx.session.lastFailure, 'websocket_transport_error');
-  }
-});
-
-test('late preferred poll after watchdog cannot tear down a successful primary re-probe', async () => {
-  const ctx = signalingHarness();
-  await ctx.learn();
-  await ctx.connect();
-  const run = ctx.session.epoch;
   const pending = ctx.poll({ status: 'error', detail: 'reset' });
-  ctx.deadlines.at(-1).fn();
+  await ctx.connect();
   const primary = ctx.sockets.at(-1);
   primary.handlers.open({}, { status: 101 });
   primary.handlers.message(undefined, '0{}');
   await pending;
   await ctx.session.chain;
-  assert.equal(ctx.session.epoch, run);
   assert.equal(ctx.session.ws, primary);
   assert.equal(ctx.session.wsEngineConfirmed, true);
-  assert.equal(ctx.session.directKey, '');
-  assert.doesNotMatch(ctx.diag.render('', ''), /ws_reset/);
+  assert.doesNotMatch(diagnosticText(ctx.diag), /ws_reset/);
 });
+
 
 test('reset after confirmation stops the socket before cancel and yields exactly one foreground recovery', async () => {
   const ctx = signalingHarness();
@@ -2834,10 +2825,10 @@ test('normal 101 upgrade clears signal credentials and never runs probes or ws_*
   assert.equal(calls.some(c => c.op.startsWith('ws_')), false);
 });
 
-test('manual probes expire after exit and cannot cross account boundaries or leak into the route hint', async () => {
+test('manual probes expire after exit and cannot cross account boundaries', async () => {
   for (const change of ['expiry', 'logout', 'switch']) {
     const ctx = signalingHarness();
-    await ctx.learn();
+    await ctx.finishFallback();
     if (change === 'expiry') {
       ctx.advanceTime(120000);
       ctx.deadlines.find(d => d.ms === 120000).fn();
@@ -2849,7 +2840,7 @@ test('manual probes expire after exit and cannot cross account boundaries or lea
     assert.equal(ctx.session.probeToken, '');
     assert.equal(ctx.session.probeUrl, '');
     assert.equal(await ctx.session.runSelfCheck(), 'no_endpoint');
-    assert.doesNotMatch(ctx.session.directKey, /secret|must-not-cache|new-account|wss:|\?/);
+    assert.doesNotMatch(diagnosticText(ctx.diag), /room-secret|must-not-cache|new-account|wss:/);
   }
 });
 

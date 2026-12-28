@@ -31,7 +31,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-const BUILD_TAG: string = 'v1.2.11-macos-beta.9-m1m2';
+const BUILD_TAG: string = 'v1.2.11-macos-beta.9';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];

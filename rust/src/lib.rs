@@ -39,6 +39,7 @@ mod multistream;
 // Protocol adapted from VallierDev/uu-remote-linux @ 6bf05a6361e58dbeec5846f044d234bed04fcf02.
 mod signal;
 #[cfg(any(test, target_env = "ohos"))] mod signal_ws_error;
+#[cfg(any(test, target_env = "ohos"))] mod signal_ws_http;
 #[cfg(target_env = "ohos")] mod signal_ws;
 #[cfg(target_env="ohos")] mod peer;
 #[cfg(not(target_env="ohos"))] mod peer {

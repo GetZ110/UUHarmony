@@ -18,6 +18,13 @@ interface CachedPixelMap {
   pixelMap: image.PixelMap;
   focusX: number;
   focusY: number;
+  srcW: number;
+  srcH: number;
+  hasScale: boolean;
+  density: number;
+  dpi: number;
+  targetW: number;
+  targetH: number;
 }
 
 export class RemoteCursorController {
@@ -30,6 +37,8 @@ export class RemoteCursorController {
   private customCursorFailed: boolean = false;
   private loggedCustomError: boolean = false;
   private loggedCustomOk: boolean = false;
+  private lastLoggedTargetW: number = 0;
+  private lastLoggedTargetH: number = 0;
   private loggedStyleError: boolean = false;
   private decoder: util.Base64Helper = new util.Base64Helper();
 
@@ -43,7 +52,7 @@ export class RemoteCursorController {
     return this.cachedDensity > 0 ? this.cachedDensity : 1;
   }
 
-  apply(windowId: number, shape: CursorShapeData | undefined, activeScreenId: number | undefined, force: boolean = false, remoteDpi?: number): void {
+  apply(windowId: number, shape: CursorShapeData | undefined, activeScreenId: number | undefined, force: boolean = false, remoteDpi?: number, maxLogicalEdge?: number): void {
     if (windowId <= 0) {
       return;
     }
@@ -56,11 +65,14 @@ export class RemoteCursorController {
     const dpi = typeof remoteDpi === 'number' && Number.isFinite(remoteDpi) && remoteDpi >= 50 && remoteDpi <= 500
       ? remoteDpi
       : 100;
+    const edgeKey = typeof maxLogicalEdge === 'number' && Number.isFinite(maxLogicalEdge) && maxLogicalEdge > 0
+      ? Math.round(maxLogicalEdge)
+      : 0;
     // Windows 4.52.0.7792 sends cursorType=32512 (IDC_ARROW) even for resize PNGs,
     // so prefer the real PNG bitmap via setCustomCursor whenever available.
     if (shape.pngBase64 && !this.customCursorFailed) {
       const density = this.densityPixels();
-      const cacheKey = shape.hash + '@' + Math.round(density * 100) + '@' + Math.round(dpi);
+      const cacheKey = shape.hash + '@' + Math.round(density * 100) + '@' + Math.round(dpi) + '@' + edgeKey;
       const key = windowId + ':png:' + cacheKey;
       if (!force && this.appliedKey === key) {
         return;
@@ -73,7 +85,7 @@ export class RemoteCursorController {
         return;
       }
       const run = ++this.epoch;
-      this.decodeShape(shape, cacheKey, density, dpi).then((entry: CachedPixelMap | undefined) => {
+      this.decodeShape(shape, cacheKey, density, dpi, maxLogicalEdge).then((entry: CachedPixelMap | undefined) => {
         if (run !== this.epoch) {
           return;
         }
@@ -156,10 +168,19 @@ export class RemoteCursorController {
       };
       const config: pointer.CursorConfig = { followSystem: true };
       pointer.setCustomCursor(windowId, customCursor, config).then(() => {
-        if (!this.loggedCustomOk && run === this.epoch) {
+        const large = entry.targetW > 96 || entry.targetH > 96;
+        const jumped = this.lastLoggedTargetW > 0 &&
+          (Math.abs(entry.targetW - this.lastLoggedTargetW) >= 24 ||
+            Math.abs(entry.targetH - this.lastLoggedTargetH) >= 24);
+        if (run === this.epoch && (!this.loggedCustomOk || large || jumped)) {
           this.loggedCustomOk = true;
-          hilog.info(0x0303, 'UUCursor', 'stage=custom_ok type=%{public}d hot=%{public}d,%{public}d',
-            fallbackType, entry.focusX, entry.focusY);
+          this.lastLoggedTargetW = entry.targetW;
+          this.lastLoggedTargetH = entry.targetH;
+          hilog.info(0x0303, 'UUCursor',
+            'stage=custom_ok type=%{public}d src=%{public}dx%{public}d hasScale=%{public}d density=%{public}d dpi=%{public}d dst=%{public}dx%{public}d hot=%{public}d,%{public}d',
+            fallbackType, entry.srcW, entry.srcH, entry.hasScale ? 1 : 0,
+            Math.round(entry.density * 100), Math.round(entry.dpi),
+            entry.targetW, entry.targetH, entry.focusX, entry.focusY);
         }
       }).catch((err: Object) => {
         if (run !== this.epoch) {
@@ -212,7 +233,7 @@ export class RemoteCursorController {
     }
   }
 
-  private decodeShape(shape: CursorShapeData, cacheKey: string, density: number, remoteDpi: number): Promise<CachedPixelMap | undefined> {
+  private decodeShape(shape: CursorShapeData, cacheKey: string, density: number, remoteDpi: number, maxLogicalEdge?: number): Promise<CachedPixelMap | undefined> {
     const existing = this.cache.get(cacheKey);
     if (existing) {
       return Promise.resolve(existing);
@@ -221,7 +242,7 @@ export class RemoteCursorController {
     if (pending) {
       return pending;
     }
-    const task = this.decodePng(shape, density, remoteDpi).then((entry: CachedPixelMap | undefined) => {
+    const task = this.decodePng(shape, density, remoteDpi, maxLogicalEdge).then((entry: CachedPixelMap | undefined) => {
       this.inflight.delete(cacheKey);
       if (entry) {
         this.storeCache(cacheKey, entry);
@@ -235,7 +256,7 @@ export class RemoteCursorController {
     return task;
   }
 
-  private async decodePng(shape: CursorShapeData, density: number, remoteDpi: number): Promise<CachedPixelMap | undefined> {
+  private async decodePng(shape: CursorShapeData, density: number, remoteDpi: number, maxLogicalEdge?: number): Promise<CachedPixelMap | undefined> {
     if (!shape.pngBase64) {
       return undefined;
     }
@@ -244,12 +265,25 @@ export class RemoteCursorController {
       const bytes = this.decoder.decodeSync(shape.pngBase64);
       const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       source = image.createImageSource(buffer);
-      const target = pcCustomCursorSize(shape.width, shape.height, shape.hotX, shape.hotY, density, remoteDpi);
+      const target = pcCustomCursorSize(shape.width, shape.height, shape.hotX, shape.hotY, density, remoteDpi, maxLogicalEdge);
+      const hasScale = typeof shape.scaleX === 'number' && typeof shape.scaleY === 'number' &&
+        Number.isFinite(shape.scaleX) && Number.isFinite(shape.scaleY) && shape.scaleX > 0 && shape.scaleY > 0;
       const pixelMap = await source.createPixelMap({
         editable: false,
         desiredSize: { width: target.width, height: target.height },
       });
-      return { pixelMap, focusX: target.focusX, focusY: target.focusY };
+      return {
+        pixelMap,
+        focusX: target.focusX,
+        focusY: target.focusY,
+        srcW: shape.width,
+        srcH: shape.height,
+        hasScale,
+        density,
+        dpi: remoteDpi,
+        targetW: target.width,
+        targetH: target.height,
+      };
     } catch (_) {
       return undefined;
     } finally {

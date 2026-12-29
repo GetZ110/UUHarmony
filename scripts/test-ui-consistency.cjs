@@ -169,14 +169,19 @@ test('ordinary route backgrounds extend under both system bars with inset conten
   assert.match(page('Terminal'), /padding\(\{bottom:this\.safeBottom\}\)\.backgroundColor\(UiColor\.terminalBackground\)/);
   const policy = page('WindowPolicy');
   assert.match(policy, /setWindowLayoutFullScreen\(true\)/);
-  assert.match(policy, /statusBarColor:background,navigationBarColor:background,statusBarContentColor:foreground,navigationBarContentColor:foreground/);
+  assert.match(policy, /statusBarColor:'#00000000',navigationBarColor:'#00000000',statusBarContentColor:foreground,navigationBarContentColor:foreground/);
+  assert.match(policy, /current\.setWindowBackgroundColor\(background\)/);
+  assert.match(policy, /private async ensureLayoutFullScreen[\s\S]*?setWindowLayoutFullScreen\(true\)/);
+  assert.match(policy, /refreshSystemBars\(\)[\s\S]*?ensureLayoutFullScreen\(current\)/);
   assert.match(policy, /current\.on\('windowTitleButtonRectChange',this\.homeListener\)/);
   assert.match(policy, /this\.main\?\.on\('avoidAreaChange',this\.avoidChanged\)/);
   assert.match(read('ets/entryability/EntryAbility.ets'), /onConfigurationUpdate\([^)]*\):void \{windowPolicy\.refreshSystemBars\(\)/);
+  assert.match(read('ets/entryability/EntryAbility.ets'), /loadContent\('pages\/Index',\s*\(err: BusinessError\) => \{[\s\S]*?windowPolicy\.refreshSystemBars\(\)/);
+  assert.match(read('ets/viewability/DetachedViewAbility.ets'), /loadContent\('pages\/DetachedView',\s*storage\)\.then\(\(\) => \{ this\.policy\.refreshSystemBars\(\); \}\)/);
 });
 
 function windowFixture(type) {
-  const events = {}, timers = new Map(), decor = [], painted = [], storage = {};
+  const events = {}, timers = new Map(), decor = [], painted = [], background = [], fullscreen = [], storage = {};
   const areas = {system: [72, 0], cutout: [84, 0], indicator: [0, 48]};
   let sequence = 0, visible = true;
   const actions = [];
@@ -197,8 +202,9 @@ function windowFixture(type) {
       const [top, bottom] = areas[kind] || [0, 0];
       return {topRect: {height: top}, bottomRect: {height: bottom}, leftRect: {width: 0}, rightRect: {width: 0}};
     },
-    async setPreferredOrientation() {}, async setWindowLayoutFullScreen() {}, async setWindowSystemBarEnable() {},
-    setWindowBackgroundColor() {}, async setWindowSystemBarProperties(value) { painted.push(value); }
+    async setPreferredOrientation() {}, async setWindowLayoutFullScreen(value) { fullscreen.push(value); },
+    async setWindowSystemBarEnable() {},
+    setWindowBackgroundColor(value) { background.push(value); }, async setWindowSystemBarProperties(value) { painted.push(value); }
   };
   const module = read('ets/pages/WindowModeModel.ts') + '\n' + page('WindowPolicy') + '\n' + page('MainWindowChrome').split('@Component')[0];
   const api = run(module.replace(/^import\s+\{[^}]+\}\s+from [^;]+;/gm, '') + '\n({windowPolicy, MainWindowChrome})', {
@@ -213,7 +219,7 @@ function windowFixture(type) {
   const theme = colors('base');
   api.windowPolicy.attach({getMainWindowSync: () => main},
     {resourceManager: {getColorSync: id => parseInt('ff' + theme[id].slice(1), 16)}});
-  return { ...api, storage, events, decor, painted, theme, areas, actions, main, timers,
+  return { ...api, storage, events, decor, painted, background, fullscreen, theme, areas, actions, main, timers,
     setStatus(next) { status = next; events.windowStatusChange(next); },
     drain() {
       for (const [id, fn] of [...timers]) { if (timers.delete(id)) fn(); }
@@ -374,11 +380,12 @@ test('editing a plan from the remote desktop shows ordinary bars without losing 
 
 test('phone and tablet update both insets and system-bar colors without a PC strip', async () => {
   for (const type of ['phone', 'tablet']) {
-    const {windowPolicy: policy, MainWindowChrome, events, storage, areas, theme, painted, decor} = windowFixture(type);
+    const {windowPolicy: policy, MainWindowChrome, events, storage, areas, theme, painted, background, fullscreen, decor} = windowFixture(type);
     new MainWindowChrome().attach(active => assert.equal(active, false));
     await policy.serial;
     assert.equal(storage.uuSafeTop, 50);
     assert.equal(storage.uuSafeBottom, 32);
+    assert.equal(fullscreen.at(-1), true);
     areas.cutout = [0, 0];
     areas.indicator = [0, 64];
     events.avoidAreaChange();
@@ -389,9 +396,11 @@ test('phone and tablet update both insets and system-bar colors without a PC str
       await policy.refreshSystemBars();
       const bars = painted.at(-1);
       for (const bar of ['statusBar', 'navigationBar']) {
-        assert.equal(bars[bar + 'Color'], '#ff' + theme.ui_background.slice(1));
+        assert.equal(bars[bar + 'Color'], '#00000000');
         assert.equal(bars[bar + 'ContentColor'], '#ff' + theme.ui_text.slice(1));
       }
+      assert.equal(background.at(-1), '#ff' + theme.ui_background.slice(1));
+      assert.equal(fullscreen.at(-1), true);
     }
     assert.deepEqual(decor, []);
   }

@@ -29,13 +29,20 @@ webrtc = "=0.10.1"
 x509-parser = "=0.15.1"
 tokio = { version = "=1.53.2", features = ["full"] }
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-manual-roots"] }
+rustls-native-certs = "=0.8.4"
+webpki-roots = "=1.0.9"
 tokio-tungstenite = { version = "=0.23.1", features = ["rustls-tls-webpki-roots"] }
 futures-util = "=0.3.34"
 
 [dev-dependencies]
-# Exercise the wire error classifier on the host without an OHOS runtime.
+# Exercise the wire error classifier and HTTP/1.1 WS upgrade helper on the host without an OHOS runtime.
 rustls = { version = "=0.23.45", default-features = false, features = ["std"] }
+reqwest = { version = "=0.12.28", default-features = false }
+rustls-native-certs = "=0.8.4"
+webpki-roots = "=1.0.9"
 tokio-tungstenite = { version = "=0.23.1", features = ["rustls-tls-webpki-roots"] }
+futures-util = "=0.3.34"
 tokio = { version = "=1.53.2", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [patch.crates-io]

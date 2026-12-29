@@ -250,6 +250,8 @@ impl SignalingClient {
             .into_client_request()
             .map_err(|e| format!("Invalid WS request: {}", e))?;
 
+        // Controlled host role intentionally omits controller-only headers such as
+        // `X-NRD-CONTROLLING: "0"`; only the controller sets them in rust/src/signal*.rs.
         req.headers_mut().insert(
             "X-NRD-AUTH",
             room_token.parse().map_err(|_| "Invalid token header")?,

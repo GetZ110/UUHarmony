@@ -3,6 +3,8 @@ import { MORE_ACTIONS, moveMoreAction, moreActionLabel, lockResultNotice } from 
 import { common } from '@kit.AbilityKit';
 import { LibraryTabs, libraryScrollBottom } from './LibraryTabs';
 import { libraryTabState } from './LibraryTabState';
+import { inviteInbox } from './InviteInbox';
+import { AssistanceInvite } from './InviteLinkParser';
 import { detailSessionInvalidated } from './LivePreviewModel';
 import { LiveDesktopPreview } from './LiveDesktopPreview';
 import { deviceLockRequest } from './DeviceLockRequest';
@@ -79,6 +81,7 @@ struct Devices {
   @State private sessionBlocked:boolean=false;
   @State private sessionClosing:boolean=false;
   private offSession:()=>void=()=>{};
+  private offInvites:()=>void=()=>{};
   @StorageLink('uuSafeTop') private safeTop: number = 12;
   @StorageLink('uuSafeBottom') private safeBottom: number = 12;
   private visible: boolean = false;
@@ -104,6 +107,7 @@ struct Devices {
         this.showUnconfirmedLeave();
       }
       if(!blocked&&this.refreshQueued){this.autoRefresh(true);}
+      if(!blocked){inviteInbox.present();}
     });
     this.offShare=pcHost.observe(()=>{this.sharing=pcHost.blocksOutgoing;});
     this.offAccounts=accounts.monitor(()=>this.onAccountsChanged());
@@ -116,6 +120,7 @@ struct Devices {
     }
   }
   aboutToDisappear(): void {
+    this.offInvites();
     this.clearNotice();deviceLockRequest.takeResult(this.selectedKey);this.actionEpoch++;this.confirming=false;this.closeDetailSession();this.visible = false;this.offThumbnails();this.offWallpapers();deviceWallpapers.setVisible(false);
     this.offAccounts();this.offShare();this.offSession();
     if (this.timer >= 0) { clearInterval(this.timer); this.timer = -1; }
@@ -130,8 +135,13 @@ struct Devices {
     this.filterAllAccounts=accountMeta.filterAllAccounts();
     this.ensureActiveAccount();this.refreshQueuedSlots=accounts.views().map((view:AuthView)=>view.loggedIn);this.refreshQueued=true;
     this.autoRefresh(true);this.rebuild();
+    this.offInvites=inviteInbox.listen({
+      context:this.getUIContext(),
+      ready:()=>this.visible&&!this.navigating&&!this.confirming&&!this.sharing&&!this.sessionBlocked&&client.view.loggedIn,
+      accept:(invite:AssistanceInvite)=>this.selectLibraryTab('assistance',invite)
+    });
   }
-  onPageHide(): void {this.chrome.hide(); this.refreshQueued=false;this.clearNotice();deviceLockRequest.takeResult(this.selectedKey);this.actionEpoch++;this.confirming=false;this.closeDetailSession();this.visible = false;deviceWallpapers.setVisible(false); }
+  onPageHide(): void { this.chrome.hide();this.offInvites();this.refreshQueued=false;this.clearNotice();deviceLockRequest.takeResult(this.selectedKey);this.actionEpoch++;this.confirming=false;this.closeDetailSession();this.visible = false;deviceWallpapers.setVisible(false); }
   private prepareSlots(show:boolean):void{
     for(let slot:number=0;slot<client.slotCount();slot++){
       if(show||(this.visible&&slot>=this.refreshDueAtSlots.length)){client.setForegroundSlot(slot,true);}
@@ -908,11 +918,12 @@ struct Devices {
     LibraryTabs({vertical:this.sideNavigation(),floating:this.floatingTabs(),selected:this.accountOpen?'account':'devices',assistanceAvailable:!this.sharing&&!this.sessionBlocked,
       onSelect:(tab:string)=>this.selectLibraryTab(tab)})
   }
-  private selectLibraryTab(tab:string):void{
+  private selectLibraryTab(tab:string,invite?:AssistanceInvite):void{
     if(tab==='assistance'){
       if(this.sharing||session.busy||session.isClosing){return;}
       this.clearNotice();this.moreOpen=false;this.closeDetailSession();libraryTabState.selected='assistance';
-      this.getUIContext().getRouter().replaceUrl({url:'pages/Assistance'}).catch(()=>{libraryTabState.selected=this.accountOpen?'account':'devices';this.message='暂时无法打开远程协助';});return;
+      if(invite){inviteInbox.forAssistance(invite);}
+      this.getUIContext().getRouter().replaceUrl({url:'pages/Assistance'}).catch(()=>{inviteInbox.takeAccepted();libraryTabState.selected=this.accountOpen?'account':'devices';this.message='暂时无法打开远程协助';});return;
     }
     this.closeDetailSession();libraryTabState.selected=tab==='account'?'account':'devices';this.accountOpen=tab==='account';this.detailOpen=false;
   }

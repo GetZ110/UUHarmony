@@ -21,6 +21,7 @@ interface DiagEvent {
   detail?: string;
   alert?: string;
   dir?: string;
+  candIdx?: number;
 }
 
 export interface JoinRequestProfile {
@@ -31,7 +32,7 @@ export interface JoinRequestProfile {
 }
 
 // Set explicitly for each prerelease. The bundle version stays independent.
-export const BUILD_TAG: string = 'v1.2.11-macos-beta.10';
+export const BUILD_TAG: string = 'v1.2.11-macos-beta.11';
 const SESSION_EVENTS: string[] = ['cancel', 'first_render', 'mask_on', 'mask_off', 'inventory_rejected',
   'inventory_restored', 'stats_skipped', 'surface_destroy', 'surface_rebind', 'surface_frame', 'onBackground',
   'onForeground', 'surface_ready', 'heartbeat', 'stopRust', 'reconnect'];
@@ -47,7 +48,7 @@ const SESSION_SOURCES: string[] = ['back_button', 'toolbar_disconnect', 'waiting
   'screen_id_invalid_or_duplicate', 'screen_name_utf8', 'screen_name_limit', 'screen_message_limit',
   'screen_invalid_wire', 'peer_metrics', 'video_stats', 'video_status', 'video_metrics', 'display_frame',
   'rtp_stats', 'none', 'user_exit', 'surface_destroy', 'auto_recover', 'manual_retry', 'remote_page_closed',
-  'ws_reset', 'websocket_transport_error', 'remote_socket_lost', 'signal_timeout', 'signal_closed',
+  'ws_reset', 'websocket_transport_error', 'polling_transport_error', 'remote_socket_lost', 'signal_timeout', 'signal_closed',
   'handshake_deadline', 'transport_change', 'text_limit', 'binary_limit'];
 const MAX_EVENTS: number = 80;
 const MAX_REPORT_CHARS: number = 16 * 1024;
@@ -216,7 +217,7 @@ export class ConnectionDiagnostics {
     this.record(epoch, 'inventory_summary', detail, 'inventory_summary');
   }
 
-  private inventoryDetail(info: MacInventorySummary, reason: string, blocked: boolean): string {
+  inventoryDetail(info: MacInventorySummary, reason: string, blocked: boolean): string {
     // Never stringify bridge objects. Counts cap at MAX_SCREENS + 1 (overflow).
     const count = (n: number): number => Number.isInteger(n) && n >= 0 && n <= 33 ? n : -1;
     const types: number[] = [];
@@ -302,7 +303,7 @@ export class ConnectionDiagnostics {
   }
 
   addSocket(epoch: number, event: string, phase: string, sdkCode: number, httpStatus: number,
-    detail: string = '', alert: string = '', dir: string = ''): void {
+    detail: string = '', alert: string = '', dir: string = '', candIdx: number = -1): void {
     this.push({
       at: Date.now(),
       tag: 'ws',
@@ -310,7 +311,9 @@ export class ConnectionDiagnostics {
         event === 'first_packet' || event === 'failure' || event === 'closed' ||
         event === 'connect_false' || event === 'connect_reject' ||
         event === 'fallback_requested' || event === 'fallback_upgrade' ||
-        event === 'fallback_failure' || event === 'fallback_closed' ? event : 'unknown',
+        event === 'fallback_failure' || event === 'fallback_closed' ||
+        event === 'polling_requested' || event === 'polling_open' ||
+        event === 'polling_failure' || event === 'polling_closed' ? event : 'unknown',
       epoch: Number.isInteger(epoch) && epoch >= 0 && epoch <= 999999 ? epoch : 0,
       kind: '',
       platform: '',
@@ -326,6 +329,7 @@ export class ConnectionDiagnostics {
       detail: safeWsDetail(detail),
       alert: safeWsAlert(alert),
       dir: safeWsDir(dir),
+      candIdx: Number.isInteger(candIdx) && candIdx >= 0 && candIdx <= 64 ? candIdx : -1,
     });
   }
 
@@ -429,8 +433,9 @@ export class ConnectionDiagnostics {
         const detailSuffix: string = e.detail !== undefined && e.detail.length > 0 ? ' detail=' + e.detail : '';
         const dirSuffix: string = e.dir !== undefined && e.dir.length > 0 ? ' dir=' + e.dir : '';
         const alertSuffix: string = e.alert !== undefined && e.alert.length > 0 ? ' alert=' + e.alert : '';
+        const candSuffix: string = e.candIdx !== undefined && e.candIdx >= 0 ? ' candIdx=' + e.candIdx : '';
         lines.push('[' + at + '] ws epoch=' + e.epoch + ' event=' + e.event +
-          ' phase=' + e.phase + ' sdk=' + e.sdkCode + ' http=' + e.httpStatus + detailSuffix + dirSuffix + alertSuffix);
+          ' phase=' + e.phase + ' sdk=' + e.sdkCode + ' http=' + e.httpStatus + detailSuffix + dirSuffix + alertSuffix + candSuffix);
       }
     }
     let text: string = lines.join('\n');

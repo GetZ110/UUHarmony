@@ -9,6 +9,8 @@ import { pcHost,ShareView,emptyShare,HostDisplay } from '../pc/PcHostService';
 import { hostBusy,hostDisplayName,hostStopping,inputPermissionLabel,ShareQuality,shareQualityLabel,
   shareQualitySize,shareQualityMaxFps } from '../pc/PcHostModel';
 import { libraryTabState } from './LibraryTabState';
+import { inviteInbox } from './InviteInbox';
+import { AssistanceInvite } from './InviteLinkParser';
 import { AppNavigation, PcNavigationLayout } from '../pc/AppNavigation';
 import { DeviceRow, deviceName } from './DeviceListModel';
 import { validatedLocalName } from './LocalNameModel';
@@ -20,11 +22,10 @@ import { PcDeviceCover } from './PcDeviceCover';
 @Component
 struct PcShare {
   private chrome: MainWindowChrome = new MainWindowChrome();
-  onPageShow(): void { this.chrome.show(); }
-  onPageHide(): void { this.chrome.hide(); }
+  private offInvites:()=>void=()=>{};
+  onPageHide(): void { this.chrome.hide();this.offInvites(); }
   @State private auth:AuthView=emptyView();
   @State private share:ShareView=emptyShare();
-  @State private revealCode:boolean=false;
   @State private sound:boolean=false;
   @State private editingName:boolean=false;
   @State private nameSaving:boolean=false;
@@ -45,16 +46,36 @@ struct PcShare {
       this.auth=value;
       if(value.loggedIn){accountMeta.bind(host.slot,value.accountIdentity||value.wallpaperAccountKey||'',value.wallpaperAccountKey||'');}
     });
-    this.offShare=pcHost.observe((value:ShareView)=>{this.share=value;if(!value.online||!value.assistance||value.deviceId.length===0){this.revealCode=false;}});
+    this.offShare=pcHost.observe((value:ShareView)=>{this.share=value;});
     pcHost.syncAccount();pcHost.refreshDisplays();this.sound=pcHost.sound;if(host.view.loggedIn){host.refreshDevices(false);}
   }
-  aboutToDisappear():void {this.nameEpoch++;this.offAuth();this.offShare();this.revealCode=false;}
+  aboutToDisappear():void {this.offInvites();this.nameEpoch++;this.offAuth();this.offShare();}
+
+  onPageShow(): void {
+    this.chrome.show();
+    this.offInvites=inviteInbox.listen({
+      context:this.getUIContext(),
+      ready:()=>!session.busy&&!session.isClosing&&pcHost.supported,
+      accept:(invite:AssistanceInvite)=>this.navigate('assistance',invite)
+    });
+  }
 
   private currentDevice():DeviceRow|undefined {const rows=this.auth.devices.filter((row:DeviceRow)=>row.current);return rows.length===1?rows[0]:undefined;}
   private beginNameEdit():void {const row=this.currentDevice();const account=this.auth.wallpaperAccountKey||'';if(!row||!account){this.nameMessage='暂时无法获取本机名称，请刷新后重试。';return;}this.nameEpoch++;this.nameAccount=account;this.nameDeviceKey=row.key;this.nameDraft=deviceName(row);this.nameMessage='';this.editingName=true;}
   private cancelNameEdit():void {if(this.nameSaving){return;}this.nameEpoch++;this.editingName=false;this.nameDraft='';this.nameMessage='';}
   private async saveName():Promise<void> {if(this.nameSaving){return;}const value=validatedLocalName(this.nameDraft);if(!value){this.nameMessage='请输入 1 至 64 个字符，名称不能包含控制字符。';return;}const row=this.currentDevice();if(!row||row.key!==this.nameDeviceKey||this.nameAccount!==(this.auth.wallpaperAccountKey||'')){this.nameMessage='账号或设备已变化，请重新打开编辑。';return;}const epoch=this.nameEpoch;const account=this.nameAccount;const key=this.nameDeviceKey;this.nameSaving=true;this.nameMessage='正在保存…';try{const result=await pcHost.hostClient.renameCurrentDevice(value,key);if(epoch!==this.nameEpoch||account!==(this.auth.wallpaperAccountKey||'')||this.currentDevice()?.key!==key){return;}if(result==='success'){this.editingName=false;this.nameDraft='';this.nameMessage='名称已保存。';}else{this.nameMessage=result==='invalid'?'名称不符合要求，请修改后重试。':result==='failed'?'保存未成功，请重试。':'暂未确认保存结果，请刷新后重试。';}}finally{if(epoch===this.nameEpoch){this.nameSaving=false;}}}
-  private navigate(page:string):void {if(page==='share'){return;}if(page==='assistance'){if(session.busy||session.isClosing){return;}libraryTabState.selected='assistance';this.getUIContext().getRouter().replaceUrl({url:'pages/Assistance'}).catch(()=>{});return;}libraryTabState.selected=page==='account'?'account':'devices';this.getUIContext().getRouter().replaceUrl({url:'pages/Devices'}).catch(()=>{});}
+  private navigate(page:string,invite?:AssistanceInvite):void {
+    if(page==='share'){return;}
+    if(page==='assistance'){
+      if(session.busy||session.isClosing){return;}
+      libraryTabState.selected='assistance';
+      if(invite){inviteInbox.forAssistance(invite);}
+      this.getUIContext().getRouter().replaceUrl({url:'pages/Assistance'}).catch(()=>{inviteInbox.takeAccepted();});
+      return;
+    }
+    libraryTabState.selected=page==='account'?'account':'devices';
+    this.getUIContext().getRouter().replaceUrl({url:'pages/Devices'}).catch(()=>{});
+  }
   private stateTitle():string {
     if(this.share.phase==='waiting'){return this.share.online?'此电脑已上线':'正在上线';}
     if(this.share.phase==='sharing'){return '此电脑正在共享';}
@@ -81,9 +102,6 @@ struct PcShare {
     if(this.share.phase==='stop-pending'){return '检查停止结果';}
     if(this.share.phase==='stop-failed'){return '重试停止共享';}
     return '停止共享';
-  }
-  private changeCode():void {
-    showUiThemeDialog(this.getUIContext(),{title:'更换临时验证码？',message:'旧验证码将失效，请将新验证码提供给可信联系人。',buttons:[{tone:'cancel',value:'保留当前',action:()=>{}},{tone:'primary',value:'更换验证码',action:()=>{this.revealCode=false;pcHost.resetCode();}}]});
   }
   @Builder qualityOption(quality:ShareQuality,buttonId:string) {
     Column({space:4}){
@@ -199,30 +217,6 @@ struct PcShare {
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
-  @Builder assistance() {
-    Column({space:UiSpace.panel}) {
-
-      Row({space:UiSpace.gap}) {
-          Text('允许验证码连接').fontSize(UiFont.body).fontColor(UiColor.text).layoutWeight(1)
-          Toggle({type:ToggleType.Switch,isOn:this.share.assistance})
-            .enabled(this.share.online===true&&this.share.deviceId.length>0).accessibilityText('允许验证码连接')
-            .onChange((value:boolean)=>{
-              if(this.share.online&&this.share.deviceId.length>0&&value!==this.share.assistance){pcHost.setAssistance(value);}
-            })
-        }.width('100%').constraintSize({minHeight:48}).alignItems(VerticalAlign.Center)
-        Text(this.share.assistance?'下次共享时将自动开启。仅向可信的人提供设备 ID 和临时验证码。':'开启后，可向可信的人提供临时验证码。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
-        if(this.share.assistanceMessage){UiNotice({text:this.share.assistanceMessage,tone:'error'})}
-        if(this.share.online&&this.share.deviceId.length>0&&this.share.assistance){
-          Text('设备 ID：'+this.share.deviceId).fontSize(UiFont.body).fontColor(UiColor.text).width('100%').wordBreak(WordBreak.BREAK_ALL)
-          if(this.revealCode){Text(this.share.code).fontSize(UiFont.title).fontWeight(FontWeight.Bold).fontColor(UiColor.primary).width('100%').wordBreak(WordBreak.BREAK_ALL).accessibilityText('临时验证码 '+this.share.code)}
-          UiSecondaryButton({label:this.revealCode?'隐藏临时验证码':'显示临时验证码',onAction:()=>{this.revealCode=!this.revealCode;}}).id('pcRevealCode')
-          UiSecondaryButton({label:'更换验证码',onAction:()=>this.changeCode()}).id('pcResetCode')
-        }
-      if(!this.share.online||this.share.deviceId.length===0){
-        Text('被控服务上线后，可选择开启临时验证码连接。').fontSize(UiFont.body).fontColor(UiColor.secondary).width('100%')
-      }
-    }.padding(UiSpace.card).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius).alignItems(HorizontalAlign.Start)
-  }
   @Builder primarySettings() {
       Column({space:10}){
         Row({space:UiSpace.gap}){Text('本机名称').fontSize(UiFont.heading).fontWeight(FontWeight.Bold).fontColor(UiColor.text).layoutWeight(1);if(!this.editingName){Button('修改').id('editLocalName').accessibilityText('修改本机名称').height(44).enabled(!this.nameSaving).onClick(()=>this.beginNameEdit())}}.width('100%')
@@ -242,10 +236,7 @@ struct PcShare {
         receiving: this.share.receiving === true, changing: this.share.receiveChanging === true,
         message: this.share.receiveMessage || '' })
       PcDeviceCover({online: this.share.online === true})
-      Column({space:UiSpace.gap}) {
-        Text('远程协助').fontSize(UiFont.heading).fontWeight(FontWeight.Bold).fontColor(UiColor.text).width('100%')
-        this.assistance()
-      }.width('100%')
+      Text('远程协助码已移至『远程协助』').fontSize(UiFont.body).fontColor(UiColor.secondary).width('100%')
   }
   @Builder content() {
     Scroll(){

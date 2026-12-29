@@ -12,6 +12,21 @@ pub const MAX_RELATIVE_DELTA: i64 = 65_535;
 pub const MAX_SCROLL_DELTA: i64 = 12_000;
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_HELD_KEYS: usize = 32;
+pub const MAC_INPUT_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+pub const MAC_INPUT_HEARTBEAT_WIRE: &[u8] = br#"{"heartbeat":true}"#;
+
+/// Official Mac 4.39.1 InputManager expects {"heartbeat":true} every 100ms while
+/// CONTROL is open and input is not blocked. Windows and HarmonyOS never send it.
+pub fn mac_input_heartbeat_due(
+    mac_target: bool,
+    control_open: bool,
+    disconnected: bool,
+    display_blocked: bool,
+    ending: bool,
+    watch: bool,
+) -> bool {
+    mac_target && control_open && !disconnected && !display_blocked && !ending && !watch
+}
 
 // One attached controller over the existing authorized Windows CONTROL channel.
 // Field names and ranges follow the pinned viewer's native_gamepad.rs.
@@ -585,5 +600,72 @@ mod tests {
         assert_eq!(state.releases().len(), MAX_HELD_KEYS + 3);
         sent(&mut state, json!({"action":"kbd_release","key":1}));
         assert!(state.before_send(&extra).unwrap());
+    }
+    #[test]
+    fn mac_input_heartbeat_gates_strictly_and_preserves_windows_kbd_heartbeat() {
+        assert_eq!(MAC_INPUT_HEARTBEAT_INTERVAL, std::time::Duration::from_millis(100));
+        assert_eq!(MAC_INPUT_HEARTBEAT_WIRE, br#"{"heartbeat":true}"#);
+        assert!(mac_input_heartbeat_due(true, true, false, false, false, false));
+        // Stop on CONTROL close, disconnect, displayBlocked, or teardown.
+        assert!(!mac_input_heartbeat_due(true, false, false, false, false, false));
+        assert!(!mac_input_heartbeat_due(true, true, true, false, false, false));
+        assert!(!mac_input_heartbeat_due(true, true, false, true, false, false));
+        assert!(!mac_input_heartbeat_due(true, true, false, false, true, false));
+        // Windows / HarmonyOS targets must never send {"heartbeat":true}.
+        assert!(!mac_input_heartbeat_due(false, true, false, false, false, false));
+        // Existing kbd_heartbeat contract remains completely unchanged.
+        assert_eq!(InputEvent::Heartbeat.wire(), json!({"heartbeat":"kbd_heartbeat"}));
+        assert!(InputEvent::parse(&json!({"heartbeat":true})).is_err());
+    }
+    #[test]
+    fn mac_input_heartbeat_pauses_on_watch_and_resumes_on_control() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let watch = AtomicBool::new(true);
+        let due = || mac_input_heartbeat_due(true, true, false, false, false, watch.load(Ordering::Acquire));
+        assert!(!due());
+        for enabled in [false, true, false] {
+            watch.store(enabled, Ordering::Release);
+            assert_eq!(due(), !enabled);
+            assert!(!mac_input_heartbeat_due(false, true, false, false, false, enabled));
+        }
+    }
+    #[tokio::test]
+    async fn mac_input_heartbeat_ticks_and_stops_on_block_close_or_cancel() {
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let control_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (co, bl, sc) = (control_open.clone(), blocked.clone(), sent.clone());
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(MAC_INPUT_HEARTBEAT_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! { _ = stop_rx.changed() => break, _ = tick.tick() => () }
+                if !mac_input_heartbeat_due(
+                    true,
+                    co.load(std::sync::atomic::Ordering::Relaxed),
+                    false,
+                    bl.load(std::sync::atomic::Ordering::Relaxed),
+                    false,
+                    false,
+                ) {
+                    continue;
+                }
+                sc.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        let count_open = sent.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(count_open >= 2, "expected >=2 heartbeats in 260ms, got {count_open}");
+        blocked.store(true, std::sync::atomic::Ordering::Relaxed);
+        let count_before_block = sent.load(std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), count_before_block);
+        blocked.store(false, std::sync::atomic::Ordering::Relaxed);
+        control_open.store(false, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(240)).await;
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), count_before_block);
+        let _ = stop_tx.send(true);
+        task.await.unwrap();
     }
 }

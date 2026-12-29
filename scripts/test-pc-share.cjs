@@ -29,15 +29,24 @@ test('the PC cover contains the full image at 110 vp and keeps the sync destinat
 
 test('PC sharing switches align and retain the sound limitation and assistance trust warnings', () => {
   const share = read('pages/PcShare.ets');
-  for (const label of ['共享系统声音', '离开前准备主屏', '允许验证码连接']) {
-    const start = share.indexOf("Text('" + label + "')");
+  const assistance = read('pages/Assistance.ets');
+  for (const [page,label] of [[share,'共享系统声音'], [share,'离开前准备主屏'], [assistance,'允许他人远程协助']]) {
+    const start = page.indexOf("Text('" + label + "')");
     assert.ok(start >= 0, label);
-    const row = share.slice(start, share.indexOf("}.width('100%')", start) + 100);
+    const row = page.slice(start, page.indexOf("}.width('100%')", start) + 100);
     assert.match(row, /^Text\(.*\.fontSize\(UiFont\.body\).*\.layoutWeight\(1\)\s*Toggle\(/);
     assert.ok(row.includes("}.width('100%').constraintSize({minHeight:48}).alignItems(VerticalAlign.Center)"), label);
   }
   assert.match(share, /受系统授权与应用音频捕获策略限制/);
-  assert.match(share, /仅向可信的人提供设备 ID 和临时验证码/);
+  assert.match(assistance, /仅向可信的人提供设备 ID 和临时验证码/);
+  assert.match(share, /远程协助码已移至『远程协助』/);
+  assert.doesNotMatch(share, /setAssistance|resetCode|revealCode|this\.share\.code/);
+  assert.match(assistance, /if\(pcHost\.supported\)\{this\.localDevice\(\)\}/);
+  assert.match(assistance, /if\(pcHost\.supported\)\{\s*this\.offShare=pcHost\.observe/);
+  assert.match(assistance, /isOn:this\.share\.assistance[\s\S]+pcHost\.setAssistance\(value\)/);
+  assert.match(assistance, /pcHost\.resetCode\(\)/);
+  assert.match(assistance, /pasteboard\.ShareOption\.LOCALDEVICE/);
+  assert.match(read('pc/PcHostModel.ets'), /type==='2in1'\|\|type==='pc'/);
 });
 
 // Each boot starts a new VM with cold native flags. Only flushed settings survive.

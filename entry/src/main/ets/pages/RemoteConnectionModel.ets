@@ -54,6 +54,8 @@ export function remoteFailureMessage(reason: string): string {
     case 'control_channel_closed':
     case 'remote_socket_lost':
     case 'websocket_transport_error': return '远控连接已中断。';
+    case 'join_room_device_offline': return '目标设备当前离线（2001），请确认设备已开机或唤醒、网络正常且 UU 远程显示在线后重试';
+    case 'join_invalid_assistance_credentials': return '设备 ID 或验证码不正确（1131），请核对后重试';
     case 'join_room_rejected_2007': return 'UU 服务判定控制端版本过低（2007），请更新 UUHarmony。';
     default: return '连接失败：' + reason;
   }

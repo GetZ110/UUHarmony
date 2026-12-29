@@ -38,12 +38,26 @@ pub(crate) fn alert_detail(alert: rustls::AlertDescription) -> &'static str {
     }
 }
 
-fn tls_detail(err: &rustls::Error) -> (&'static str, &'static str) {
+pub(crate) fn tls_detail(err: &rustls::Error) -> (&'static str, &'static str) {
     use rustls::Error::*;
     match err {
         AlertReceived(alert) => ("tls_alert", alert_detail(*alert)),
         InvalidMessage(_) | DecryptError | EncryptError | PeerSentOversizedRecord => ("tls_record", ""),
         _ => ("tls_other", ""),
+    }
+}
+
+pub(crate) fn io_detail(kind: std::io::ErrorKind, secure: bool) -> &'static str {
+    match kind {
+        std::io::ErrorKind::TimedOut => "timeout",
+        std::io::ErrorKind::ConnectionRefused => "refused",
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionAborted => "reset",
+        // rustls reports a missing close_notify as an I/O UnexpectedEof.
+        std::io::ErrorKind::UnexpectedEof if secure => "tls_eof",
+        std::io::ErrorKind::UnexpectedEof => "eof",
+        _ => "io",
     }
 }
 
@@ -60,17 +74,7 @@ pub(crate) fn classify_error_with_alert(err: &WsError, secure: bool) -> (u16, &'
                 let (detail, alert) = tls_detail(inner);
                 return (0, detail, alert);
             }
-            let detail = match io_err.kind() {
-                std::io::ErrorKind::TimedOut => "timeout",
-                std::io::ErrorKind::ConnectionRefused => "refused",
-                std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::BrokenPipe
-                | std::io::ErrorKind::ConnectionAborted => "reset",
-                // rustls reports a missing close_notify as an I/O UnexpectedEof.
-                std::io::ErrorKind::UnexpectedEof if secure => "tls_eof",
-                std::io::ErrorKind::UnexpectedEof => "eof",
-                _ => "io",
-            };
+            let detail = io_detail(io_err.kind(), secure);
             (0, detail, "")
         }
         WsError::Protocol(_) => (0, "protocol", ""),

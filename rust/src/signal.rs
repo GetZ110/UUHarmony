@@ -18,6 +18,10 @@ struct Binary { ack:Option<u64>,value:Value,count:usize,parts:Vec<String>,bytes:
 fn random_id(uuid:bool)->Result<String,&'static str>{let mut b=[0u8;16];getrandom::getrandom(&mut b).map_err(|_|"secure_random_failed")?;b[6]=(b[6]&15)|64;b[8]=(b[8]&63)|128;let s=hex::encode(b);Ok(if uuid{format!("{}-{}-{}-{}-{}",&s[..8],&s[8..12],&s[12..16],&s[16..20],&s[20..])}else{s})}
 fn options(device:&str)->Vec<u8>{crate::wire::desktop_shape().connect_options(device,true).expect("fixed desktop shape")}
 fn options_for(device:&str,capture:u32,multi:bool)->Vec<u8>{let mut shape=crate::wire::desktop_shape();shape.capture_type=capture;if capture!=1{shape.feature_flag.clear();}shape.connect_options_multi(device,true,multi).expect("validated capture shape")}
+pub(crate) const SIGNAL_HEADER_CONTROLLING:&str="0";
+pub(crate) const SIGNAL_HEADER_STREAMER_VERSION:&str="V3.1.14";
+pub(crate) const SIGNAL_HEADER_STREAMER_FLAG:&str=r#"{"sdp_flags":{"gzip_sdp":false}}"#;
+pub(crate) fn signal_headers(token:&str)->Value{json!({"X-NRD-AUTH":token,"X-NRD-CONTROLLING":SIGNAL_HEADER_CONTROLLING,"streamer_version":SIGNAL_HEADER_STREAMER_VERSION,"streamer_flag":SIGNAL_HEADER_STREAMER_FLAG})}
 fn attachment(device:&str,capture:u32,multi:bool)->Vec<u8>{let mut b=vec![4];b.extend(options_for(device,capture,multi));b}
 fn text(s:String)->Value{json!({"kind":"text","text":s})}
 impl SignalCore {
@@ -103,7 +107,7 @@ impl SignalCore {
   self.shape=Some(shape);
   self.offer_delay=room["offer_delay_ms"].as_u64().unwrap_or(0).min(3000);
   self.app=app;self.ice=ice.clone();self.proposed=ice;self.local=client.into();self.device=device.into();self.timeout=room["ws_connect_timeout_ms"].as_u64().unwrap_or(12000).clamp(1000,12000);self.ping_window=45000;self.state="engine_wait".into();self.message="waiting_for_engine_open".into();
-  self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",first_url.trim_end_matches('/')),"headers":{"X-NRD-AUTH":token}})])
+  self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",first_url.trim_end_matches('/')),"headers":signal_headers(token)})])
  }
  pub fn call(&mut self,v:Value)->Value{
   self.now=self.now.max(v["nowMs"].as_u64().unwrap_or(self.now));
@@ -126,7 +130,7 @@ impl SignalCore {
     }
     let next_url=self.candidates[self.candidate_index].clone();
     let token=self.room_token.clone();
-    self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",next_url.trim_end_matches('/')),"headers":{"X-NRD-AUTH":token}})])
+    self.reply(vec![json!({"kind":"connect","url":format!("{}/socket.io/?transport=websocket&EIO=4",next_url.trim_end_matches('/')),"headers":signal_headers(&token)})])
    },
    "signal_tick"=>{if self.state=="offer_wait"&&self.now.saturating_sub(self.ack_at)>=self.offer_delay {self.state="ready".into();self.message="offer_delay_elapsed".into();let c=self.pending_peer.take();let mut r=self.reply(vec![]);if let Some(c)=c{r["peerConfig"]=c;}return r;}if self.state=="ready"{if let Some(e)=self.early.pop_front(){return self.event(e)}}self.reply(vec![])},
    "signal_text"=>self.receive_text(v["text"].as_str().unwrap_or("")),
@@ -368,6 +372,24 @@ impl Drop for SignalCore{fn drop(&mut self){self.wipe()}}
   }
  }
 
+ #[test]fn signal_connect_includes_standard_netease_headers_without_leaking_auth(){
+  let mut s=SignalCore::default();
+  let r=s.start(json!({"client_type":3,"token":"secret-hdr-tok","signaling_list":["wss://a.invalid","wss://b.invalid"]}),"local","device",100);
+  let headers=&r["actions"][0]["headers"];
+  assert_eq!(headers["X-NRD-AUTH"],"secret-hdr-tok");
+  assert_eq!(headers["X-NRD-CONTROLLING"],"0");
+  assert_eq!(headers["streamer_version"],"V3.1.14");
+  assert_eq!(headers["streamer_flag"],r#"{"sdp_flags":{"gzip_sdp":false}}"#);
+  assert!(!r["signal"].to_string().contains("secret-hdr-tok"));
+  assert!(!r["signal"].to_string().contains("X-NRD-AUTH"));
+  let next=s.call(json!({"op":"signal_next_candidate","nowMs":200}));
+  let next_headers=&next["actions"][0]["headers"];
+  assert_eq!(next_headers["X-NRD-AUTH"],"secret-hdr-tok");
+  assert_eq!(next_headers["X-NRD-CONTROLLING"],"0");
+  assert_eq!(next_headers["streamer_version"],"V3.1.14");
+  assert_eq!(next_headers["streamer_flag"],r#"{"sdp_flags":{"gzip_sdp":false}}"#);
+  assert!(!next["signal"].to_string().contains("secret-hdr-tok"));
+ }
  #[test]fn signal_next_candidate_advances_resets_handshake_and_wipes_on_ack(){
   let mut s=SignalCore::default();
   let r=s.start(json!({"client_type":3,"token":"secret-tok","signaling_list":["wss://a.invalid","wss://b.invalid","wss://a.invalid"]}),"local","device",100);

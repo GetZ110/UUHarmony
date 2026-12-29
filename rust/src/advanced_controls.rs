@@ -81,6 +81,10 @@ impl MacInventory {
   }
   info
  }
+ // Assistance never infers a source from an empty or multi-display list.
+ fn assist_source(&self)->bool{
+  self.screen_count==1 && self.current_on_zero && self.single_stream()
+ }
  fn explicit_physical_zero(&self)->bool{
   self.screen_count==1 && self.missing_type==0 && self.missing_track==0 &&
    self.current_on_zero && self.single_stream()
@@ -113,6 +117,7 @@ impl AdvancedControls{
  pub fn set_mac_multi(&mut self,enabled:bool){self.mac_multi=enabled;}
  pub fn waiting_for_mac_super(&self)->bool{self.mac_super_pending.is_some()}
  pub fn mac_topology_ready(&self)->Result<(),&'static str>{
+  if self.mac_assist{return Err("mac_desktop_only")}
   if self.waiting_for_mac_super(){return Err("super_screen_pending")}
   if self.virtual_ops.pending(){return Err("virtual_display_pending")}
   if self.basic_input_only{return Err("screen_report_required")}
@@ -188,9 +193,9 @@ impl AdvancedControls{
    self.change.as_ref().is_none_or(|c|c.sent&&c.reported&&(c.frame||c.kind=="transport")&&c.error.is_none())
  }
  fn can_use_single_stream(&self)->bool{
-  !self.mac_assist && self.stable_stream() &&
+  self.stable_stream() &&
    !matches!(self.active_screen(),Some((_,1|2))) &&
-   self.inventory_summary.as_ref().is_some_and(MacInventory::single_stream)
+   self.inventory_summary.as_ref().is_some_and(|i|if self.mac_assist{i.assist_source()}else{i.single_stream()})
  }
  // Capture the wire summary here, before a later Message 7 can replace it
  // between two UI samples. No screen identifiers or names cross this path.
@@ -212,7 +217,8 @@ impl AdvancedControls{
      // down a held button. Only unsafe interruptions advance the input fence.
      // An empty follow-up cannot clear a real routing conflict. Conversely a
      // malformed envelope before the first usable single stream is not a latch.
-     self.mapping_uncertain|=!self.stable_stream() || self.mac_track_ambiguous() ||
+     self.mapping_uncertain|=(self.mac_assist && err!="screen_geometry_missing") ||
+      !self.stable_stream() || self.mac_track_ambiguous() ||
       self.inventory_summary.as_ref().is_some_and(|i|i.screen_count>0 && !i.single_stream());
      // loginwindow can omit all geometry. Only an explicit physical track 0
      // matching current may recover a latched conflict without a full list.
@@ -223,7 +229,9 @@ impl AdvancedControls{
       self.inventory_summary.as_ref().is_some_and(MacInventory::explicit_physical_zero);
      let bind_id=self.inventory_summary.as_ref().filter(|_|rebind).map(|i|i.current_id)
       .filter(|id|!self.basic_input_only || self.change.as_ref().is_none_or(|c|c.id!=*id));
-     self.basic_input_only=rebind || (!self.mapping_uncertain && self.can_use_single_stream());
+     // A correct track never excuses malformed wire data, names or geometry.
+     let compatible=!self.mac_assist || err=="screen_geometry_missing";
+     self.basic_input_only=compatible && (rebind || (!self.mapping_uncertain && self.can_use_single_stream()));
      if !self.basic_input_only{self.rejected_inventories+=1;}
      // A completed mapping may continue to render while no screens are selectable.
      // Never bypass a pending switch, primary fallback, removal or super-screen RPC.
@@ -309,6 +317,7 @@ impl AdvancedControls{
     if info.screen_count>MAX_SCREENS{return Err("screen_inventory_limit")}
     if info.malformed{return Err("screen_invalid_wire")}
     if info.invalid_ids{return Err("screen_id_invalid_or_duplicate")}
+    if self.mac_assist && (self.mac_multi || !info.assist_source()){return Err("screen_track_invalid")}
    }
    let current=num(p,2).unwrap_or(0);
    let mut screens=vec![];let mut ids=std::collections::BTreeSet::new();for f in fields(p)?{if let(1,WireValue::Bytes(s))=(f.number,f.value){if screens.len()>=MAX_SCREENS{return Err("screen_inventory_limit")};let id=num(s,1).unwrap_or(0);if id>i32::MAX as u64||!ids.insert(id){return Err("screen_id_invalid_or_duplicate")};let name=blob(s,10).map(std::str::from_utf8).transpose().map_err(|_|"screen_name_utf8")?.unwrap_or("");if name.len()>512||name.chars().any(char::is_control){return Err("screen_name_limit")};
@@ -318,6 +327,23 @@ impl AdvancedControls{
    let current_size=current_rect.and_then(rect);
    let current_empty_proto=current_rect.is_some_and(|b|b.is_empty()||
     fields(b).is_ok_and(|fs|fs.iter().all(|f|matches!((f.number,&f.value),(1..=6,WireValue::Varint(0))))));
+   if self.mac_assist {
+    // Accept absent/default rectangles, but never reinterpret corrupt geometry as absent.
+    let row=fields(s)?;
+    for tag in [4,6] {
+     let mut values=row.iter().filter(|f|f.number==tag);
+     if let Some(field)=values.next(){
+      let WireValue::Bytes(raw)=field.value else{return Err("screen_invalid_wire")};
+      if values.next().is_some(){return Err("screen_invalid_wire")}
+      let dims=fields(raw)?;
+      if (1..=6).any(|n|dims.iter().filter(|f|f.number==n).count()>1) ||
+         dims.iter().any(|f|f.number<=6 && !matches!(f.value,WireValue::Varint(_))) ||
+         (rect(raw).is_none() && !dims.iter().all(|f|matches!(f.value,WireValue::Varint(0)))) {
+       return Err("screen_invalid_wire")
+      }
+     }
+    }
+   }
    // A cached initial size cannot validate a malformed current report.
    if self.mac_target && current_size.is_none() && ((current_rect.is_some() && !current_empty_proto) || reported_initial.is_none()){
     return Err("screen_geometry_missing")
@@ -356,7 +382,7 @@ impl AdvancedControls{
    let partial_physical=self.mac_target && self.inventory_summary.as_ref()
     .is_some_and(|i|i.screen_count==1 && i.screen_types==[0] && i.missing_dimensions!=0);
    if partial_physical && !self.can_use_single_stream(){return Err("screen_geometry_missing")}
-   let basic=default_physical || partial_physical;
+   let basic=self.mac_assist || default_physical || partial_physical;
    // A transport epoch fences frames, but must not pin a retired login screen.
    let retired=self.mac_target&&!self.mac_multi&&self.change.as_ref()
     .is_some_and(|c|c.kind=="transport"&&!screens.iter().any(|s|s["id"]==c.id));
@@ -441,7 +467,12 @@ impl AdvancedControls{
 
  pub fn accepts_media(&self)->bool{self.change.as_ref().is_none_or(|c|c.kind!="switch"||(c.sent&&c.reported))}
  pub fn needs_single_stream_frame(&self)->bool{
-  self.mac_target && !self.mac_multi && !self.mac_assist && (self.basic_input_only || !self.inventory_received)
+  self.mac_target && !self.mac_multi && (self.basic_input_only || (!self.mac_assist && !self.inventory_received))
+ }
+ // Peer input and the Mac heartbeat share this gate. The decoder rechecks
+ // the live Surface and its epoch while obtaining the presented-frame count.
+ pub fn peer_input_blocked(&self,rendered:impl FnOnce(u64)->bool)->bool{
+  self.input_blocked() || (self.needs_single_stream_frame() && !rendered(self.epoch))
  }
  pub fn input_current(&self,command:&Value)->bool{
   !self.mac_target||self.mac_multi||
@@ -449,7 +480,7 @@ impl AdvancedControls{
     command["rejectedInventories"].as_u64()==Some(self.rejected_inventories))
  }
  pub fn input_blocked(&self)->bool{
-  (self.mac_target && ((self.generation>0&&!self.inventory_received&&!self.basic_input_only) ||
+  (self.mac_target && (((self.mac_assist||self.generation>0)&&!self.inventory_received&&!self.basic_input_only) ||
     self.mac_track_ambiguous() || self.waiting_for_mac_super() ||
     self.virtual_ops.removing_id().is_some_and(|id|self.active_id()==Some(id)))) ||
     self.change.as_ref().is_some_and(|c|!c.sent||!c.reported||!c.frame)
@@ -497,10 +528,10 @@ impl AdvancedControls{
   if let Some(c)=self.change.as_mut(){c.sent=true;c.error=Some("super_screen_rejected");}
  }
  pub fn mac_display_request(&self,v:&Value,owned:bool)->Result<Value,&'static str>{
+  if self.mac_assist{return Err("mac_desktop_only")}
   if self.basic_input_only{return Err("screen_report_required")}
   let id=v["screenId"].as_u64().ok_or("invalid_screen_id")?;
   let screen=self.screens.iter().find(|s|s["id"]==id).ok_or("screen_not_in_inventory")?;
-  if self.mac_assist&&!physical_screen(screen){return Err("mac_desktop_only")}
   if screen["screenType"]==2&&!owned{return Err("mac_desktop_only")}
   if !v["dpiScale"].is_null(){
    if !owned{return Err("mac_desktop_only")}
@@ -518,7 +549,7 @@ impl AdvancedControls{
  }
  pub fn prepare_switch(&mut self,v:&Value)->Result<(u64,Vec<u8>),&'static str>{self.prepare_owned_switch(v,false)}
  pub fn prepare_owned_switch(&mut self,v:&Value,owned:bool)->Result<(u64,Vec<u8>),&'static str>{self.mac_topology_ready()?;if v["confirmed"]!=true{return Err("explicit_screen_selection_required")};let id=v["id"].as_u64().filter(|id|*id<=i32::MAX as u64).ok_or("invalid_screen_id")?;if !self.screens.iter().any(|s|s["id"]==id){return Err("screen_not_in_inventory")};if self.mac_target&&!self.screens.iter().any(|s|s["id"]==id&&mac_selectable_screen(s)){return Err("mac_screen_unsupported")};
-  if self.mac_assist&&!self.screens.iter().any(|s|s["id"]==id&&physical_screen(s)){return Err("mac_desktop_only")}
+
   if self.mac_target&&self.screens.iter().any(|s|s["id"]==id&&s["screenType"]==2){
    if !owned{return Err("mac_desktop_only")}
    if self.mac_primary().is_none(){return Err("mac_primary_required")}
@@ -820,8 +851,10 @@ impl AdvancedControls{
    assert_eq!(a.prepare_owned_switch(&json!({"id":id,"confirmed":true}),true).unwrap_err(),"mac_desktop_only");
    assert_eq!(a.mac_display_request(&json!({"screenId":id,"resolutionType":4}),true).unwrap_err(),"mac_desktop_only");
   }
-  assert!(a.prepare_switch(&json!({"id":0,"confirmed":true})).is_ok());
+  assert!(a.prepare_switch(&json!({"id":0,"confirmed":true})).is_err());
+  assert!(a.input_blocked());
   a.set_mac_assist(false);a.set_mac_multi(true);
+  observe_screens(&mut a,&[screen_with(0,0,Some(0),&[]),screen_with(4,-1,Some(1),&[]),screen_with(7,-1,Some(2),&[])],0);
   assert_eq!(a.multi_inventory()["screens"].as_array().unwrap().len(),2);
   assert!(a.super_screen_active());
  }
@@ -1059,8 +1092,53 @@ impl AdvancedControls{
    let mut restricted=AdvancedControls::default();restricted.set_mac_target(true);
    restricted.set_mac_multi(multi);restricted.set_mac_assist(!multi);
    restricted.observe(&wire);
-   assert!(restricted.input_blocked()&&!restricted.basic_input_only);
+   assert_eq!(restricted.input_blocked(),multi);
+   assert_eq!(restricted.basic_input_only,!multi);
+   assert_eq!(restricted.needs_single_stream_frame(),!multi);
   }
+ }
+ #[test]fn mac_assist_real_single_screen_omitted_type_and_track(){
+  let mut a=AdvancedControls::default();a.set_mac_target(true);a.set_mac_assist(true);
+  assert!(a.input_blocked());
+  let mut row=vec![];crate::wire::int(1,7,&mut row);
+  let rect=rect_bytes(1440,900,2880,1800);
+  for n in [3,4,6]{crate::wire::bytes(n,&rect,&mut row);}
+  observe_screens(&mut a,&[row.clone()],7);
+  let state=a.snapshot();
+  assert_eq!(state["inventorySummary"],json!({"screenCount":1,"screenTypes":[0],"missingType":1,
+   "missingTrack":1,"missingDimensions":0,"missingTiers":0,"hasCurrent":true,"currentMatched":true,
+   "trackZero":1,"otherTracks":0,"currentOnZero":true,"malformed":false}));
+  assert!(a.inventory_received && a.basic_input_only && !a.input_blocked() && a.needs_single_stream_frame());
+  assert_eq!(state["switchCommandSupported"],false);
+  assert_eq!(a.active_id(),Some(7));
+  for ready in [false,true] {
+   let blocked=a.peer_input_blocked(|epoch|ready && epoch==a.epoch());
+   assert_eq!(blocked,!ready);
+   assert_eq!(crate::input::mac_input_heartbeat_due(true,true,false,blocked,false,false),ready);
+  }
+  assert!(a.prepare_switch(&json!({"id":7,"confirmed":true})).is_err());
+  assert!(a.mac_display_request(&json!({"screenId":7,"resolutionType":4}),true).is_err());
+  assert!(a.begin_mac_virtual(&crate::virtual_display::VirtualOpRequest{create:true,id:None,width:1920,height:1080},1,None).is_err());
+  let cmd=json!({"displayEpoch":a.epoch(),"rejectedInventories":a.rejected_inventories});
+  assert!(a.input_current(&cmd));
+  let mut missing=vec![];crate::wire::int(1,7,&mut missing);
+  observe_screens(&mut a,&[missing.clone()],7);
+  assert!(a.basic_input_only && !a.input_blocked() && a.needs_single_stream_frame());
+  let mut corrupt=missing.clone();crate::wire::bytes(4,&[0xff],&mut corrupt);
+  for rows in [vec![],vec![row.clone(),row.clone()],vec![row.clone(),screen_with(8,-1,Some(0),&[])],
+               vec![screen_with(7,1,Some(0),&[])],vec![screen_with(7,-1,Some(0),&[])],
+               vec![screen_with(7,0,Some(3),&[])],vec![screen_with(7,0,Some(1),&[])],
+               vec![screen_with(8,0,Some(0),&[])],vec![corrupt]]{
+   observe_screens(&mut a,&rows,7);
+   assert!(a.input_blocked() && !a.basic_input_only && !a.input_current(&cmd));
+  }
+  observe_screens(&mut a,&[missing],7);
+  assert!(a.input_blocked());
+  observe_screens(&mut a,&[row],7);
+  assert!(a.input_blocked() && a.epoch()>0);
+  a.observe_frame(true,true);
+  assert!(!a.input_blocked() && !a.input_current(&cmd));
+  assert!(a.peer_input_blocked(|epoch|epoch==0));
  }
  #[test]fn mac_loginwindow_repeated_minimal_lists_keep_input_without_selecting_a_screen(){
   let mut mac=AdvancedControls::default();mac.set_mac_target(true);

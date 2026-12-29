@@ -3,7 +3,9 @@ import { virtualSelection } from '../pages/VirtualPlanSelection';
 import { AuthView } from '../pages/AuthClient';
 import { accountMeta } from '../pages/AccountMeta';
 import { initializeDataOwner } from '../pages/AccountDataScope';
-import { UIAbility, Configuration } from '@kit.AbilityKit';
+import { UIAbility, Configuration, Want } from '@kit.AbilityKit';
+import { inviteInbox } from '../pages/InviteInbox';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { appAppearance } from '../pages/AppAppearance';
@@ -47,7 +49,8 @@ export default class EntryAbility extends UIAbility {
       if(current===this.mainWindow&&!this.destroyed){await current.minimize();}
     }finally{if(this.hidingWindow===current){this.hidingWindow=undefined;}}
   }
-  onCreate():void {
+  onCreate(want:Want):void {
+    inviteInbox.receiveUri(want.uri);
     accountMeta.attach(this.context);
     client.restoreSlots(accountMeta.slotCount());
     client.setRegistrationStore(this.context);
@@ -62,6 +65,7 @@ export default class EntryAbility extends UIAbility {
     appAppearance.initialize(this.context);
     if(pcHost.supported){client.setBeforeLoad(async()=>{await pcHost.initialize(this.context);});}
   }
+  onNewWant(want:Want):void {inviteInbox.receiveUri(want.uri);}
   onConfigurationUpdate(_configuration:Configuration):void {windowPolicy.refreshSystemBars();}
   onWindowStageCreate(stage:window.WindowStage):void {
     windowPolicy.attach(stage,this.context);
@@ -73,11 +77,18 @@ export default class EntryAbility extends UIAbility {
       catch(_){try{stage.on('windowStageClose',this.closeWindow);this.closeStage=stage;}catch(_){hilog.warn(0x0303,'UUTitle','main_close_listener_unavailable');}}
       this.installTray();
     }
-    stage.on('windowStageEvent',(event:window.WindowStageEventType)=>{if(event===window.WindowStageEventType.INACTIVE){session.setWindowActive(false);}else if(event===window.WindowStageEventType.ACTIVE){session.setWindowActive(true);}});
-    stage.loadContent('pages/Index');
+    stage.on('windowStageEvent',(event:window.WindowStageEventType)=>{if(event===window.WindowStageEventType.INACTIVE){session.setWindowActive(false);}else if(event===window.WindowStageEventType.ACTIVE){session.setWindowActive(true);windowPolicy.refreshSystemBars();}});
+    stage.loadContent('pages/Index', (err: BusinessError) => {
+      if (err && err.code) {
+        hilog.error(0x0303, 'EntryAbility', 'load_content_failed code=%{public}d', err.code);
+        return;
+      }
+      windowPolicy.refreshSystemBars();
+    });
   }
   onForeground():void {
     diag.addSession(session.generation,'onForeground');
+    inviteInbox.onForeground(this.context);
     windowPolicy.setScreenForeground(true);
     windowPolicy.refreshSystemBars();
     if (!pcHost.supported) {
@@ -92,6 +103,7 @@ export default class EntryAbility extends UIAbility {
   }
   onBackground():void {
     diag.addSession(session.generation,'onBackground');
+    inviteInbox.onBackground();
     virtualLibraryLifecycle.suspend();
     windowPolicy.setScreenForeground(false);
     if (!pcHost.supported) { session.suspendMobileDesktop(); }
@@ -106,6 +118,7 @@ export default class EntryAbility extends UIAbility {
     }catch(_){hilog.warn(0x0303,'UUHarmonyTray','tray_unavailable');}
   }
   onWindowStageDestroy():void {
+    inviteInbox.reset();
     pcFileWindows.detach();
     pcKeyboardWindows.detach();
     if(this.closeStage){try{this.closeStage.off('windowStageClose',this.closeWindow);}catch(_){}}

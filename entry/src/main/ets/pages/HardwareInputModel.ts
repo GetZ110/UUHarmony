@@ -87,7 +87,26 @@ export class HardwareInput {
     this.capture=capture;this.focused=focused;this.ready=ready;
   }
   setCongestionCheck(fn:()=>boolean):void {this.congested=fn;}
-  private hasPressedModifier():boolean {let found:boolean=false;this.keys.forEach((value:number)=>{if(isModifierVk(value)){found=true;}});return found;}
+  hasPressedModifier():boolean {let found:boolean=false;this.keys.forEach((value:number)=>{if(isModifierVk(value)){found=true;}});return found;}
+  // Clear modifiers recorded as held when the OS reports no modifiers active
+  // (e.g. dropped modifier KeyUp without window blur). Keeps other held keys.
+  releaseStaleModifiers():boolean {
+    if(!this.allowed()){return false;}
+    const staleCodes:number[]=[];
+    const staleVks:number[]=[];
+    this.keys.forEach((vk:number,code:number)=>{
+      if(isModifierVk(vk)){
+        staleCodes.push(code);
+        if(!staleVks.includes(vk)){staleVks.push(vk);}
+      }
+    });
+    if(staleVks.length===0){return true;}
+    const events:RemoteInput[]=[];
+    for(let i=staleVks.length-1;i>=0;i--){events.push({action:'kbd_release',key:staleVks[i]});}
+    if(!this.sink(events)){return false;}
+    for(const code of staleCodes){this.keys.delete(code);}
+    return true;
+  }
   key(code:number,down:boolean):boolean {
     if(!this.allowed()){return false;}
     const held=this.keys.get(code);
@@ -113,8 +132,20 @@ export class HardwareInput {
     }
     if(held===undefined){return false;}
     if(this.atomicKeys.has(code)){this.atomicKeys.delete(code);this.keys.delete(code);return true;}
+    const events:RemoteInput[]=[];
+    const staleTabCodes:number[]=[];
+    // On Mac, if Cmd/Ctrl/Alt/Shift+Tab lost its Tab KeyUp, releasing the
+    // modifier must also release VK_TAB so HoldHeartbeat cannot keep it stuck.
+    if(this.macTarget()&&isModifierVk(vk)){
+      this.keys.forEach((otherVk:number,otherCode:number)=>{
+        if(otherVk===9&&!this.atomicKeys.has(otherCode)){staleTabCodes.push(otherCode);}
+      });
+      if(staleTabCodes.length>0){events.push({action:'kbd_release',key:9});}
+    }
     let another:boolean=false;this.keys.forEach((value:number,other:number)=>{if(other!==code&&value===vk){another=true;}});
-    if(!another&&!this.sink([{action:'kbd_release',key:vk}])){return false;}
+    if(!another){events.push({action:'kbd_release',key:vk});}
+    if(events.length>0&&!this.sink(events)){return false;}
+    for(const tabCode of staleTabCodes){this.keys.delete(tabCode);}
     this.keys.delete(code);return true;
   }
   mouse(kind:HardwareMouseKind,button:number,x:number,y:number,inside:boolean,source:HardwarePointerSource='mouse'):boolean {

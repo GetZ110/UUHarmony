@@ -10,7 +10,9 @@ use std::{sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,AtomicU64,Ordering}},tim
 use tokio::{runtime::Runtime,sync::{mpsc,watch},task::JoinHandle};
 use webrtc::{api::{APIBuilder,media_engine::MediaEngine,setting_engine::SettingEngine},peer_connection::{RTCPeerConnection,configuration::RTCConfiguration,policy::ice_transport_policy::RTCIceTransportPolicy,sdp::session_description::RTCSessionDescription},ice_transport::{ice_server::RTCIceServer,ice_candidate::RTCIceCandidateInit},data_channel::{RTCDataChannel,data_channel_init::RTCDataChannelInit,data_channel_state::RTCDataChannelState},rtp_transceiver::{rtp_codec::{RTPCodecType,RTCRtpCodecParameters,RTCRtpCodecCapability,RTCRtpHeaderExtensionCapability},rtp_transceiver_direction::RTCRtpTransceiverDirection,RTCRtpTransceiverInit}};
 use crate::terminal_client::TerminalEnv;
-#[derive(Default)]struct Observed {settings:crate::setting_wait::SettingWait,disconnected:AtomicBool,hold:crate::input::HoldHeartbeat,legacy_capture:Mutex<Value>,link_stats:Mutex<Option<(Instant, Value)>>,tracks:AtomicU64,packets:AtomicU64,aus:AtomicU64,echo:AtomicBool,echo_sent:AtomicBool,security_queried:AtomicBool,video_requested:AtomicBool,fallback_switch:Mutex<Option<crate::advanced_controls::FallbackSwitch>>,messages:AtomicU64,input:AtomicU64,media_error:AtomicBool,touch_support:AtomicU64,catalog:Mutex<crate::app_catalog::Catalog>,center:Mutex<crate::center::Center>,traffic:Mutex<crate::center::Traffic>,advanced:Mutex<crate::advanced_controls::AdvancedControls>,clipboard:Mutex<crate::clipboard::Clipboard>,files:Mutex<crate::files::FileState>,microphone:Mutex<crate::microphone::Microphone>,terminal:Mutex<crate::terminal_client::TerminalClient>,terminal_env:Mutex<TerminalEnv>,terminal_privacy:Mutex<crate::terminal_privacy::TerminalPrivacy>,multi:Mutex<crate::multistream::Streams>,#[cfg(feature="rtp-diagnostics")] answer_diagnostics:Mutex<Value>,#[cfg(feature="rtp-diagnostics")] offer_diagnostics:Mutex<Value>}
+#[derive(Default)]struct Observed {
+ mac_watch:AtomicBool,
+ settings:crate::setting_wait::SettingWait,disconnected:AtomicBool,hold:crate::input::HoldHeartbeat,legacy_capture:Mutex<Value>,link_stats:Mutex<Option<(Instant, Value)>>,tracks:AtomicU64,packets:AtomicU64,aus:AtomicU64,echo:AtomicBool,echo_sent:AtomicBool,security_queried:AtomicBool,video_requested:AtomicBool,fallback_switch:Mutex<Option<crate::advanced_controls::FallbackSwitch>>,messages:AtomicU64,input:AtomicU64,media_error:AtomicBool,touch_support:AtomicU64,catalog:Mutex<crate::app_catalog::Catalog>,center:Mutex<crate::center::Center>,traffic:Mutex<crate::center::Traffic>,advanced:Mutex<crate::advanced_controls::AdvancedControls>,clipboard:Mutex<crate::clipboard::Clipboard>,files:Mutex<crate::files::FileState>,microphone:Mutex<crate::microphone::Microphone>,terminal:Mutex<crate::terminal_client::TerminalClient>,terminal_env:Mutex<TerminalEnv>,terminal_privacy:Mutex<crate::terminal_privacy::TerminalPrivacy>,multi:Mutex<crate::multistream::Streams>,#[cfg(feature="rtp-diagnostics")] answer_diagnostics:Mutex<Value>,#[cfg(feature="rtp-diagnostics")] offer_diagnostics:Mutex<Value>}
 struct PortraitAttempt {
     seq: u64,
     width: u32,
@@ -359,6 +361,7 @@ async fn open(c:RTCConfiguration,room_generation:u64,mac_target:bool,mac_watch:b
  let (tx,rx)=mpsc::channel(256);let overflow=Arc::new(AtomicU64::new(0));let over=overflow.clone();let weak=Arc::downgrade(&pc);
  pc.on_ice_candidate(Box::new(move|c|{let tx=tx.clone();let weak=weak.clone();let over=over.clone();Box::pin(async move{if let Some(c)=c{if let Ok(mut c)=c.to_json(){if let Some(pc)=weak.upgrade(){if let Some(local)=pc.local_description().await{if let Some(mid)=local.sdp.lines().find_map(|l|l.strip_prefix("a=mid:")){c.sdp_mid=Some(mid.trim().into());c.sdp_mline_index=Some(0);}}}if let Ok(v)=serde_json::to_value(c){if tx.try_send(v).is_err(){over.fetch_add(1,Ordering::Relaxed);}}}}})}));
  let state=Arc::new(Observed::default());
+ state.mac_watch.store(mac_watch,Ordering::Release);
  state.clipboard.lock().unwrap().bind_target(mac_target);
  let ice_timing=Arc::new(IceTiming::default());
  if !data_only || mac_target {
@@ -611,6 +614,34 @@ async fn open(c:RTCConfiguration,room_generation:u64,mac_target:bool,mac_watch:b
         }
     }));
   }
+  if mac_target && !files_only && !catalog_only && !lock_only && !terminal_only && !mapping_only {
+    // Official Mac 4.39.1 InputManager independently expects {"heartbeat":true} every 100ms
+    // on CONTROL while open and unblocked (separate from hold kbd_heartbeat and protocol Echo).
+    let channel = control.clone();
+    let observed = Arc::downgrade(&state);
+    let mut stopped = stop.subscribe();
+    readers.lock().unwrap().push(tokio::spawn(async move {
+        let packet = bytes::Bytes::from_static(crate::input::MAC_INPUT_HEARTBEAT_WIRE);
+        let mut tick = tokio::time::interval(crate::input::MAC_INPUT_HEARTBEAT_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { _=stopped.changed()=>break, _=tick.tick()=>() }
+            let Some(s) = observed.upgrade() else { break };
+            let open = channel.ready_state() == RTCDataChannelState::Open;
+            let disconnected = s.disconnected.load(Ordering::Acquire);
+            let blocked = display_input_blocked(&s.advanced.lock().unwrap());
+            let watch = s.mac_watch.load(Ordering::Acquire);
+            if !crate::input::mac_input_heartbeat_due(true, open, disconnected, blocked, false, watch) {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _=stopped.changed()=>break,
+                _=tokio::time::timeout(Duration::from_millis(100),channel.send(&packet))=>()
+            }
+        }
+    }));
+  }
   let file = &channels[crate::file_protocol::FILE];
   let mapping_channel = MappingChannel::register(&pc, control, file);
   let weak = Arc::downgrade(control);
@@ -756,12 +787,10 @@ async fn receive(p:&mut Peer,e:&Value)->Result<(),&'static str>{match e["type"].
  Some("answer")=>{if p.answered{return Ok(())}let s=e["sdp"].as_str().filter(|s|s.len()<=1048576).ok_or("invalid_answer")?;let answer=RTCSessionDescription::answer(s.into()).map_err(|_|"invalid_answer")?;if p.codec==2&&!p.files_only&&!p.catalog_only&&!p.lock_only&&!p.terminal_only&&crate::orientation::answer_accepts_hevc(s)==Some(false){return Err("remote_hevc_unsupported");}if p.multi_video{p.state.multi.lock().unwrap().accept_answer(s)?;}p.pc.set_remote_description(answer).await.map_err(|_|"remote_answer_failed")?;#[cfg(feature="rtp-diagnostics")] { *p.state.answer_diagnostics.lock().unwrap()=crate::rtp_diagnostics::answer_summary(s); }p.state.microphone.lock().unwrap().configure(s);p.answered=true;for c in p.early.drain(..){p.pc.add_ice_candidate(c).await.map_err(|_|"early_candidate_failed")?;}Ok(())},
  Some("candidate")=>{let c=serde_json::from_value::<RTCIceCandidateInit>(e["candidate"].clone()).map_err(|_|"invalid_candidate")?;if p.answered{p.pc.add_ice_candidate(c).await.map_err(|_|"remote_candidate_failed")?;}else{if p.early.len()>=256{return Err("early_candidate_limit")};p.early.push(c);}Ok(())},_=>Err("invalid_peer_event")}}
 fn display_input_blocked(display:&crate::advanced_controls::AdvancedControls)->bool{
- if display.input_blocked(){return true}
- if !display.needs_single_stream_frame(){return false}
- // VideoProgress checks the live decoder and rechecks Surface revision and
- // epoch after reading the presented frame. A stopped decoder retains counts.
- let (mut rendered,mut need_idr)=(0,false);
- !unsafe{s5_video_progress(display.epoch(),&mut rendered,&mut need_idr)} || rendered==0
+ display.peer_input_blocked(|epoch|{
+  let (mut rendered,mut need_idr)=(0,false);
+  (unsafe{s5_video_progress(epoch,&mut rendered,&mut need_idr)}) && rendered>0
+ })
 }
 async fn transmit_one(p:&mut Peer,event:&InputEvent,command:Option<&Value>)->Result<(),&'static str>{
  let c=&p.channels[0];if c.ready_state()!=RTCDataChannelState::Open{return Err("control_not_open")}
@@ -885,7 +914,9 @@ async fn setting(p:&mut Peer,e:&Value,revision:Option<u64>)->Value{
   if !p.state.echo.load(Ordering::Acquire){return error("control_echo_required")}
  }
  if p.lock_only{if let Err(reason)=p.state.center.lock().unwrap().tool_lock_allowed(e){return error(reason)}}
- if e["kind"]=="watch"{let Some(on)=e["enabled"].as_bool()else{return error("invalid_watch")};p.watch=on;if on{
+ if e["kind"]=="watch"{let Some(on)=e["enabled"].as_bool()else{return error("invalid_watch")};p.watch=on;
+  if p.mac_target {p.state.mac_watch.store(on,Ordering::Release);}
+  if on{
   p.state.hold.stop();
   p.state.clipboard.lock().unwrap().disable();
   p.state.center.lock().unwrap().revoke_unlock();

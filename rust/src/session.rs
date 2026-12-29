@@ -151,7 +151,7 @@ fn room_mac(selected_mac:bool, publisher:&Value, assistance:bool)->Result<bool,&
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) enum MacRole { Desktop, Watch, Assist }
-pub(crate) fn mac_role(watch:bool,assist:bool)->MacRole { if watch {MacRole::Watch} else if assist {MacRole::Assist} else {MacRole::Desktop} }
+pub(crate) fn mac_role(watch:bool,assist:bool)->MacRole { if assist {MacRole::Assist} else if watch {MacRole::Watch} else {MacRole::Desktop} }
 // New controller operations must carry the active account's room, including
 // calls made from another slot while the shared worker owns a Mac peer.
 pub(crate) fn owned_mac_display(event:&Value)->bool {
@@ -173,6 +173,14 @@ fn multi_cleanup(v:&Value)->bool {
     v["op"]=="peer_multi" && matches!(v["event"]["action"].as_str(),Some("snapshot"|"revoke"|"close"))
 }
 pub(crate) fn mac_operation_role(v:&Value,role:MacRole)->bool {
+    // Toggling watch must never promote an assistance session to a tool role.
+    if role==MacRole::Assist {
+        match v["op"].as_str() {
+            Some("peer_advanced") => return v["event"]["action"]=="status",
+            Some("peer_setting") => return v["event"]["kind"]=="watch",
+            _ => {}
+        }
+    }
     let watching=role==MacRole::Watch;
     if owned_mac_operation(v) {return role==MacRole::Desktop || (watching && multi_cleanup(v))}
     match v["op"].as_str() {
@@ -240,7 +248,14 @@ fn join_data(status:u64,b:&Value)->Result<Value,&'static str>{
  if b["code"]==2002{return Err("remote_session_busy")}
  if status==429{return Err("join_rate_limited")}
  if status>=500{return Err("join_service_unavailable")}
- if matches!(status,200|400)&&b["code"]==2007{return Err("join_room_rejected_2007")}
+ if matches!(status,200|400){
+  match b["code"].as_i64(){
+   Some(2001)=>return Err("join_room_device_offline"),
+   Some(1131)=>return Err("join_invalid_assistance_credentials"),
+   Some(2007)=>return Err("join_room_rejected_2007"),
+   _=>{}
+  }
+ }
  if status!=200{return Err("join_http_rejected")}
  if b["code"]!=0{return Err("join_service_rejected")}
  let d=&b["data"];
@@ -912,6 +927,13 @@ pub fn cleanup(){
   *lab().lock().unwrap()=Lab::default();
  }
   #[test]fn join_response_requires_https_room_and_required_report_fields(){let mut b=json!({"code":0,"msg":"","data":{"token":"synthetic","signaling_list":["wss://synthetic.invalid"],"report_token":"synthetic","report_url":"https://synthetic.invalid"}});assert!(join_data(200,&b).is_ok());assert!(join_data(503,&b).is_err());b["code"]=json!(2002);assert!(join_data(200,&b).is_err());b["code"]=json!(0);b["data"]["signaling_list"]=json!(["ws://unsafe.invalid"]);assert!(join_data(200,&b).is_err());}
+  #[test]fn assist_join_errors_respect_transport_failures(){
+   for (code,reason) in [(2001,"join_room_device_offline"),(1131,"join_invalid_assistance_credentials")]{
+    for (status,expected) in [(200,reason),(400,reason),(429,"join_rate_limited"),(503,"join_service_unavailable")]{
+     assert_eq!(join_data(status,&json!({"code":code,"msg":"untrusted"})),Err(expected));
+    }
+   }
+  }
   #[test]fn join_rejection_reason_matches_only_the_bounded_whitelist(){
    let known=["当前客户端版本较低，请更新到最新版后再试","控制端版本较低，请更新到最新版后再试"];
    for msg in known{let b=json!({"code":2007,"msg":msg});assert_eq!(join_rejection_reason(400,&b),Some("controller_version_too_low"));let padded=json!({"code":2007,"msg":format!("  {msg}\n")});assert_eq!(join_rejection_reason(400,&padded),Some("controller_version_too_low"));}
@@ -1547,7 +1569,7 @@ pub fn cleanup(){
    }
   }
   assert_eq!(mac_role(false,true),MacRole::Assist);
-  assert_eq!(mac_role(true,true),MacRole::Watch);
+  assert_eq!(mac_role(true,true),MacRole::Assist);
   for kind in ["resolution","quality","chroma","unlock"] {
    assert!(!mac_operation(&json!({"op":"peer_setting","event":{"kind":kind}}),false),"{kind}");
   }
@@ -1562,8 +1584,20 @@ pub fn cleanup(){
    }
   }
   for role in [MacRole::Watch,MacRole::Assist] {
-   assert!(mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"privacy","value":2}}),role));
+   assert_eq!(mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"privacy","value":2}}),role),role==MacRole::Watch);
    assert!(mac_operation_role(&json!({"op":"peer_setting","event":{"kind":"watch"}}),role));
+  }
+  for watch in [false,true] {
+   let role=mac_role(watch,true);
+   for action in ["status","switch_screen","set_display_mode","super_screen","create_virtual_screen","delete_virtual_screen"] {
+    assert_eq!(mac_operation_role(&json!({"op":"peer_advanced","event":{"action":action}}),role),action=="status");
+   }
+   for op in ["peer_input","peer_input_batch","peer_release_all","peer_video_request","peer_poll","peer_metrics"] {
+    assert!(mac_operation_role(&json!({"op":op}),role));
+   }
+   for op in ["peer_files_prepare","peer_files_status","peer_files_read","peer_terminal","peer_port_mapping_attach","peer_multi","peer_catalog"] {
+    assert!(!mac_operation_role(&json!({"op":op}),role));
+   }
   }
   let watch_assist=mac_role(true,true);
   assert!(!mac_operation_role(&json!({"op":"peer_clipboard","event":{"action":"send"}}),watch_assist));

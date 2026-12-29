@@ -10,7 +10,7 @@ const code = stripTypeScriptTypes(source.replace(/^import .*\r?\n/gm, '').replac
 ({ screenTypeLabel, dpiScaleText, uniqueResolutions, screenResolutionCount, screenMetaText,
   sortedResolutions, isResolutionSupportedByScreen, evaluateFollowLocalDisplay, resolutionModeOptions,
   dpiOptions, hasDisplayResolutionOptions, hasDisplayDpiOptions, validateDisplayModeRequest,
-  displayErrorText, displayStatus, isPhysicalScreen, isMacSupportedScreen, macScreenRows, resolutionTierKey,
+  displayErrorText, displayStatus, inventoryReadOnly, currentFrameReady, isPhysicalScreen, isMacSupportedScreen, macScreenRows, resolutionTierKey,
   superScreenActive, superScreenPending, superScreenErrorText, superScreenStatus });
 `);
 const M = vm.runInNewContext(code, {});
@@ -678,4 +678,14 @@ test('Mac virtual operations block super-screen, switch and DPI controls until n
       assert.equal(page[gate](), !busy && !pending, gate);
     }
   }
+});
+
+test('Mac assistance basic input requires an unblocked frame from the current epoch', () => {
+  const state={inventoryReceived:true, basicInputOnly:true, inputBlocked:false, trackAmbiguous:false};
+  assert.equal(M.inventoryReadOnly(state),false);
+  assert.doesNotMatch(M.displayStatus(state),/输入已暂停/);
+  assert.equal(M.currentFrameReady(1,2,2,2,1440,900,false),true);
+  assert.equal(M.currentFrameReady(1,1,2,2,1440,900,false),false);
+  assert.equal(M.currentFrameReady(1,2,2,2,1440,900,true),false);
+  assert.equal(M.inventoryReadOnly({...state,trackAmbiguous:true,inputBlocked:true}),true);
 });

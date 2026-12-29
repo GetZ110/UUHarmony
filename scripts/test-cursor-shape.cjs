@@ -18,6 +18,7 @@ function loadTs(relPath) {
     mobileCursorLayout,
     mobileFallbackCursor,
     pcCustomCursorSize,
+    PC_MAC_CURSOR_MAX_LOGICAL_EDGE,
     shouldApplyPcCursor,
   });`;
   return vm.runInNewContext(code);
@@ -246,6 +247,32 @@ test('normalizes PC cursors by the remote screen DPI so high-DPI captures keep l
   assert.deepEqual(model.pcCustomCursorSize(48, 48, 12, 13, 1.9, 40), legacy);
   assert.deepEqual(model.pcCustomCursorSize(48, 48, 12, 13, 1.9, 600), legacy);
   assert.equal(legacy.width, 91);
+});
+
+test('caps Mac PC custom cursors with maxLogicalEdge while preserving hotspot ratio and Windows behavior', () => {
+  assert.equal(model.PC_MAC_CURSOR_MAX_LOGICAL_EDGE, 48);
+  // MateBook Pro S density=1.9: Mac 64x64 and 128x128 cap at 48*1.9=91px.
+  const mac64 = model.pcCustomCursorSize(64, 64, 16, 16, 1.9, undefined, model.PC_MAC_CURSOR_MAX_LOGICAL_EDGE);
+  assert.deepEqual([mac64.width, mac64.height, mac64.focusX, mac64.focusY], [91, 91, 23, 23]);
+  const mac128 = model.pcCustomCursorSize(128, 128, 64, 32, 1.9, undefined, model.PC_MAC_CURSOR_MAX_LOGICAL_EDGE);
+  assert.deepEqual([mac128.width, mac128.height, mac128.focusX, mac128.focusY], [91, 91, 46, 23]);
+  // Non-square big cursor keeps aspect ratio and scales hotspot proportionally.
+  const macWide = model.pcCustomCursorSize(128, 64, 127, 63, 1.9, undefined, model.PC_MAC_CURSOR_MAX_LOGICAL_EDGE);
+  assert.equal(macWide.width, 91);
+  assert.equal(macWide.height, 46);
+  assert.ok(macWide.focusX >= 0 && macWide.focusX < macWide.width);
+  assert.ok(macWide.focusY >= 0 && macWide.focusY < macWide.height);
+  // Normal 32x32 Mac cursor stays full 61px.
+  assert.deepEqual(
+    model.pcCustomCursorSize(32, 32, 8, 9, 1.9, undefined, model.PC_MAC_CURSOR_MAX_LOGICAL_EDGE),
+    model.pcCustomCursorSize(32, 32, 8, 9, 1.9),
+  );
+  // Retina fallback with remoteDpi=200 still normalizes 64x64 to 61x61 (not capped at 91).
+  const retina200 = model.pcCustomCursorSize(64, 64, 16, 16, 1.9, 200, model.PC_MAC_CURSOR_MAX_LOGICAL_EDGE);
+  assert.deepEqual([retina200.width, retina200.height, retina200.focusX, retina200.focusY], [61, 61, 15, 15]);
+  // Windows (maxLogicalEdge omitted) remains 100% unchanged.
+  assert.equal(model.pcCustomCursorSize(64, 64, 16, 16, 1.9).width, 122);
+  assert.equal(model.pcCustomCursorSize(128, 128, 64, 32, 1.9).width, 243);
 });
 
 test('gates PC native cursor application strictly', () => {

@@ -17,7 +17,7 @@ import { DownloadResult, GITHUB_REPO_URL, STORE_DETAIL_URL, UpdateChannel, Updat
 struct AppSettings {
   private chrome: MainWindowChrome = new MainWindowChrome();
   onPageShow(): void { this.chrome.show(); }
-  onPageHide(): void { this.chrome.hide(); }
+  onPageHide(): void { this.chrome.hide();this.resetCopyStatus(); }
   @State private page:string='home';
   @State private appearance:number=appAppearance.value();
   @State private codec:number=0;
@@ -25,6 +25,9 @@ struct AppSettings {
   @State private version:string='读取中';
   private versionCode:number=0;
   @State private diagCount:number=0;
+  @State private copyStatus:string='';
+  @State private copying:boolean=false;
+  private copyRevision:number=0;
   @State private overrideVersion:string='';
   @State private overrideBuild:string='';
   @State private overrideHint:string='';
@@ -53,7 +56,25 @@ struct AppSettings {
     this.overrideVersion=override.version;this.overrideBuild=override.build;
   }
   aboutToDisappear():void{this.offSession();}
-  onBackPress():boolean{if(this.page==='update'){this.page='about';return true;}if(this.page!=='home'){this.page='home';return true;}return false;}
+  private resetCopyStatus():void {
+    this.copyRevision++;
+    this.copyStatus='';
+    this.copying=false;
+  }
+  private async copyDiagnostics():Promise<void> {
+    if(this.copying){return;}
+    const revision=++this.copyRevision;
+    this.copying=true;
+    this.copyStatus='正在生成诊断报告…';
+    let copied=false;
+    try{copied=await diag.copy();}catch(_){copied=false;}
+    if(revision!==this.copyRevision){return;}
+    this.copying=false;
+    this.diagCount=diag.count();
+    this.copyStatus=copied?'诊断报告已复制，可粘贴到反馈中。':'复制失败，请重试。';
+    try{this.getUIContext().getPromptAction().showToast({message:this.copyStatus});}catch(_){/* Inline feedback remains visible. */}
+  }
+  onBackPress():boolean{this.resetCopyStatus();if(this.page==='update'){this.page='about';return true;}if(this.page!=='home'){this.page='home';return true;}return false;}
   private back():void{if(!this.onBackPress()){this.getUIContext().getRouter().back();}}
   private pageTitle():string{return this.page==='appearance'?'外观':this.page==='codec'?'视频编码':this.page==='cursor'?'Windows 远程光标':this.page==='clientVersion'?'客户端版本':this.page==='diagnostics'?'诊断与反馈':this.page==='update'?'检查更新':this.page==='about'?'关于':'设置';}
   private appearanceLabel():string{return ['跟随系统','浅色','深色'][this.appearance];}
@@ -265,15 +286,18 @@ struct AppSettings {
             Text('连接失败后点下面的按钮复制最小诊断记录，直接粘贴到反馈中。').fontSize(UiFont.item).fontColor(UiColor.text).width('100%')
             Text('只记录入房请求画像、HTTP/业务码、固定服务端原因分类和 WebSocket 阶段；不含账号、令牌、房间地址、请求正文、设备名或设备标识，也不会上传。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
             Text('如需定位：先进入设备发起一次连接，再点「运行连接自检」，结果会并入下方诊断。').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
-            Button('运行连接自检').id('settingsRunSelfCheck').accessibilityText('运行连接自检').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.text).backgroundColor(UiColor.surface).borderRadius(UiSpace.controlRadius).onClick(async()=>{const r=await session.runSelfCheck();this.diagCount=diag.count();const msg=r==='no_endpoint'?'请先发起一次连接（进入设备）再运行自检':r==='done'?'自检完成，可复制诊断信息':'自检未完成，请重试';this.getUIContext().getPromptAction().showToast({message:msg,duration:2500});})
-            Button('复制诊断信息').id('settingsCopyDiagnostics').accessibilityText('复制诊断信息').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).onClick(()=>{this.getUIContext().getPromptAction().showToast({message:'正在生成…'});diag.copy().then((ok:boolean)=>{this.diagCount=diag.count();this.getUIContext().getPromptAction().showToast({message:ok?'已复制，可直接粘贴反馈':'复制失败，请重试'});},()=>{this.getUIContext().getPromptAction().showToast({message:'复制失败，请重试'});});})
+            Button('运行连接自检').id('settingsRunSelfCheck').accessibilityText('运行连接自检').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.text).backgroundColor(UiColor.surface).borderRadius(UiSpace.controlRadius).onClick(async()=>{this.resetCopyStatus();const r=await session.runSelfCheck();this.diagCount=diag.count();const msg=r==='no_endpoint'?'请先发起一次连接（进入设备）再运行自检':r==='done'?'自检完成，可复制诊断信息':'自检未完成，请重试';this.getUIContext().getPromptAction().showToast({message:msg,duration:2500});})
+            Button('复制诊断信息').id('settingsCopyDiagnostics').accessibilityText('复制诊断信息').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.onPrimary).backgroundColor(UiColor.primary).borderRadius(UiSpace.controlRadius).enabled(!this.copying).onClick(()=>{this.copyDiagnostics();})
+            if(this.copyStatus){
+              Text(this.copyStatus).id('settingsCopyStatus').fontSize(UiFont.bodySm).fontWeight(FontWeight.Medium).fontColor(UiColor.primary).width('100%')
+            }
             Button({type:ButtonType.Normal}){
               Row({space:UiSpace.gapSm}){
                 Text('反馈问题（GitHub）').fontSize(UiFont.body).fontColor(UiColor.primary)
                 SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize(UiFont.item).fontColor([UiColor.primary]).accessibilityLevel('no')
               }
             }.id('settingsFeedbackGithub').accessibilityText('反馈问题（GitHub）').width('100%').height(48).backgroundColor(UiColor.primarySoft).borderRadius(UiSpace.controlRadius).enabled(!this.saving).onClick(()=>{this.submitGithubFeedback();})
-            Button('清空记录').id('settingsClearDiagnostics').accessibilityText('清空诊断记录').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.error).backgroundColor(UiColor.errorSoft).borderRadius(UiSpace.controlRadius).onClick(()=>{diag.clear();this.diagCount=0;this.getUIContext().getPromptAction().showToast({message:'已清空'});})
+            Button('清空记录').id('settingsClearDiagnostics').accessibilityText('清空诊断记录').width('100%').height(48).fontSize(UiFont.body).fontColor(UiColor.error).backgroundColor(UiColor.errorSoft).borderRadius(UiSpace.controlRadius).onClick(()=>{this.resetCopyStatus();diag.clear();this.diagCount=0;this.getUIContext().getPromptAction().showToast({message:'已清空'});})
             Text('当前记录 '+this.diagCount+' 条').fontSize(UiFont.caption).fontColor(UiColor.secondary).width('100%')
           }.padding(UiSpace.card).width('100%').backgroundColor(UiColor.surface).borderRadius(UiSpace.radius)
         }else if(this.page==='update'){

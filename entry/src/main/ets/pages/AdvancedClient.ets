@@ -15,6 +15,15 @@ interface DisplayModeReply {seq?:number;sent?:boolean;sentMessages?:number;total
 interface SuperScreenEvent {action:string;enter:boolean;confirmed:boolean;dpiScale?:number;}
 interface SuperScreenReply extends DisplayState {sent?:boolean;seq?:number;}
 export function normalizeClipboardText(text:string):string {return text.replace(/\r\n/g,'\n');}
+// Call only after checking the live grant or a successful system PasteButton click.
+export async function readLocalClipboardText(): Promise<string> {
+  try {
+    const data = await pasteboard.getSystemPasteboard().getData();
+    return data.hasType(pasteboard.MIMETYPE_TEXT_PLAIN) ? data.getPrimaryText() : '';
+  } catch (_) {
+    throw new Error('clipboard_unavailable');
+  }
+}
 export interface ClipboardPushResult {ok:boolean;message:string;}
 interface AudioConfig {enabled:boolean;muted:boolean;volume:number;paused:boolean;background:boolean;}
 export interface AdvancedCommand {op:string;event?:Object;}

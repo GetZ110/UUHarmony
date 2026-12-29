@@ -511,7 +511,7 @@ export struct RemoteOperationsPanel {
   @Builder
   privacyChoice(title:string,description:string,key:string,mode:number){
     UiOptionRow({ title: title, detail: description, controlId: key, selected: this.privacyCurrent === mode, minHeight: 50,
-      available: this.securityReady&&!this.systemActionPending&&(mode===1?(this.privacySupport>0||this.privacyOwned):mode===2?this.privacySupport>0:(!this.macTarget&&this.privacySupport===2)),
+      available: this.securityReady&&!(this.macTarget&&this.deviceKey==='assistance')&&!this.systemActionPending&&(mode===1?(this.privacySupport>0||this.privacyOwned):mode===2?this.privacySupport>0:(!this.macTarget&&this.privacySupport===2)),
       onSelect: () => this.onPrivacy(mode) })
   }
   @Builder

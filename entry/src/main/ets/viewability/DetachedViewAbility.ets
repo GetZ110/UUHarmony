@@ -35,10 +35,10 @@ export default class DetachedViewAbility extends UIAbility {
         } });
         const storage = new LocalStorage();
         storage.setOrCreate('detachedLease', this.lease);
-        stage.loadContent('pages/DetachedView', storage).catch(() => this.context.terminateSelf());
+        stage.loadContent('pages/DetachedView', storage).then(() => { this.policy.refreshSystemBars(); }).catch(() => this.context.terminateSelf());
     }
     onConfigurationUpdate(_configuration:Configuration):void{this.policy.refreshSystemBars();}
-    onForeground(): void { this.policy.setScreenForeground(true); try {
+    onForeground(): void { this.policy.setScreenForeground(true); this.policy.refreshSystemBars(); try {
         detached.focus(this.lease, this.main?.isFocused() === true);
     }
     catch (_) {

@@ -1,5 +1,5 @@
 import { CameraGesture, CameraPolicy, cameraAutoHidePolicy } from './CameraGesture';
-import { CursorShapeData, MobileCursorLayout, MobileFallbackCursor, mobileCursorLayout, mobileFallbackCursor, shouldApplyPcCursor } from './RemoteCursorModel';
+import { CursorShapeData, MobileCursorLayout, MobileFallbackCursor, PC_MAC_CURSOR_MAX_LOGICAL_EDGE, mobileCursorLayout, mobileFallbackCursor, shouldApplyPcCursor } from './RemoteCursorModel';
 import { RemoteCursorController } from './RemoteCursorController';
 import { VirtualPlanStore } from './VirtualPlanStore';
 import { layoutVirtualControls, VirtualPlacement, VirtualPlacementRequest, VirtualLayout } from './VirtualKeyLayout';
@@ -44,7 +44,7 @@ import { ScreenRow, DisplayState, displayStatus, displayErrorText, ScreenSize, D
 import { WindowSnapshot } from './WindowPolicy';
 import { session, TerminalCommand, WindowsUnlockReply } from './SessionClient';
 import { MobileInput, RemoteInput } from './MobileInput';
-import { HardwareInput, harmonyKeyToVk, MacModifierMode } from './HardwareInputModel';
+import { HardwareInput, harmonyKeyToVk, isAtomicEditKey, MacModifierMode } from './HardwareInputModel';
 import { GamepadInput } from './GamepadInput';
 import { common } from '@kit.AbilityKit';
 import { MicrophoneClient, MicrophoneCommand, MicrophoneView } from './MicrophoneClient';
@@ -639,8 +639,18 @@ struct RemoteDesktop {
       const selected=displayState?.selectedScreen??undefined;
       const active=selected===undefined?undefined:(displayState?.screens||[]).find((s:ScreenRow)=>s.id===selected);
       const currentDpi=active&&active.dpiScale?active.dpiScale.currentDpi:null;
-      const remoteDpi=!session.macTarget&&typeof currentDpi==='number'&&Number.isFinite(currentDpi)?currentDpi:undefined;
-      this.remoteCursor.apply(windowPolicy.ownWindowId(),this.remoteCursorShape,selected,force,remoteDpi);
+      const shape=this.remoteCursorShape;
+      const hasScale=!!shape&&typeof shape.scaleX==='number'&&typeof shape.scaleY==='number'&&
+        Number.isFinite(shape.scaleX)&&Number.isFinite(shape.scaleY)&&shape.scaleX>0&&shape.scaleY>0;
+      const macDpr=active&&typeof active.dpr==='number'&&Number.isFinite(active.dpr)&&active.dpr>1?active.dpr:undefined;
+      // Windows normalizes via remote dpiScale.currentDpi. Mac Retina fallback
+      // (fields 7/8 absent) uses active.dpr*100 only for oversized bitmaps (>32px)
+      // and clamps the final logical edge to PC_MAC_CURSOR_MAX_LOGICAL_EDGE.
+      const remoteDpi=!session.macTarget
+        ?(typeof currentDpi==='number'&&Number.isFinite(currentDpi)?currentDpi:undefined)
+        :(!hasScale&&macDpr&&shape&&Math.max(shape.width,shape.height)>32?Math.round(macDpr*100):undefined);
+      const maxLogicalEdge=session.macTarget?PC_MAC_CURSOR_MAX_LOGICAL_EDGE:undefined;
+      this.remoteCursor.apply(windowPolicy.ownWindowId(),shape,selected,force,remoteDpi,maxLogicalEdge);
     }else{
       this.remoteCursor.restoreDefault(windowPolicy.ownWindowId(),force);
     }
@@ -1045,11 +1055,21 @@ struct RemoteDesktop {
     let altDown:boolean=this.hardware.hasPressedVk(164)||this.hardware.hasPressedVk(165);
     let shiftDown:boolean=this.hardware.hasPressedVk(160)||this.hardware.hasPressedVk(161);
     let winDown:boolean=this.hardware.hasPressedVk(91)||this.hardware.hasPressedVk(92);
+    let osModStateKnown:boolean=false;
+    let osModDown:boolean=false;
     try{
-      if(event.getModifierKeyState?.(['Ctrl'])){ctrlDown=true;}
-      if(event.getModifierKeyState?.(['Alt'])){altDown=true;}
-      if(event.getModifierKeyState?.(['Shift'])){shiftDown=true;}
-      if(event.getModifierKeyState?.(['Win'])){winDown=true;}
+      if(event.getModifierKeyState){
+        const osCtrl=!!event.getModifierKeyState(['Ctrl']);
+        const osAlt=!!event.getModifierKeyState(['Alt']);
+        const osShift=!!event.getModifierKeyState(['Shift']);
+        const osWin=!!event.getModifierKeyState(['Win']);
+        osModStateKnown=true;
+        osModDown=osCtrl||osAlt||osShift||osWin;
+        if(osCtrl){ctrlDown=true;}
+        if(osAlt){altDown=true;}
+        if(osShift){shiftDown=true;}
+        if(osWin){winDown=true;}
+      }
     }catch(_){}
     if(!session.macTarget&&shouldInterceptPasteShortcut(pcHost.supported,fromDock,this.externalKeyboard,this.imeFocused,this.keyboard,vk,ctrlDown,altDown,shiftDown,winDown)){
       if(event.type===KeyType.Down){
@@ -1074,7 +1094,17 @@ struct RemoteDesktop {
       if(session.macTarget&&pcHost.supported&&this.remoteFullscreen){windowPolicy.exitRemoteImmersive();}
       this.hardwareGates();event.stopPropagation();return true;
     }
-    const handled=this.hardware.key(event.keyCode,event.type===KeyType.Down);if(handled){event.stopPropagation();}return handled;
+    if(event.type===KeyType.Down&&vk!==undefined&&isAtomicEditKey(vk)&&
+       osModStateKnown&&!osModDown&&this.hardware.hasPressedModifier()){
+      this.hardware.releaseStaleModifiers();
+    }
+    const handled=this.hardware.key(event.keyCode,event.type===KeyType.Down);if(handled){event.stopPropagation();return true;}
+    // Consume stray Tab KeyUp in PC capture mode so ArkUI cannot traverse focus.
+    if(pcHost.supported&&!fromDock&&this.externalKeyboard&&!this.keyboard&&!this.imeFocused&&this.canvasFocused&&
+       event.type===KeyType.Up&&vk===9){
+      event.stopPropagation();return true;
+    }
+    return false;
   }
   @State private desktopFileProgress:string='';
   @State private desktopDropEnabled:boolean=false;
@@ -1313,7 +1343,7 @@ struct RemoteDesktop {
     if(!this.securityReady()||this.systemActionPending||this.exitPending||this.exitConfirming){return;}
     const sameRoom=refresh?session.macWallpaperScope():undefined;
     if(sameRoom&&(mode!==2||this.viewOnly||this.centerView.watch||!sameRoom())){return;}
-    if(session.macTarget&&mode===3){return;}
+    if(session.macTarget&&(session.selected==='assistance'||mode===3)){return;}
     if(mode===1&&this.centerView.privacySupport<1&&!this.centerView.privacyOwned){return;}
     if(mode===3&&this.centerView.privacySupport!==2){return;}
     if(mode===2&&this.centerView.privacySupport<1){return;}
@@ -1376,7 +1406,7 @@ struct RemoteDesktop {
     }
     const mode=this.privacyRemembered;
     if(mode!==2&&mode!==3){return;}
-    if(session.macTarget&&mode===3){return;}
+    if(session.macTarget&&(session.selected==='assistance'||mode===3)){return;}
     if(this.privacyRestoreGeneration===generation){
       if(!this.privacyRetryAt||this.privacySending){return;}
       if(this.centerView.privacyCurrent===mode){this.privacyRetryAt=0;this.privacyRecall='电脑已确认恢复';return;}
@@ -1473,13 +1503,14 @@ struct RemoteDesktop {
     return display.switchCommandSupported?'':'当前连接暂不支持切换显示器';
   }
   private monitorSelectionAvailable():boolean {
+    if(session.macTarget&&session.selected==='assistance'){return false;}
     return !this.virtualScreenBusy&&!this.centerView.display?.virtualDisplay?.pending&&this.visible&&!this.exitPending&&!this.exitConfirming&&!this.screenBusy&&!this.superScreenBusy&&session.hasEstablishedVideo&&session.controlOpen&&!this.directLockFlow&&!this.lockToken&&!!this.centerView.display?.inventoryReceived&&!!this.centerView.display?.switchCommandSupported&&!this.centerView.display?.displayPending&&!superScreenPending(this.centerView.display);
   }
   private localViewportSize():ScreenSize {
     const ui=this.getUIContext();
     return {width:ui.vp2px(this.viewportW),height:ui.vp2px(this.viewportH)};
   }
-  private displayModeAvailable():boolean {return !this.virtualScreenBusy&&!this.centerView.display?.virtualDisplay?.pending&&!(session.macTarget&&(session.multiMode||this.centerView.display?.basicInputOnly))&&this.controlEnabled&&!this.exitPending&&!this.screenBusy&&!this.displayModeBusy&&!this.superScreenBusy&&!superScreenPending(this.centerView.display)&&!!this.centerView.display?.inventoryReceived;}
+  private displayModeAvailable():boolean {return !this.virtualScreenBusy&&!this.centerView.display?.virtualDisplay?.pending&&!(session.macTarget&&(session.selected==='assistance'||session.multiMode||this.centerView.display?.basicInputOnly))&&this.controlEnabled&&!this.exitPending&&!this.screenBusy&&!this.displayModeBusy&&!this.superScreenBusy&&!superScreenPending(this.centerView.display)&&!!this.centerView.display?.inventoryReceived;}
   // Reconnect recovery: the host keeps its previous session state but the new
   // CONTROL session starts with no settings, so replay the remembered custom
   // bitrate once, and restore a remembered super-screen DPI if it drifted.
@@ -1533,7 +1564,7 @@ struct RemoteDesktop {
   }
   private async applyDisplayMode(request:DisplayModeRequestPayload):Promise<void>{
     if(this.displayModeBusy||!this.displayModeAvailable()){return;}
-    if(session.macTarget&&session.selected==='assistance'&&!this.centerView.display?.screens.some((s:ScreenRow)=>s.id===request.screenId&&s.screenType===0)){return;}
+    if(session.macTarget&&session.selected==='assistance'){return;}
     if(session.macTarget&&typeof request.dpiScale==='number'){
       const screen=this.centerView.display?.screens.find((s:ScreenRow)=>s.id===request.screenId);
       if(!session.ownedMacToolsAllowed||!screen?.dpiScale?.dpis?.includes(request.dpiScale)){
@@ -1867,7 +1898,6 @@ struct RemoteDesktop {
   private async switchScreen(id:number,superScreenOriginal?:number):Promise<void> {
     const targetScreen=this.centerView.display?.screens.find((s:ScreenRow)=>s.id===id);
     if(!this.monitorSelectionAvailable()||!targetScreen){return;}
-    if(session.macTarget&&session.selected==='assistance'&&targetScreen.screenType!==0){return;}
     if(session.macTarget&&(!isMacSupportedScreen(targetScreen)||(targetScreen.screenType===2&&
       (!session.ownedMacToolsAllowed||session.watch||this.viewOnly||session.multiMode||
       this.centerView.display?.screens.filter((s:ScreenRow)=>s.screenType===0&&s.primary).length!==1)))){

@@ -27,7 +27,7 @@ const diagCode = stripTypeScriptTypes(stripArk(readPage('ConnectionDiagnostics.e
   ({ BUILD_TAG, diag });
 `);
 
-function parseQuery(url) {
+function parseQueryAll(url) {
   const idx = url.indexOf('?');
   assert.ok(idx > 0, 'URL must contain query string');
   const params = new Map();
@@ -36,9 +36,60 @@ function parseQuery(url) {
     assert.ok(eq > 0, 'Query part must have =');
     const k = decodeURIComponent(part.slice(0, eq));
     const v = decodeURIComponent(part.slice(eq + 1));
-    params.set(k, v);
+    if (!params.has(k)) {
+      params.set(k, []);
+    }
+    params.get(k).push(v);
   }
   return params;
+}
+
+function parseQuery(url) {
+  const all = parseQueryAll(url);
+  const single = new Map();
+  for (const [k, vals] of all.entries()) {
+    single.set(k, vals[vals.length - 1]);
+  }
+  return single;
+}
+
+function parseBugReportYaml(yaml) {
+  const fields = [];
+  let current = null;
+  let inOptions = false;
+  for (const rawLine of yaml.replace(/\r\n/g, '\n').split('\n')) {
+    if (/^  - type:\s*(\S+)/.test(rawLine)) {
+      const m = rawLine.match(/^  - type:\s*(\S+)/);
+      current = { type: m[1], id: null, required: false, options: [] };
+      fields.push(current);
+      inOptions = false;
+      continue;
+    }
+    if (!current) continue;
+    const idMatch = rawLine.match(/^    id:\s*([a-z_]+)\s*$/);
+    if (idMatch) {
+      current.id = idMatch[1];
+      inOptions = false;
+      continue;
+    }
+    if (/^      required:\s*true\s*$/.test(rawLine)) {
+      current.required = true;
+      continue;
+    }
+    if (/^      options:\s*$/.test(rawLine)) {
+      inOptions = true;
+      continue;
+    }
+    if (inOptions) {
+      const optMatch = rawLine.match(/^        - (.+)$/);
+      if (optMatch) {
+        current.options.push(optMatch[1].trim());
+      } else if (/^\S|^ {0,6}\S/.test(rawLine)) {
+        inOptions = false;
+      }
+    }
+  }
+  return fields;
 }
 
 function makeDiag() {
@@ -51,11 +102,12 @@ function makeDiag() {
   });
 }
 
-test('bug_report.yml template IDs match prefilled URL parameters', () => {
+test('bug_report.yml template IDs match prefilled URL parameters without resetting editable textareas', () => {
   const yaml = fs.readFileSync(path.join(root, '.github/ISSUE_TEMPLATE/bug_report.yml'), 'utf8');
   const ids = [...yaml.matchAll(/^\s*id:\s*([a-z_]+)\s*$/gm)].map(m => m[1]);
   assert.ok(ids.includes('version'));
-  assert.ok(ids.includes('devices'));
+  assert.ok(ids.includes('device_note'));
+  assert.equal(ids.includes('devices'), false);
   assert.ok(ids.includes('diagnostics'));
 
   const result = feedback.buildGithubFeedbackUrl({
@@ -71,13 +123,17 @@ test('bug_report.yml template IDs match prefilled URL parameters', () => {
   assert.equal(result.truncated, false);
   assert.equal(result.urlBytes, Buffer.byteLength(result.url, 'utf8'));
   assert.ok(result.urlBytes <= feedback.MAX_FEEDBACK_URL_BYTES);
+  assert.equal(result.url.includes('devices='), false);
+  assert.equal(result.url.includes('device_note='), false);
 
   const q = parseQuery(result.url);
   assert.equal(q.get('template'), 'bug_report.yml');
   assert.equal(q.get('labels'), 'bug');
   assert.match(q.get('title'), /^\[Bug\]: /);
   assert.equal(q.get('version'), '1.2.10(1002010) / v1.2.11-macos-beta.9');
-  assert.match(q.get('devices'), /HarmonyOS 2in1 \/ API 26/);
+  assert.equal(q.has('devices'), false);
+  assert.equal(q.has('device_note'), false);
+  assert.ok(q.get('diagnostics').startsWith('控制端：HarmonyOS 2in1 / API 26\n被控端：\n\nUUHarmony connection diagnostics'));
   assert.match(q.get('diagnostics'), /first_render/);
   assert.equal(q.has('body'), false);
 });
@@ -191,8 +247,11 @@ test('over-length report truncates middle, keeps head and tail, sets copiedFullR
 
   const q = parseQuery(result.url);
   assert.equal(q.get('version'), '1.2.10(1002010) / ' + BUILD_TAG);
+  assert.equal(q.has('devices'), false);
+  assert.equal(q.has('device_note'), false);
   const diagText = q.get('diagnostics');
   assert.ok(diagText.includes(feedback.CLIPBOARD_FALLBACK_NOTE));
+  assert.ok(diagText.includes('控制端：HarmonyOS 2in1 / API 26\n被控端：'));
   assert.ok(diagText.includes('UUHarmony connection diagnostics (local only)'));
   assert.ok(diagText.includes('final_key_event=disconnect_confirmed'));
   assert.equal(diagText.includes('secret999'), false);
@@ -241,6 +300,8 @@ test('AppSettings places GitHub feedback entry strictly inside diagnostics page 
   const diagSection = settings.slice(diagStart, diagEnd);
   assert.match(diagSection, /settingsRunSelfCheck/);
   assert.match(diagSection, /settingsCopyDiagnostics/);
+  assert.match(diagSection, /settingsCopyStatus/);
+  assert.match(diagSection, /this\.copyDiagnostics\(\)/);
   assert.match(diagSection, /settingsFeedbackGithub/);
   assert.match(diagSection, /settingsClearDiagnostics/);
   assert.equal((settings.match(/settingsFeedbackGithub/g) || []).length, 1);
@@ -294,4 +355,251 @@ test('AppSettings places GitHub feedback entry strictly inside diagnostics page 
   await okHarness.submitGithubFeedback();
   assert.equal(copiedUrls.length, 1);
   assert.equal(toasts.pop(), '完整诊断已复制到剪贴板，已打开反馈页面');
+});
+
+test('bug_report.yml has exactly one required field (summary), renames devices to device_note, and keeps verbatim options', () => {
+  const yaml = fs.readFileSync(path.join(root, '.github/ISSUE_TEMPLATE/bug_report.yml'), 'utf8');
+  const fields = parseBugReportYaml(yaml);
+  const byId = new Map(fields.filter(f => f.id).map(f => [f.id, f]));
+
+  // device_note replaces devices so beta.10 ?devices=... never resets editable textareas.
+  for (const id of ['summary', 'version', 'controlled_device', 'category', 'network', 'device_note', 'install_source', 'diagnostics', 'media']) {
+    assert.ok(byId.has(id), `Missing field id: ${id}`);
+  }
+  assert.equal(byId.has('devices'), false);
+  const requiredIds = fields.filter(f => f.required).map(f => f.id);
+  assert.deepEqual(requiredIds, ['summary']);
+
+  assert.deepEqual(byId.get('controlled_device').options, [
+    'macOS（MacBook / Mac）',
+    'Windows',
+    'HarmonyOS PC（鸿蒙电脑）',
+    '其他 / 不确定',
+  ]);
+  assert.deepEqual(byId.get('category').options, [
+    '连接 / 登录 / 远程协助',
+    'macOS 被控端',
+    '画面 / 帧率 / 黑屏',
+    '输入 / 光标 / 快捷键',
+    '文件 / 剪贴板 / 终端 / 端口映射',
+    '按键方案 / 宏',
+    '鸿蒙电脑被控端',
+    '其他',
+  ]);
+  assert.deepEqual(byId.get('network').options, [
+    'Wi-Fi',
+    '有线网络 / 以太网',
+    '蜂窝网络（4G / 5G）',
+    '代理 / VPN',
+    '校园网 / 公司内网',
+    '不确定',
+  ]);
+  assert.deepEqual(byId.get('install_source').options, [
+    'GitHub Releases 自签',
+    '轻启商店',
+    'HAP Store',
+    '从源码构建',
+    '其他',
+  ]);
+});
+
+test('smart linkage prefills exact YAML options for Mac, assist 2001, TLS, Windows, HarmonyOS, video, and network', () => {
+  const yaml = fs.readFileSync(path.join(root, '.github/ISSUE_TEMPLATE/bug_report.yml'), 'utf8');
+  const fields = parseBugReportYaml(yaml);
+  const optionsOf = id => fields.find(f => f.id === id).options;
+  const assertOptionsValid = qAll => {
+    for (const id of ['controlled_device', 'category', 'network']) {
+      for (const val of (qAll.get(id) || [])) {
+        assert.ok(optionsOf(id).includes(val), `Value "${val}" for ${id} is not verbatim in bug_report.yml`);
+      }
+    }
+  };
+
+  // 1. Mac diagnostic with inventory anomaly (no connection failure -> macOS 被控端)
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: [
+        'UUHarmony connection diagnostics (local only)',
+        'app: 1.2.10(1002010) buildTag=v1.2.11-macos-beta.11-local',
+        'device: 2in1',
+        'env api=26 first=20',
+        'env net=wifi',
+        'first_inventory_anomaly epoch=2 message=7 reason=screen_geometry_missing blocked=0',
+        '---',
+        '[1.00s] epoch=2 session target_platform=mac role=desktop',
+      ].join('\n'),
+      appVersion: '1.2.10(1002010)',
+      buildTag: 'v1.2.11-macos-beta.11-local',
+      deviceType: '2in1',
+      osApi: 26,
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('controlled_device'), 'macOS（MacBook / Mac）');
+    assert.equal(q.get('category'), 'macOS 被控端');
+    assert.deepEqual(qAll.get('network'), ['Wi-Fi']);
+    assert.equal(q.has('devices'), false);
+    assert.equal(q.has('device_note'), false);
+    assert.ok(q.get('diagnostics').startsWith('控制端：HarmonyOS 2in1 / API 26\n被控端：macOS（MacBook / Mac）\n\nUUHarmony connection diagnostics'));
+    assert.equal(q.get('title'), '[Bug]: macOS 被控端异常');
+  }
+
+  // 2. Remote assist 2001 (takes priority over inventory / video)
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: [
+        'UUHarmony connection diagnostics (local only)',
+        'app: 1.2.10(1002010) buildTag=v1.2.11-macos-beta.10',
+        'device: phone',
+        'env api=26 first=20',
+        'env net=cellular',
+        'last_inventory epoch=1 message=7 reason=none',
+        '---',
+        '[0.50s] join attempt=1 kind=assist platform=mobile wire=2 http=200 code=2001 reason=none',
+      ].join('\n'),
+      deviceType: 'phone',
+      osApi: 26,
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('category'), '连接 / 登录 / 远程协助');
+    assert.equal(q.get('controlled_device'), 'macOS（MacBook / Mac）');
+    assert.deepEqual(qAll.get('network'), ['蜂窝网络（4G / 5G）']);
+    assert.equal(q.get('title'), '[Bug]: 远程协助 2001');
+  }
+
+  // 3. Mac TLS fallback_failure + wifi+vpn multi-select
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: [
+        'UUHarmony connection diagnostics (local only)',
+        'app: 1.2.10(1002010) buildTag=v1.2.11-macos-beta.11-local',
+        'device: 2in1',
+        'env api=26 first=20',
+        'env net=wifi+vpn',
+        '---',
+        '[0.80s] epoch=1 session target_platform=mac role=desktop',
+        '[1.20s] ws epoch=1 event=fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls_alert alert=handshake_failure dir=connect candIdx=0',
+      ].join('\n'),
+      deviceType: '2in1',
+      osApi: 26,
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('controlled_device'), 'macOS（MacBook / Mac）');
+    assert.equal(q.get('category'), '连接 / 登录 / 远程协助');
+    assert.deepEqual(qAll.get('network'), ['Wi-Fi', '代理 / VPN']);
+    assert.equal(q.get('title'), '[Bug]: macOS 连接/TLS 异常');
+  }
+
+  // 4. Windows target with v1.2.11-macos-beta.10 buildTag MUST NOT be misclassified as macOS
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: [
+        'UUHarmony connection diagnostics (local only)',
+        'app: 1.2.10(1002010) buildTag=v1.2.11-macos-beta.10',
+        'device: 2in1',
+        'env api=26 first=20',
+        'env net=ethernet',
+        '---',
+        '[1.00s] epoch=1 session target_platform=win role=desktop',
+        '[2.00s] error=video/no_surface_render',
+      ].join('\n'),
+      appVersion: '1.2.10(1002010)',
+      buildTag: 'v1.2.11-macos-beta.10',
+      deviceType: '2in1',
+      osApi: 26,
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('controlled_device'), 'Windows');
+    assert.equal(q.get('category'), '画面 / 帧率 / 黑屏');
+    assert.deepEqual(qAll.get('network'), ['有线网络 / 以太网']);
+    assert.equal(q.has('devices'), false);
+    assert.equal(q.has('device_note'), false);
+    assert.ok(q.get('diagnostics').startsWith('控制端：HarmonyOS 2in1 / API 26\n被控端：Windows\n\nUUHarmony connection diagnostics'));
+    assert.equal(q.get('title'), '[Bug]: 画面/解码异常');
+  }
+
+  // 5. platform=1 / Windows + lan + polling_failure + join_http_rejected / code=2002 / code=1131
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: 'env api=26 net=lan\nplatform=1\npolling_failure\njoin_http_rejected\ncode=2002',
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('controlled_device'), 'Windows');
+    assert.equal(q.get('category'), '连接 / 登录 / 远程协助');
+    assert.deepEqual(qAll.get('network'), ['有线网络 / 以太网']);
+    assert.equal(q.get('title'), '[Bug]: 连接被拒 2002');
+  }
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: 'env api=26 net=mobile\nplatform=4\ncode=1131',
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('controlled_device'), 'macOS（MacBook / Mac）');
+    assert.equal(q.get('category'), '连接 / 登录 / 远程协助');
+    assert.deepEqual(qAll.get('network'), ['蜂窝网络（4G / 5G）']);
+    assert.equal(q.get('title'), '[Bug]: 连接被拒 1131');
+  }
+
+  // 6. Controller HarmonyOS MUST NOT be misclassified as controlled_device HarmonyOS PC
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: [
+        'UUHarmony connection diagnostics (local only)',
+        'app: 1.2.10(1002010) buildTag=v1.2.11-macos-beta.10',
+        'device: tablet',
+        'env api=26 first=20',
+        'env net=unavailable',
+        '控制端：HarmonyOS tablet / API 26',
+        '---',
+        '[0.10s] (no events; reproduce the failure first)',
+      ].join('\n'),
+      appVersion: '1.2.10(1002010)',
+      buildTag: 'v1.2.11-macos-beta.10',
+      deviceType: 'tablet',
+      osApi: 26,
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.has('controlled_device'), false);
+    assert.equal(q.has('category'), false);
+    assert.equal(q.has('network'), false);
+    assert.equal(q.has('devices'), false);
+    assert.equal(q.has('device_note'), false);
+    assert.ok(q.get('diagnostics').startsWith('控制端：HarmonyOS tablet / API 26\n被控端：\n\nUUHarmony connection diagnostics'));
+    assert.equal(q.get('title'), '[Bug]: 问题反馈 (1.2.10(1002010) / v1.2.11-macos-beta.10)');
+  }
+
+  // 7. Real HarmonyOS PC target (target_platform=harmony / platform=2) + hevcFallback
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: 'app: 1.2.10(1002010) buildTag=v1.2.11-macos-beta.11-local\nenv api=26 net=wifi\ntarget_platform=harmony\nhevcFallback deadline=5s',
+    });
+    const qAll = parseQueryAll(r.url);
+    const q = parseQuery(r.url);
+    assertOptionsValid(qAll);
+    assert.equal(q.get('controlled_device'), 'HarmonyOS PC（鸿蒙电脑）');
+    assert.equal(q.get('category'), '画面 / 帧率 / 黑屏');
+    assert.deepEqual(qAll.get('network'), ['Wi-Fi']);
+    assert.equal(q.get('title'), '[Bug]: 画面/解码异常');
+  }
+  {
+    const r = feedback.buildGithubFeedbackUrl({
+      report: 'platform=2\nenv api=26 net=none',
+    });
+    const q = parseQuery(r.url);
+    assert.equal(q.get('controlled_device'), 'HarmonyOS PC（鸿蒙电脑）');
+    assert.equal(q.has('network'), false);
+  }
 });

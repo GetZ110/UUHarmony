@@ -460,11 +460,14 @@ export class WindowPolicy {
       const foreground:string=this.terminalSurfaceOwner!==0?this.color($r('app.color.ui_terminal_text')):this.wantedRemote&&!this.panelSurface?'#FFF2F5FA':this.color($r('app.color.ui_text'));
       if(this.titleActive||this.homeChromeActive){try{current.setDecorButtonStyle({colorMode:this.captionMode()});}catch(_){}}
       current.setWindowBackgroundColor(background);
-      await current.setWindowSystemBarProperties({statusBarColor:background,navigationBarColor:background,statusBarContentColor:foreground,navigationBarContentColor:foreground,enableStatusBarAnimation:false,enableNavigationBarAnimation:false});
+      await current.setWindowSystemBarProperties({statusBarColor:'#00000000',navigationBarColor:'#00000000',statusBarContentColor:foreground,navigationBarContentColor:foreground,enableStatusBarAnimation:false,enableNavigationBarAnimation:false});
     }catch(error){const code=(error as BusinessError).code||0;hilog.warn(0x0303,'UUP0UI','window_system_bar_colors_failed code=%{public}d',code);}
   }
+  private async ensureLayoutFullScreen(current:window.Window):Promise<void>{
+    try{await current.setWindowLayoutFullScreen(true);}catch(_){hilog.warn(0x0303,'UUP0UI','window_fullscreen_request_failed');}
+  }
   refreshSystemBars():Promise<void>{
-    this.serial=this.serial.then(async()=>{const current=this.main;if(current){this.readWindowSize();await this.paintSystemBars(current);this.publishSnapshot();}}).catch(()=>{});
+    this.serial=this.serial.then(async()=>{const current=this.main;if(current){this.readWindowSize();await this.ensureLayoutFullScreen(current);if(current!==this.main){return;}await this.paintSystemBars(current);this.publishSnapshot();}}).catch(()=>{});
     return this.serial;
   }
   applyRemote(remote:boolean,keepRemoteOrientation:boolean=false):Promise<void>{
@@ -484,9 +487,7 @@ export class WindowPolicy {
       const direction=this.orientation();
       if(this.appliedOrientation!==direction){try{await current.setPreferredOrientation(direction);if(this.main===current&&run===this.generation){this.appliedOrientation=direction;}}catch(_){hilog.warn(0x0303,'UUP0UI','window_orientation_request_failed');}}
       if(run!==this.generation||current!==this.main){return;}
-      // Gesture navigation is drawn over app content; an opaque bar color alone
-      // cannot paint the reserved strip of a non-fullscreen window.
-      try{await current.setWindowLayoutFullScreen(true);}catch(_){hilog.warn(0x0303,'UUP0UI','window_fullscreen_request_failed');}
+      await this.ensureLayoutFullScreen(current);
       if(run!==this.generation||current!==this.main){return;}
       try{await current.setWindowSystemBarEnable(this.wantedRemote&&this.phoneWindow()?[]:['status','navigation']);}catch(_){hilog.warn(0x0303,'UUP0UI','window_system_bars_request_failed');}
       if(run!==this.generation||current!==this.main){return;}

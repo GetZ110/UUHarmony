@@ -31,6 +31,21 @@
             "actions": [
               "ohos.want.action.home"
             ]
+          },
+          {
+            "entities": [
+              "entity.system.browsable"
+            ],
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "https",
+                "host": "uuyc.163.com",
+                "pathStartWith": "invite"
+              }
+            ]
           }
         ]
       },

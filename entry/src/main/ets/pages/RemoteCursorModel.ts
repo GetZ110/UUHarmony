@@ -165,6 +165,10 @@ export interface PcCursorSize {
   focusY: number;
 }
 
+// Cap Mac custom cursors in logical pixels so Retina 2x fallbacks or large
+// custom bitmaps stay readable on HiDPI PC displays without blowing up to 256px.
+export const PC_MAC_CURSOR_MAX_LOGICAL_EDGE = 48;
+
 export function pcCustomCursorSize(
   width: number,
   height: number,
@@ -172,6 +176,7 @@ export function pcCustomCursorSize(
   hotY: number,
   densityPixels: number,
   remoteDpi?: number,
+  maxLogicalEdge?: number,
 ): PcCursorSize {
   const safeW = Math.max(1, Math.min(256, Math.round(width || 32)));
   const safeH = Math.max(1, Math.min(256, Math.round(height || 32)));
@@ -186,7 +191,13 @@ export function pcCustomCursorSize(
   // HarmonyOS SetCustomCursor does not upscale 32x32 PNGs on HiDPI PC displays even with
   // followSystem=true; scale to the display's vp density while staying within 256x256 px.
   const maxScale = 256 / Math.max(safeW, safeH);
-  const scale = Math.min(safeDensity * dpiFactor, maxScale);
+  let scale = Math.min(safeDensity * dpiFactor, maxScale);
+  if (typeof maxLogicalEdge === 'number' && Number.isFinite(maxLogicalEdge) && maxLogicalEdge > 0) {
+    const longest = Math.max(safeW, safeH);
+    if (longest * dpiFactor > maxLogicalEdge) {
+      scale = Math.min(scale, (maxLogicalEdge * safeDensity) / longest);
+    }
+  }
   const targetW = Math.max(1, Math.min(256, Math.round(safeW * scale)));
   const targetH = Math.max(1, Math.min(256, Math.round(safeH * scale)));
   const scaleX = targetW / safeW;

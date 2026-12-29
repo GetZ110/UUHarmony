@@ -4,6 +4,19 @@ export const MAX_FEEDBACK_URL_BYTES: number = 6000;
 export const CLIPBOARD_FALLBACK_NOTE: string = '完整诊断已复制到剪贴板，请直接粘贴替换。';
 const OMITTED_MIDDLE_LINE: string = '...(中间日志已省略，请粘贴剪贴板中的完整报告)...';
 
+const CONTROLLED_DEVICE_MAC: string = 'macOS（MacBook / Mac）';
+const CONTROLLED_DEVICE_WINDOWS: string = 'Windows';
+const CONTROLLED_DEVICE_HARMONY: string = 'HarmonyOS PC（鸿蒙电脑）';
+
+const CATEGORY_CONNECT: string = '连接 / 登录 / 远程协助';
+const CATEGORY_MAC: string = 'macOS 被控端';
+const CATEGORY_VIDEO: string = '画面 / 帧率 / 黑屏';
+
+const NETWORK_WIFI: string = 'Wi-Fi';
+const NETWORK_ETHERNET: string = '有线网络 / 以太网';
+const NETWORK_CELLULAR: string = '蜂窝网络（4G / 5G）';
+const NETWORK_VPN: string = '代理 / VPN';
+
 export interface FeedbackUrlInput {
   report: string;
   appVersion?: string;
@@ -175,13 +188,13 @@ function extractReportMeta(report: string, pattern: RegExp): string {
 }
 
 function extractHeaderLines(lines: string[]): string[] {
-  const maxHead: number = Math.min(12, lines.length);
+  const maxHead: number = Math.min(15, lines.length);
   for (let i = 0; i < maxHead; i++) {
     if (lines[i] === '---') {
       return lines.slice(0, i + 1);
     }
   }
-  return lines.slice(0, Math.min(6, lines.length));
+  return lines.slice(0, Math.min(8, lines.length));
 }
 
 function clampSuffixSafe(value: string, start: number): string {
@@ -206,13 +219,152 @@ function clampPrefixSafe(value: string, end: number): string {
   return value.slice(0, idx);
 }
 
-function formatGenericBody(versionLabel: string, deviceLabel: string, diagnostics: string): string {
+function detectControlledDevice(report: string): string {
+  if (!report) {
+    return '';
+  }
+  // 1. Authoritative target_platform emitted by ConnectionDiagnostics.addContext().
+  const targetMatch: RegExpExecArray | null = /\btarget_platform=(mac|win|harmony)\b/i.exec(report);
+  if (targetMatch && targetMatch[1]) {
+    const target: string = targetMatch[1].toLowerCase();
+    if (target === 'mac') {
+      return CONTROLLED_DEVICE_MAC;
+    }
+    if (target === 'win') {
+      return CONTROLLED_DEVICE_WINDOWS;
+    }
+    if (target === 'harmony') {
+      return CONTROLLED_DEVICE_HARMONY;
+    }
+  }
+
+  // 2. Strip metadata that would cause false positives:
+  //    - buildTag=v1.2.11-macos-beta.* always contains "macos" regardless of target OS.
+  //    - "UUHarmony" contains "Harmony" and controller lines contain "HarmonyOS <deviceType>".
+  const stripped: string = report
+    .replace(/\bbuildTag=[^\s]+/gi, ' ')
+    .replace(/^app:[^\n]*$/gim, ' ')
+    .replace(/^UUHarmony\b[^\n]*$/gim, ' ')
+    .replace(/控制端\s*[:：][^\n]*/g, ' ')
+    .replace(/\bHarmonyOS\s+(?:phone|tablet|2in1|pc|default|wearable|tv|\/\s*(?:phone|tablet|2in1|pc|default|wearable|tv))\b/gi, ' ');
+
+  if (/\b(?:last_inventory|first_inventory_anomaly|mac_target)\b/i.test(stripped) ||
+    /\bplatform=4\b/.test(stripped) ||
+    /\b(?:macos|macbook|mac)\b/i.test(stripped)) {
+    return CONTROLLED_DEVICE_MAC;
+  }
+  if (/\bplatform=1\b/.test(stripped) ||
+    /\bwindows\b/i.test(stripped) ||
+    /被控端\s*[:：][^\n]*\bwin\b/i.test(stripped)) {
+    return CONTROLLED_DEVICE_WINDOWS;
+  }
+  if (/\bplatform=2\b/.test(stripped) ||
+    /鸿蒙电脑/.test(stripped) ||
+    /\bharmony_?target\b/i.test(stripped) ||
+    /\bharmonyos\s*pc\b/i.test(stripped) ||
+    /被控端\s*[:：][^\n]*(?:harmonyos|harmony|鸿蒙)/i.test(stripped)) {
+    return CONTROLLED_DEVICE_HARMONY;
+  }
+  return '';
+}
+
+function detectCategory(report: string): string {
+  if (!report) {
+    return '';
+  }
+  if (/\bjoin_http_rejected\b/i.test(report) ||
+    /\bkind=assist\b/i.test(report) ||
+    /\bcode=(?:2001|2002|1131)\b/.test(report) ||
+    /\bfallback_failure\b/i.test(report) ||
+    /\btls_/i.test(report) ||
+    /\bpolling_failure\b/i.test(report)) {
+    return CATEGORY_CONNECT;
+  }
+  if (/\b(?:first_inventory_anomaly|last_inventory|mac_target)\b/i.test(report)) {
+    return CATEGORY_MAC;
+  }
+  if (/video\//i.test(report) ||
+    /\bno_surface_render\b/i.test(report) ||
+    /hevcFallback|hevc_fallback/i.test(report)) {
+    return CATEGORY_VIDEO;
+  }
+  return '';
+}
+
+function detectNetworks(report: string): string[] {
+  if (!report) {
+    return [];
+  }
+  const match: RegExpExecArray | null = /^env\b[^\n]*\bnet=([^\s]+)/mi.exec(report);
+  if (!match || !match[1]) {
+    return [];
+  }
+  const tokens: string[] = match[1].toLowerCase().split(/[+,]/);
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token: string = tokens[i].trim();
+    let mapped: string = '';
+    if (token === 'wifi' || token === 'wi-fi') {
+      mapped = NETWORK_WIFI;
+    } else if (token === 'ethernet' || token === 'lan') {
+      mapped = NETWORK_ETHERNET;
+    } else if (token === 'cellular' || token === 'mobile') {
+      mapped = NETWORK_CELLULAR;
+    } else if (token === 'vpn') {
+      mapped = NETWORK_VPN;
+    }
+    if (mapped && out.indexOf(mapped) < 0) {
+      out.push(mapped);
+    }
+  }
+  return out;
+}
+
+function buildAutoTitle(report: string, versionLabel: string, controlledDevice: string, category: string): string {
+  const isMac: boolean = controlledDevice === CONTROLLED_DEVICE_MAC;
+  const codeMatch: RegExpExecArray | null = /\bcode=(2001|2002|1131)\b/.exec(report);
+  const hasAssist: boolean = /\bkind=assist\b/i.test(report);
+  if (hasAssist && codeMatch && codeMatch[1]) {
+    return '[Bug]: 远程协助 ' + codeMatch[1];
+  }
+  if (hasAssist) {
+    return '[Bug]: 远程协助连接异常';
+  }
+  if (codeMatch && codeMatch[1]) {
+    return '[Bug]: 连接被拒 ' + codeMatch[1];
+  }
+  if (/\bjoin_http_rejected\b/i.test(report)) {
+    return '[Bug]: 入房请求被拒';
+  }
+  if (/\btls_/i.test(report)) {
+    return isMac ? '[Bug]: macOS 连接/TLS 异常' : '[Bug]: 连接/TLS 异常';
+  }
+  if (/\b(?:fallback_failure|polling_failure)\b/i.test(report)) {
+    return isMac ? '[Bug]: macOS 信令连接异常' : '[Bug]: 信令连接异常';
+  }
+  if (category === CATEGORY_VIDEO) {
+    return '[Bug]: 画面/解码异常';
+  }
+  if (category === CATEGORY_MAC) {
+    return '[Bug]: macOS 被控端异常';
+  }
+  return versionLabel ? '[Bug]: 问题反馈 (' + versionLabel + ')' : '[Bug]: 问题反馈';
+}
+
+function formatGenericBody(versionLabel: string, deviceLabel: string, category: string,
+  networks: string[], diagnostics: string): string {
   const sections: string[] = [];
   if (versionLabel) {
     sections.push('### 版本\n' + versionLabel);
   }
   if (deviceLabel) {
     sections.push('### 设备与系统\n' + deviceLabel);
+  }
+  if (category) {
+    sections.push('### 问题类别\n' + category);
+  }
+  if (networks.length > 0) {
+    sections.push('### 网络环境\n' + networks.join(' / '));
   }
   sections.push('### 复现步骤与现象\n（请补充操作步骤、实际现象与预期结果）');
   sections.push('### 连接诊断报告（已脱敏）\n```text\n' + diagnostics + '\n```');
@@ -245,6 +397,10 @@ export function buildGithubFeedbackUrl(input: FeedbackUrlInput): FeedbackUrlResu
     versionLabel = appVersion || buildTag;
   }
 
+  const controlledDevice: string = detectControlledDevice(sanitizedReport);
+  const category: string = detectCategory(sanitizedReport);
+  const networks: string[] = detectNetworks(sanitizedReport);
+
   let controllerLine: string = '控制端：HarmonyOS';
   if (deviceType) {
     controllerLine += ' ' + deviceType;
@@ -252,10 +408,15 @@ export function buildGithubFeedbackUrl(input: FeedbackUrlInput): FeedbackUrlResu
   if (osApi > 0) {
     controllerLine += ' / API ' + osApi;
   }
-  const deviceLabel: string = (deviceType || osApi > 0) ? controllerLine + '\n被控端：' : '';
+  const deviceLabel: string = (deviceType || osApi > 0 || controlledDevice)
+    ? sanitizeFeedbackText(controllerLine + '\n被控端：' + controlledDevice)
+    : '';
+  const templateDiagnostics: string = (useTemplate && deviceLabel)
+    ? (sanitizedReport ? deviceLabel + '\n\n' + sanitizedReport : deviceLabel)
+    : sanitizedReport;
 
   const title: string = cleanMeta(input.title) ||
-    (versionLabel ? '[Bug]: 问题反馈 (' + versionLabel + ')' : '[Bug]: 问题反馈');
+    buildAutoTitle(sanitizedReport, versionLabel, controlledDevice, category);
 
   const compose = (diagnosticsText: string): string => {
     const params: QueryParam[] = [];
@@ -266,8 +427,14 @@ export function buildGithubFeedbackUrl(input: FeedbackUrlInput): FeedbackUrlResu
       if (versionLabel) {
         params.push({ key: 'version', value: versionLabel });
       }
-      if (deviceLabel) {
-        params.push({ key: 'devices', value: deviceLabel });
+      if (controlledDevice) {
+        params.push({ key: 'controlled_device', value: controlledDevice });
+      }
+      if (category) {
+        params.push({ key: 'category', value: category });
+      }
+      for (let i = 0; i < networks.length; i++) {
+        params.push({ key: 'network', value: networks[i] });
       }
       if (diagnosticsText) {
         params.push({ key: 'diagnostics', value: diagnosticsText });
@@ -275,12 +442,12 @@ export function buildGithubFeedbackUrl(input: FeedbackUrlInput): FeedbackUrlResu
     } else {
       params.push({ key: 'labels', value: 'bug' });
       params.push({ key: 'title', value: title });
-      params.push({ key: 'body', value: formatGenericBody(versionLabel, deviceLabel, diagnosticsText) });
+      params.push({ key: 'body', value: formatGenericBody(versionLabel, deviceLabel, category, networks, diagnosticsText) });
     }
     return buildUrl(params);
   };
 
-  const fullUrl: string = compose(sanitizedReport);
+  const fullUrl: string = compose(templateDiagnostics);
   const fullBytes: number = utf8ByteLength(fullUrl);
   if (fullBytes <= maxUrlBytes) {
     return {
@@ -293,7 +460,7 @@ export function buildGithubFeedbackUrl(input: FeedbackUrlInput): FeedbackUrlResu
   }
 
   // Over budget: keep header summary + trailing key events and note clipboard fallback.
-  const lines: string[] = sanitizedReport.length > 0 ? sanitizedReport.split('\n') : [];
+  const lines: string[] = templateDiagnostics.length > 0 ? templateDiagnostics.split('\n') : [];
   let headLines: string[] = extractHeaderLines(lines);
   let tailPool: string[] = lines.slice(headLines.length);
 

@@ -187,9 +187,29 @@ fn parse_message(data: &[u8], mac: bool) -> Option<ParsedCursor<'_>> {
     let video_scale = (valid_png.is_some()
         && (1..=MAX_CURSOR_DIM).contains(&width) && (1..=MAX_CURSOR_DIM).contains(&height)
         && scale.iter().all(|v| v.is_finite() && (1.0/16.0..=16.0).contains(v))).then_some(scale);
-    let (final_w, final_h, final_png) = match valid_png {
-        Some((bytes, _)) if video_scale.is_some() => (width, height, Some(bytes)),
-        Some((bytes, (pw, ph))) => (pw, ph, Some(bytes)),
+    let (final_w, final_h, final_png, final_hot_x, final_hot_y) = match valid_png {
+        Some((bytes, _)) if video_scale.is_some() => (width, height, Some(bytes), hot_x, hot_y),
+        Some((bytes, (pw, ph))) => {
+            // When Mac falls back from logical points to backing PNG pixels
+            // (missing or invalid fields 7/8), scale point hotspots to match.
+            let (hx, hy) = if mac
+                && (1..=MAX_CURSOR_DIM).contains(&width)
+                && (1..=MAX_CURSOR_DIM).contains(&height)
+                && (pw > width || ph > height)
+                && hot_x < width
+                && hot_y < height
+            {
+                let sx = f64::from(pw) / f64::from(width);
+                let sy = f64::from(ph) / f64::from(height);
+                (
+                    (f64::from(hot_x) * sx).round() as u32,
+                    (f64::from(hot_y) * sy).round() as u32,
+                )
+            } else {
+                (hot_x, hot_y)
+            };
+            (pw, ph, Some(bytes), hx, hy)
+        }
         None => {
             let safe_w = if width > 0 && width <= MAX_CURSOR_DIM {
                 width
@@ -201,7 +221,7 @@ fn parse_message(data: &[u8], mac: bool) -> Option<ParsedCursor<'_>> {
             } else {
                 0
             };
-            (safe_w, safe_h, None)
+            (safe_w, safe_h, None, hot_x, hot_y)
         }
     };
 
@@ -213,8 +233,8 @@ fn parse_message(data: &[u8], mac: bool) -> Option<ParsedCursor<'_>> {
         cursor_type,
         width: final_w,
         height: final_h,
-        hot_x: clamp_hot(hot_x, final_w),
-        hot_y: clamp_hot(hot_y, final_h),
+        hot_x: clamp_hot(final_hot_x, final_w),
+        hot_y: clamp_hot(final_hot_y, final_h),
         png: final_png,
         video_scale,
         screen_id,
@@ -397,6 +417,46 @@ mod tests {
         }
         let win=parse_message(&retina,false).unwrap();
         assert_eq!((win.width,win.height,win.video_scale),(32,24,None));
+    }
+
+    #[test]
+    fn mac_fallback_png_scales_logical_hotspot_and_keeps_windows_unchanged() {
+        let mut shape = Vec::new();
+        field_varint(1, 5, &mut shape);
+        field_varint(2, 6, &mut shape);
+        field_varint(3, 16, &mut shape);
+        field_varint(4, 12, &mut shape);
+        field_bytes(5, &fake_png(32, 24), &mut shape);
+        let msg = wrap_cursor_shape(&shape);
+
+        let mac = parse_message(&msg, true).unwrap();
+        assert_eq!((mac.width, mac.height, mac.hot_x, mac.hot_y, mac.video_scale), (32, 24, 10, 12, None));
+
+        // Non-square ratio scales each axis independently and clamps within final dimensions.
+        let mut shape_ns = Vec::new();
+        field_varint(1, 15, &mut shape_ns);
+        field_varint(2, 11, &mut shape_ns);
+        field_varint(3, 16, &mut shape_ns);
+        field_varint(4, 12, &mut shape_ns);
+        field_bytes(5, &fake_png(48, 24), &mut shape_ns);
+        let msg_ns = wrap_cursor_shape(&shape_ns);
+        let mac_ns = parse_message(&msg_ns, true).unwrap();
+        assert_eq!((mac_ns.width, mac_ns.height, mac_ns.hot_x, mac_ns.hot_y), (48, 24, 45, 22));
+
+        // Already pixel-space hotspot (>= logical width/height) must not be double-scaled.
+        let mut shape_px = Vec::new();
+        field_varint(1, 20, &mut shape_px);
+        field_varint(2, 16, &mut shape_px);
+        field_varint(3, 16, &mut shape_px);
+        field_varint(4, 12, &mut shape_px);
+        field_bytes(5, &fake_png(32, 24), &mut shape_px);
+        let msg_px = wrap_cursor_shape(&shape_px);
+        let mac_px = parse_message(&msg_px, true).unwrap();
+        assert_eq!((mac_px.width, mac_px.height, mac_px.hot_x, mac_px.hot_y), (32, 24, 20, 16));
+
+        // Windows fallback stays completely untouched.
+        let win = parse_message(&msg, false).unwrap();
+        assert_eq!((win.width, win.height, win.hot_x, win.hot_y, win.video_scale), (32, 24, 5, 6, None));
     }
 
     #[test]

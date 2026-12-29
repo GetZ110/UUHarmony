@@ -23,6 +23,7 @@ import { CursorShapeData, isValidCursorShape } from './RemoteCursorModel';
 import { invoke as invokeNative, wsCall, revokeClipboard as revokeNativeClipboard, cancelSettings as cancelNativeSettings, cursorState, startVideo, updateVideoSurface, stopVideo, hardStopVideo, videoStatus, videoMetrics, videoSlotMetrics, audioStop } from 'libs3c.so';
 import { DesktopPlatform, MobileDesktopReturn, recoverableDesktopFailure, remoteFailureMessage } from './RemoteConnectionModel';
 import { diag, httpStatusValue } from './ConnectionDiagnostics';
+import { SignalPollingClient, PollingHttpRequest, PollingHttpResponse, PollingHttpTask, PollingTransport } from './SignalPolling';
 function invoke(payload:string,slot:number=client.activeSlot()):Promise<string>{return invokeNative(payload,false,slot);}
 interface WsPollFrame { type?: string; text?: string; base64?: string; }
 interface WsPollReply { status?: string; http?: number; code?: number; detail?: string; alert?: string; dir?: string; frames?: WsPollFrame[]; }
@@ -595,10 +596,7 @@ class SessionClient {
     if(this.macTarget&&command.op==='peer_advanced'){
       const event=command.event as DisplayAction;
       if(event?.action!=='status'&&this.latestDisplay?.basicInputOnly){return false;}
-      if((this.selected==='assistance'||this.assistancePending)&&(event?.action==='switch_screen'||event?.action==='set_display_mode')){
-        const id=event.action==='switch_screen'?event.id:event.screenId;
-        if(!this.latestDisplay?.screens.some((row)=>row.id===id&&row.screenType===0)){return false;}
-      }
+      if((this.selected==='assistance'||this.assistancePending)&&event?.action!=='status'){return false;}
       if(event?.action!=='status'&&(this.latestDisplay?.virtualDisplay?.pending||this.latestDisplay?.superScreen?.state==='pending')){return false;}
       if((event?.action==='super_screen'||typeof event?.dpiScale==='number'||
         (event?.action==='switch_screen'&&this.latestDisplay?.screens.some((row)=>row.id===event.id&&row.screenType===2)))&&
@@ -688,14 +686,25 @@ class SessionClient {
   private candidateSwitching:boolean=false;
   private controlAckReceived:boolean=false;
   get readOnlyFrameRendered():boolean{return this.busy&&!this.closing&&this.readOnlyFrameVisible;}
+  private warnedInventoryEpoch:number=-1;
+  private recordInventory(epoch:number,state:MacInventoryDiagnostics,reason:string,blocked:boolean):void{
+    if(!state.inventorySummary){return;}
+    diag.addInventory(epoch,state.inventorySummary,reason,blocked,state.firstInventoryAnomaly);
+    const first=state.firstInventoryAnomaly;
+    if(this.warnedInventoryEpoch!==epoch&&(first?.summary||reason||blocked||state.inventorySummary.malformed)){
+      this.warnedInventoryEpoch=epoch;
+      const detail=first?.summary?diag.inventoryDetail(first.summary,first.reason,first.blocked):
+        diag.inventoryDetail(state.inventorySummary,reason,blocked);
+      hilog.warn(0x0303,'UUP0','first_inventory_anomaly%{public}s',detail);
+    }
+  }
   private displayState(state:DisplayState):void {
     const wasReadOnly=this.readOnlyInventory;
     this.readOnlyInventory=this.macTarget&&!this.multi&&inventoryReadOnly(state);
     if(!this.readOnlyInventory&&!this.inventoryNeedsFrame){this.readOnlyFrameVisible=false;}
     if(this.macTarget&&state.inventorySummary){
       const reason=state.trackAmbiguous?'screen_track_ambiguous':state.inventoryReceived?'':state.lastInventoryRejection||'unknown';
-      diag.addInventory(this.epoch,state.inventorySummary,state.inventoryReason??reason,
-        state.inventoryBlocked??state.inputBlocked,state.firstInventoryAnomaly);
+      this.recordInventory(this.epoch,state,state.inventoryReason??reason,state.inventoryBlocked??state.inputBlocked);
     }
     // A rejection and recovery can both arrive between two metrics samples.
     const revoked=this.macTarget&&!this.multi&&!wasReadOnly&&
@@ -736,6 +745,7 @@ class SessionClient {
       return '{"error":"lock_setting_role_forbidden"}';
     }
     if(this.macTarget){
+      if((this.selected==='assistance'||this.assistancePending)&&request.kind!=='watch'){return '{"error":"mac_desktop_only"}';}
       if(request.kind==='privacy'){
         if(request.value===3){return '{"error":"mac_privacy_screenoff_unsupported"}';}
         if(request.value!==1&&request.value!==2){return '{"error":"invalid_privacy_mode"}';}
@@ -1259,10 +1269,13 @@ class SessionClient {
     }
   }
   private rustSig:boolean=false; private rustHandle:number=0; private rustTimer:number=-1; private rustTickBusy:boolean=false; private rustOpened:boolean=false;
+  private pollingSig:boolean=false; private pollingClient:SignalPollingClient|undefined=undefined;
+  private pollingUrl:string=''; private pollingToken:string=''; private pollingTriedCandidates:Set<number>=new Set<number>();
   private static wsHandleSeq:number=1000;
   private lastPingAt:number=0;
   private receivedPings:number=0;
   private clearSignalCredentials():void { this.signalUrl=''; this.signalHeaders={}; }
+  private clearPollingCredentials():void { this.pollingUrl=''; this.pollingToken=''; }
   private wsPhase():string {if(!this.wsOpenVerified){return 'pre_upgrade';}return this.wsEngineConfirmed?'after_engineio':'post_upgrade_waiting_engineio';}
   private static engineConfirmedState(state:string):boolean {return state==='socket_wait'||state==='control_wait'||state==='offer_wait'||state==='ready';}
   private request:http.HttpRequest|undefined=undefined;
@@ -1308,13 +1321,21 @@ class SessionClient {
   }
   private assistanceId:string='';private assistanceCode:string='';
   private assistanceTarget:string='';
+  private assistanceJoined?:()=>void;
+  private lastAssistLeaveTarget:string='';
+  private lastAssistLeaveAccount:string='';
+  private assistLeaveFailure:string='';
+  get assistanceLeaveMessage():string {
+    return this.lastAssistLeaveAccount===client.view.wallpaperAccountKey?this.assistLeaveFailure:'';
+  }
   get assistancePending():boolean{return this.assistanceId.length>0&&this.assistanceCode.length>0;}
-  prepareAssistance(id:string,code:string):boolean {
+  prepareAssistance(id:string,code:string,onJoined?:()=>void):boolean {
     if(this.codecRetrying){this.codecRetryCancelled=true;return false;}
     if(this.busy||this.closing||!id.trim()||id.length>256||!code.trim()||code.length>1024||/[\u0000-\u001f\u007f]/.test(id+code)){return false;}
+    this.assistanceJoined=onJoined;this.assistLeaveFailure='';
     this.macTools=false;this.assistanceTarget='';this.assistanceId=id;this.assistanceCode=code;this.cursorTargetOs='';this.cursorCaptureFlag=false;this.resetCursorShape();this.selected='assistance';this.deviceName='远程协助';return true;
   }
-  clearAssistance():void {this.assistanceId='';this.assistanceCode='';}
+  clearAssistance():void {this.assistanceId='';this.assistanceCode='';this.assistanceJoined=undefined;}
   async joinAssistance():Promise<void> {await this.joinConfirmed('assistance');}
   private recordContext():void {
     const assist=this.selected==='assistance';
@@ -1350,6 +1371,7 @@ class SessionClient {
       this.rejectedInventories=0;this.readOnlyInventory=false;this.readOnlyFrameVisible=false;
       this.inventoryReleasePending=false;this.inventoryNeedsFrame=false;this.revokedReadOnlyEpoch=-1;
       this.signalingCandidates=0;this.signalingCandidateIndex=0;this.candidateSwitching=false;this.controlAckReceived=false;
+      this.pollingTriedCandidates.clear();this.clearPollingCredentials();
       this.pcSlot=this.surfaceOwner>0&&!this.dataOnly&&!this.detailOwner?client.activeSlot():-1;
       this.pcAccount=this.pcSlot>=0?client.view.wallpaperAccountKey||'':'';
       this.pcTarget=this.pcSlot>=0?deviceKey:'';
@@ -1399,13 +1421,23 @@ class SessionClient {
           }finally{next.body='';next.headers={};next.url='';}
         }
         if(run!==this.epoch){return;}
+        const onJoined=assist&&out.joinPassed&&!out.error?this.assistanceJoined:undefined;
         this.clearAssistance();
         this.roomJoined=out.roomJoined===true||out.joinPassed===true;
         this.macPublisher4=out.joinPassed===true&&out.macPublisher4===true;
         diag.addJoin(assist?'assist':'normal',sentHeaders,sentStatus,out.joinCode===undefined?-1:out.joinCode,out.joinReason||'',run);
         hilog.info(0x0303,'UUS5','join http=%{public}d code=%{public}d passed=%{public}d',out.joinHttp||0,out.joinCode||0,out.joinPassed?1:0);
+        if(out.error==='join_http_rejected'||out.error==='join_room_device_offline'||out.error==='join_invalid_assistance_credentials'){
+          const code=out.joinCode===2001||out.joinCode===1131?out.joinCode:-1;
+          hilog.warn(0x0303,'UUP0','join_http_rejected http=%{public}d code=%{public}d',sentStatus,code);
+          await this.cancel(out.error);return;
+        }
         if(out.error==='publisher_platform_mismatch'){await this.cancel(assist?'协助设备平台未确认或暂不支持':'房间平台与已选设备不一致，请刷新设备列表');return;}
-        if(out.joinPassed&&roomTarget&&this.unconfirmedTarget===roomTarget&&this.cloudCleanupUnconfirmed){this.clearUnconfirmedLeave();}
+        if(assist&&out.joinPassed){
+          this.lastAssistLeaveTarget='';this.lastAssistLeaveAccount='';
+          try{onJoined?.();}catch(_){/* Local history must never interrupt a joined room. */}
+        }
+        if(!assist&&out.joinPassed&&roomTarget&&this.unconfirmedTarget===roomTarget&&this.cloudCleanupUnconfirmed){this.clearUnconfirmedLeave();}
         if(out.cursorTarget){this.applyCursorTarget(out.cursorTarget);}
         this.recordContext();
         if(out.joinCode===2002){
@@ -1435,10 +1467,13 @@ class SessionClient {
             await this.joinConfirmed(deviceKey,true,false);
             return;
           }
+          if(assist){
+            const previous=!!roomTarget&&roomTarget===this.lastAssistLeaveTarget&&!!this.lastAssistLeaveAccount&&this.lastAssistLeaveAccount===client.view.wallpaperAccountKey;
+            await this.cancel(previous?'上次协助可能尚未结束（2002），请稍后重试':'协助设备暂时忙碌（2002），请稍后重试');return;
+          }
           if(roomTarget&&this.unconfirmedTarget===roomTarget&&this.cloudCleanupUnconfirmed){
             await this.cancel('云端清理未确认，旧会话可能仍占用设备（2002），请刷新后重试');return;
           }
-          if(assist){await this.cancel('协助设备暂时忙碌（2002），请稍后重试');return;}
           if(this.portMappingOptions||this.dataOnly){
             await this.cancel('目标正在被其他设备控制（2002），请先在设备详情断开控制或接管桌面');return;
           }
@@ -1541,7 +1576,7 @@ class SessionClient {
       this.connectionPhase=r.signal.state;
       if(r.signal.signalingCandidates!==undefined){this.signalingCandidates=r.signal.signalingCandidates;}
       if(r.signal.candidateIndex!==undefined){this.signalingCandidateIndex=r.signal.candidateIndex;}
-      if(r.signal.controlAck===true){this.controlAckReceived=true;}
+      if(r.signal.controlAck===true||r.signal.state==='offer_wait'||r.signal.state==='ready'){this.controlAckReceived=true;this.clearPollingCredentials();}
       if(r.signal.signalingCandidates!==undefined||r.signal.wsConnectTimeoutMs!==undefined){
         diag.addSignalMeta(run,r.signal.signalingCandidates??-1,r.signal.wsConnectTimeoutMs??-1,r.signal.candidateIndex);
       }
@@ -1550,7 +1585,7 @@ class SessionClient {
         this.lastSignalJson=status;
         hilog.info(0x0303,'UUS5','signal_state=%{public}s',status);
         if(!this.controlOpen){
-          if(r.signal.state==='engine_wait'){this.show(this.rustSig?'正在建立信令直连':'正在握手信令');}
+          if(r.signal.state==='engine_wait'){this.show(this.pollingSig?'正在建立 HTTPS 轮询信令':this.rustSig?'正在建立信令直连':'正在握手信令');}
           else if(r.signal.state==='socket_wait'){this.show('信令已连接，正在确认会话');}
           else{this.show(r.signal.state+' · '+r.signal.message);}
         }
@@ -1570,16 +1605,18 @@ class SessionClient {
     if(r.error){await this.cancel(r.error);return;}
     for(const a of r.actions||[]){if(run!==this.epoch){return;}
       if(a.kind==='connect'&&a.url){await this.connect(a,run);}
-      else if(a.kind==='text'&&(this.ws!==undefined||this.rustSig)){
+      else if(a.kind==='text'&&(this.ws!==undefined||this.rustSig||this.pollingSig)){
         let ok:boolean=false;
-        if(this.rustSig){ok=await this.sendRust('text',a.text||'');}
+        if(this.pollingSig){ok=this.pollingClient?.sendText(a.text||'')===true;}
+        else if(this.rustSig){ok=await this.sendRust('text',a.text||'');}
         else if(this.ws){ok=await this.ws.send(a.text||'');}
         if(!ok){throw new Error('send_failed');}
         if((a.text||'').startsWith('42')){hilog.info(0x0303,'UUS5','peer_summary=soac_send_submitted');}
       }
-      else if(a.kind==='binary'&&(this.ws!==undefined||this.rustSig)){
+      else if(a.kind==='binary'&&(this.ws!==undefined||this.rustSig||this.pollingSig)){
         let sent:boolean=false;
-        if(this.rustSig){sent=await this.sendRust('binary',a.base64||'');}
+        if(this.pollingSig){sent=this.pollingClient?.sendBinary(a.base64||'')===true;}
+        else if(this.rustSig){sent=await this.sendRust('binary',a.base64||'');}
         else if(this.ws){const bytes=new util.Base64Helper().decodeSync(a.base64||'');sent=await this.ws.send(bytes.buffer);}
         if(a.cursorCaptureWire!==undefined){
           hilog.info(0x0303,'UUCursor','stage=initial run=%{public}d flag=%{public}d sent=%{public}d',run,a.cursorCaptureWire,sent?1:0);
@@ -1632,7 +1669,9 @@ class SessionClient {
   private async connect(a:Action,run:number):Promise<void>{
     if(run!==this.epoch||this.closing){return;}
     this.stopRust('transport_change');
+    this.stopPolling();
     this.signalUrl=a.url||'';this.signalHeaders=a.headers||{};
+    this.pollingUrl=this.signalUrl;this.pollingToken=this.signalHeaders['X-NRD-AUTH']||'';
     this.probeUrl=this.signalUrl;this.probeToken=this.signalHeaders['X-NRD-AUTH']||'';
     this.probeSlot=client.activeSlot();this.probeAccount=client.view.wallpaperAccountKey||'';this.probeUntil=0;
     this.receivedPings=0;this.lastPingAt=0;
@@ -1701,6 +1740,7 @@ class SessionClient {
         try{ws.off('open');ws.off('message');ws.off('error');ws.off('close');}catch(_){}
         try{ws.close().catch(()=>{});}catch(_){}
         if(this.ws===ws){this.ws=undefined;}
+        this.clearPollingCredentials();
         void this.tryNextSignalCandidate(run).then((switched:boolean)=>{
           if(!switched&&run===this.epoch&&!this.closing){
             this.clearSignalCredentials();
@@ -1742,7 +1782,7 @@ class SessionClient {
   }
   private probeOnce(name:string,url:string,token:string):Promise<void>{
     return new Promise<void>((resolve:()=>void)=>{
-      const opt:webSocket.WebSocketRequestOptions={header:{'X-NRD-AUTH':token},skipServerCertVerification:false};
+      const opt:webSocket.WebSocketRequestOptions={header:{'X-NRD-AUTH':token,'X-NRD-CONTROLLING':'0','streamer_version':'V3.1.14','streamer_flag':'{"sdp_flags":{"gzip_sdp":false}}'},skipServerCertVerification:false};
       if(name==='noproxy'||name==='noproxy_tls12'){opt.proxy='no-proxy';}
       if((name==='tls12'||name==='noproxy_tls12')&&webSocket.TlsProtocol!==undefined){opt.minSupportTlsProtocol=webSocket.TlsProtocol.TLS_V_1_2;}
       const probe:webSocket.WebSocket=webSocket.createWebSocket();
@@ -1790,6 +1830,8 @@ class SessionClient {
     this.candidateSwitching=true;
     try{
       this.stopRust('transport_change');
+      this.stopPolling();
+      this.clearPollingCredentials();
       const next=await this.command({op:'signal_next_candidate'});
       if(run!==this.epoch||this.closing){return true;}
       const hasConnect=Array.isArray(next.actions)&&next.actions.some((a:Action)=>a.kind==='connect'&&!!a.url);
@@ -1799,9 +1841,119 @@ class SessionClient {
     }catch(_){return false;}
     finally{if(run===this.epoch){this.candidateSwitching=false;}}
   }
+  private createPollingTransport():PollingTransport{
+    return {
+      request:(req:PollingHttpRequest):PollingHttpTask=>{
+        const task=http.createHttp();
+        let closed:boolean=false;
+        const destroy=():void=>{if(!closed){closed=true;try{task.destroy();}catch(_){}}};
+        const options:http.HttpRequestOptions={
+          method:req.method==='POST'?http.RequestMethod.POST:http.RequestMethod.GET,
+          header:req.headers,
+          expectDataType:http.HttpDataType.STRING,
+          usingCache:false,
+          usingProtocol:http.HttpProtocol.HTTP1_1,
+          connectTimeout:req.connectTimeout,
+          readTimeout:req.readTimeout,
+          maxLimit:2097152,
+          maxRedirects:0,
+          remoteValidation:'system',
+        };
+        if(req.body!==undefined&&req.body.length>0){options.extraData=req.body;}
+        const promise:Promise<PollingHttpResponse>=task.request(req.url,options).then(
+          (res:http.HttpResponse):PollingHttpResponse=>{
+            const body:string=typeof res.result==='string'?res.result:'';
+            destroy();
+            return {status:res.responseCode,body:body};
+          },
+          (err:Object):Promise<PollingHttpResponse>=>{
+            destroy();
+            return Promise.reject(err);
+          }
+        );
+        return {promise:promise,abort:destroy};
+      },
+    };
+  }
+  private canFallbackToPolling():boolean{
+    return this.busy&&!this.closing&&!this.controlAckReceived&&
+      this.pollingUrl.length>0&&this.pollingToken.length>0&&
+      !this.pollingTriedCandidates.has(this.signalingCandidateIndex);
+  }
+  private startPollingSignaling(run:number):void{
+    if(run!==this.epoch||this.closing||!this.canFallbackToPolling()){return;}
+    this.stopRust('transport_change');
+    this.stopPolling();
+    const candIdx:number=this.signalingCandidateIndex;
+    this.pollingTriedCandidates.add(candIdx);
+    const url:string=this.pollingUrl;
+    const token:string=this.pollingToken;
+    this.clearPollingCredentials();
+    this.wsOpenVerified=false;this.wsEngineConfirmed=false;this.wsFirstPacket=false;
+    this.pollingSig=true;
+    diag.addSocket(run,'polling_requested',this.wsPhase(),0,0,'','','',candIdx);
+    this.show('正在切换 HTTPS 轮询信令');
+    let polling:SignalPollingClient;
+    polling=new SignalPollingClient(this.createPollingTransport(),{
+      onOpen:():void=>{
+        if(run!==this.epoch||!this.pollingSig||this.pollingClient!==polling||this.closing){return;}
+        this.wsOpenVerified=true;
+        this.markTiming('pollingOpen');
+        diag.addSocket(run,'polling_open',this.wsPhase(),0,200,'','','',candIdx);
+      },
+      onText:(text:string):void=>{
+        if(run!==this.epoch||!this.pollingSig||this.pollingClient!==polling||this.closing){return;}
+        if(!this.wsFirstPacket){this.wsFirstPacket=true;diag.addSocket(run,'first_packet',this.wsPhase(),0,0,'','','',candIdx);}
+        if(text.length>1048576){this.stopPolling();this.cancel('text_limit');return;}
+        this.enqueue({op:'signal_text',text:text},run);
+      },
+      onBinary:(base64:string):void=>{
+        if(run!==this.epoch||!this.pollingSig||this.pollingClient!==polling||this.closing){return;}
+        if(!this.wsFirstPacket){this.wsFirstPacket=true;diag.addSocket(run,'first_packet',this.wsPhase(),0,0,'','','',candIdx);}
+        if(base64.length>1500000){this.stopPolling();this.cancel('binary_limit');return;}
+        this.enqueue({op:'signal_binary',base64:base64},run);
+      },
+      onFailure:(httpStatus:number,detail:string):void=>{
+        this.pollingFailure(run,false,detail,httpStatus,candIdx);
+      },
+      onClosed:():void=>{
+        this.pollingFailure(run,true,'closed',0,candIdx);
+      },
+      // Only the retiring transport may finish its POSTs after cancel advances epoch.
+      isCurrent:():boolean=>this.pollingSig&&this.pollingClient===polling&&
+        (this.closing?run+1===this.epoch:run===this.epoch),
+    },{autoPong:false});
+    this.pollingClient=polling;
+    if(!polling.start(url,token)){
+      this.pollingFailure(run,false,'invalid',0,candIdx);
+    }
+  }
+  private pollingFailure(run:number,closed:boolean,detail:string,httpStatus:number=0,candIdx:number=this.signalingCandidateIndex):void{
+    if(run!==this.epoch||!this.pollingSig||this.closing){return;}
+    diag.addSocket(run,closed?'polling_closed':'polling_failure',this.wsPhase(),closed?1000:0,httpStatus,detail,'','',candIdx);
+    this.stopPolling();
+    const reason:string=closed?'remote_socket_closed':'websocket_transport_error';
+    if(!this.controlAckReceived&&this.canFailoverCandidate()){
+      void this.tryNextSignalCandidate(run).then((switched:boolean)=>{
+        if(!switched&&run===this.epoch&&!this.closing){this.cancel(reason,'polling_transport_error');}
+      });
+      return;
+    }
+    this.cancel(reason,'polling_transport_error');
+  }
+  private stopPolling():void{
+    const current:SignalPollingClient|undefined=this.pollingClient;
+    this.pollingClient=undefined;
+    this.pollingSig=false;
+    if(current){try{current.stop();}catch(_){}}
+  }
   private rustFailure(run:number,closed:boolean,detail:string,code:number=0,httpCode:number=0,alert:string='',dir:string=''):void{
     if(run!==this.epoch||!this.rustSig||this.closing){return;}
-    diag.addSocket(run,closed?'fallback_closed':'fallback_failure',this.wsPhase(),closed?1000:code,httpCode,detail,alert,dir);
+    diag.addSocket(run,closed?'fallback_closed':'fallback_failure',this.wsPhase(),closed?1000:code,httpCode,detail,alert,dir,this.signalingCandidateIndex);
+    if(this.canFallbackToPolling()){
+      this.startPollingSignaling(run);
+      return;
+    }
     const reason=closed?'remote_socket_closed':'websocket_transport_error';
     const source=detail==='reset'?'ws_reset':reason;
     if(this.canFailoverCandidate()){
@@ -1882,6 +2034,7 @@ class SessionClient {
   private async closeResources():Promise<void>{
     if(this.timer>=0){clearInterval(this.timer);this.timer=-1;}if(this.request){this.request.destroy();this.request=undefined;}
     this.stopRust();
+    this.stopPolling();
     const ws=this.ws;this.ws=undefined;
     // Start transport shutdown now; a stalled WebSocket close must not delay
     // closing the live WebRTC peer (and remote disconnect detection).
@@ -1892,8 +2045,7 @@ class SessionClient {
       // Flush Message 7 even when the peer closed before the first metrics sample.
       const inventory=p.inventoryDiagnostics;
       if(inventory?.inventorySummary){
-        diag.addInventory(this.epoch-1,inventory.inventorySummary,inventory.inventoryReason??'',
-          inventory.inventoryBlocked===true,inventory.firstInventoryAnomaly);
+        this.recordInventory(this.epoch-1,inventory,inventory.inventoryReason??'',inventory.inventoryBlocked===true);
       }
       p.inventoryDiagnostics=undefined;
       hilog.info(0x0303,'UUS5','native_close=%{public}s',JSON.stringify(p));
@@ -1960,12 +2112,12 @@ class SessionClient {
     this.reconnectLeave={account:account,target:target,generation:generation,task:task};
     try{await task;}finally{if(this.reconnectLeave?.task===task){this.reconnectLeave=undefined;}}
   }
-  private async finishLeave(generation:number,retry:boolean,run:number,reconnectSlot?:number):Promise<'confirmed'|'pending'|'stale'>{
+  private async finishLeave(generation:number,retry:boolean,run:number,reconnectSlot?:number,assist:boolean=false):Promise<'confirmed'|'pending'|'stale'>{
     if(retry){
       const next=await this.command({op:'finish_leave',leaveGeneration:generation,retry:true},reconnectSlot);
       if(run!==this.epoch){return 'pending';}
       if(next.error==='stale_room_leave'){return 'stale';}
-      if(next.leaveUnconfirmed||!next.leaveRequest||!await this.leaveOwnRoom(next.leaveRequest)){return 'pending';}
+      if(next.leaveUnconfirmed||!next.leaveRequest||(assist&&!this.verifiedParticipant(next.leaveRequest))||!await this.leaveOwnRoom(next.leaveRequest)){return 'pending';}
     }
     // A successful POST or a verified empty list is the commit point. A
     // failed HTTP request must leave the generation available for a new route.
@@ -2014,7 +2166,7 @@ class SessionClient {
     if(this.codecRetrying&&reason!=='codec_fallback'){this.codecRetryCancelled=true;}
     if(this.cleanupTask){return this.cleanupTask;}
     if(reason==='desktop_reconnect'){diag.addSession(this.epoch,'reconnect','manual_retry');}
-    if(!this.busy&&!this.peer&&!this.ws&&!this.rustSig&&this.rustTimer<0&&!this.request&&!this.videoTask&&!this.closing&&!this.selected){return Promise.resolve();}
+    if(!this.busy&&!this.peer&&!this.ws&&!this.rustSig&&!this.pollingSig&&this.rustTimer<0&&!this.request&&!this.videoTask&&!this.closing&&!this.selected){return Promise.resolve();}
     // Invalidate input, selection and transport callbacks in the same turn as
     // navigation. Publish the task before calling observers that can re-enter.
     this.closing=true;
@@ -2033,6 +2185,7 @@ class SessionClient {
     if(this.peer&&!this.dataOnly&&this.peerGeneration&&!this.revokeClipboardNow()){
       hilog.warn(0x0303,'UUS5','clipboard_revoke_retry_at_release');
     }
+    this.pollingClient?.beginClose();
     this.epoch++;this.selectionSequence++;this.inputGeneration++;
     this.discardTabletMove();this.pendingPointer=undefined;
     const target=this.selected==='assistance'?(this.assistanceTarget||'assistance'):this.selected;
@@ -2060,8 +2213,8 @@ class SessionClient {
     return task;
   }
   // verified_leave_only：协助退房只使用协助响应核实过的唯一参与者路由，禁止整机 clear。
-  private verifiedLeaveOnly(ended:Reply,target:string):boolean{
-    return ended.assistanceLeave===true||target==='assistance'||target.startsWith('assistance:');
+  private verifiedParticipant(request:Request):boolean{
+    return request.participantBinding==='confirmed'||request.participantBinding==='registered_device';
   }
   private async performCancel(reason:string,target:string,account:string):Promise<void>{
     // Keep closing locked through the bounded POST and its ACK. A new
@@ -2073,10 +2226,13 @@ class SessionClient {
       this.timingSeen.clear();
     }else{this.markTiming('cancel');}
     this.clearSignalCredentials();
+    this.clearPollingCredentials();
     if(this.rustTimer>=0){clearInterval(this.rustTimer);this.rustTimer=-1;}
     const userEnded=reason==='user_cancel'||reason==='user_disconnect';
     const reconnecting=reason==='desktop_reconnect';
     let joined=this.roomJoined||this.peer;
+    let assist=target==='assistance'||target.startsWith('assistance:');
+    let signalOnlyExit=false;
     let cloudUnconfirmed=joined;
     let deferredGeneration:number|undefined=undefined;
     if(this.multi&&!userEnded&&!reconnecting){this.legacyRetryAvailable=true;}
@@ -2089,7 +2245,7 @@ class SessionClient {
     try{
       if(!portMapping){try{audioStop();}catch(_){}}
       this.privacySwitchUntil=0;this.privacySwitchInventory=[];
-      this.watch=false;this.inputPaused=false;this.displayBlocked=false;this.readOnlyInventory=false;this.readOnlyFrameVisible=false;this.revokedReadOnlyEpoch=-1;this.signalingCandidates=0;this.signalingCandidateIndex=0;this.candidateSwitching=false;this.controlAckReceived=false;this.displayEpoch=0;this.displayText='';this.metricsAt=0;this.pendingViewerFps=0;center.reset();
+      this.watch=false;this.inputPaused=false;this.displayBlocked=false;this.readOnlyInventory=false;this.readOnlyFrameVisible=false;this.revokedReadOnlyEpoch=-1;this.signalingCandidates=0;this.signalingCandidateIndex=0;this.candidateSwitching=false;this.controlAckReceived=false;this.pollingTriedCandidates.clear();this.clearPollingCredentials();this.displayEpoch=0;this.displayText='';this.metricsAt=0;this.pendingViewerFps=0;center.reset();
       this.resetInputObservers();this.inputQueueMs=undefined;this.coalescedPointer=0;this.lastInputSendMs=0;this.lastInputSendAt=0;this.lastLinkRttMs=0;this.lastLinkRttAt=0;this.selected='';
       if(this.peer&&!portMapping){try{const released=await this.peerCommand({op:'peer_release_all',revokeClipboard:true});hilog.info(0x0303,'UUS5','input_release_before_signal=%{public}s',JSON.stringify(released));}catch(_){}}
       // Disconnect ends the session. Only an explicit user action changes the privacy preference.
@@ -2104,44 +2260,63 @@ class SessionClient {
           }catch(_){}
           if(!mappingStopped){hilog.warn(0x0303,'UUS5','mapping_stop_retry_at_cancel');}
         }
-        if(mappingStopped&&joined&&/^[a-f0-9]{64}$/.test(target)){await this.refreshParticipant(account);}
+        if(!assist&&mappingStopped&&joined&&/^[a-f0-9]{64}$/.test(target)){await this.refreshParticipant(account);}
         const ended=await this.command({op:'session_cancel',allowLeaveRetry:true});
         mappingStopped=mappingStopped||ended.mappingStopped===true;
         // The native join response may have completed while its UI callback was being cancelled.
         joined=joined||ended.roomJoined===true;
         cloudUnconfirmed=joined;
         const unobserved=ended.leaveRequest?.participantBinding==='unobserved';
-        const verifiedOnlyEarly=this.verifiedLeaveOnly(ended,target);
+        assist=assist||ended.assistanceLeave===true;
         // 协助路由必须已核实唯一参与者，绝不先用安装 ID 或未观察路由发第一次清房请求。
-        const canSendFirst=!!ended.leaveRequest&&(!verifiedOnlyEarly||ended.leaveRequest.participantBinding!=='unobserved');
+        const canSendFirst=!!ended.leaveRequest&&(!assist||this.verifiedParticipant(ended.leaveRequest));
+        signalOnlyExit=assist&&!canSendFirst&&!ended.error&&!ended.leaveUnconfirmed;
         let acknowledged=canSendFirst&&ended.leaveRequest?await this.leaveOwnRoom(ended.leaveRequest):false;
         if(ended.leaveGeneration!==undefined){
           deferredGeneration=ended.leaveGeneration;
-          const verifiedOnly=this.verifiedLeaveOnly(ended,target);
           const retry=!acknowledged||unobserved;
-          if(verifiedOnly&&(!ended.leaveRequest||retry&&ended.leaveRequest.participantBinding==='unobserved')){
+          if(assist&&!canSendFirst){
             // 协助路由缺失或未核实时绝不按安装 ID 盲清，也不把协助设备刷新进自有列表路由。
             acknowledged=false;
-          }else if(!retry||verifiedOnly||(mappingStopped&&await this.refreshParticipant(account))){
+          }else if(!retry||assist||(mappingStopped&&await this.refreshParticipant(account))){
             // Legacy owned rooms may clear the installation ID. Require an
             // explicit empty list before trusting that otherwise unverified ACK.
-            const verifiedEmpty=!verifiedOnly&&unobserved&&acknowledged&&client.view.devices.find((row)=>row.key===target)?.participants?.length===0;
-            const result=await this.finishLeave(ended.leaveGeneration,retry&&!verifiedEmpty,this.epoch);
+            const verifiedEmpty=!assist&&unobserved&&acknowledged&&client.view.devices.find((row)=>row.key===target)?.participants?.length===0;
+            const result=await this.finishLeave(ended.leaveGeneration,retry&&!verifiedEmpty,this.epoch,undefined,assist);
             if(result!=='pending'){deferredGeneration=undefined;}
             acknowledged=result==='confirmed';
           }else{acknowledged=false;}
         }
         cloudUnconfirmed=joined&&!acknowledged;
-        if(acknowledged&&!this.closeObserved&&(this.ws!==undefined||this.rustSig)){
+        if(acknowledged&&!this.closeObserved&&(this.ws!==undefined||this.rustSig||this.pollingSig)){
           // The owned-room clear is the single authoritative exit. Allow its
           // notification to reach the receiver before closing local transports.
           await new Promise<void>((resolve:()=>void)=>{setTimeout(resolve,300);});
         }
-        if(!acknowledged&&!this.closeObserved&&(this.ws!==undefined||this.rustSig)){for(const action of ended.actions||[]){if(action.kind==='text'){let sendTimer:number=-1;try{const sending:Promise<boolean>=this.rustSig?this.sendRust('text',action.text||''):(this.ws?this.ws.send(action.text||''):Promise.resolve(false));await Promise.race([sending,new Promise<void>((resolve:()=>void)=>{sendTimer=setTimeout(resolve,300);})]);}catch(_){}finally{if(sendTimer>=0){clearTimeout(sendTimer);}}}}}
-      }catch(_){hilog.warn(0x0303,'UUP0','session_cancel_bridge_failed');}
+        if(!acknowledged&&this.pollingSig){
+          const texts:string[]=[];
+          for(const action of ended.actions||[]){
+            if(action.kind==='text'){texts.push(action.text||'');}
+          }
+          if(!this.pollingClient||!await this.pollingClient.sendFinalTexts(texts)){signalOnlyExit=false;}
+        }else if(!acknowledged&&!this.closeObserved&&(this.ws!==undefined||this.rustSig)){
+          for(const action of ended.actions||[]){
+            if(action.kind!=='text'){continue;}
+            let sendTimer:number=-1;
+            try{
+              const sending:Promise<boolean>=this.rustSig?this.sendRust('text',action.text||''):(this.ws?this.ws.send(action.text||''):Promise.resolve(false));
+              const sent=await Promise.race([sending,new Promise<boolean>((resolve:(ok:boolean)=>void)=>{
+                sendTimer=setTimeout(()=>resolve(false),300);
+              })]);
+              if(!sent){signalOnlyExit=false;}
+            }catch(_){signalOnlyExit=false;}finally{if(sendTimer>=0){clearTimeout(sendTimer);}}
+          }
+        }
+      }catch(_){signalOnlyExit=false;hilog.warn(0x0303,'UUP0','session_cancel_bridge_failed');}
       try{await this.closeResources();}catch(_){hardStopVideo();hilog.warn(0x0303,'UUP0','cleanup_bridge_failed');}
     }finally{
       this.stopRust();
+      this.stopPolling();this.clearPollingCredentials();
       this.macPublisher4=false;
       this.roomJoined=false;this.busy=false;this.controlOpen=false;this.touchSupport=0;this.controlEcho=false;this.fileChannelOpen=false;this.firstFrame=false;this.macTools=false;this.cursorTargetOs='';this.cursorCaptureFlag=false;this.directLockIntent=false;this.resetCursorShape();
       const normal=userEnded||reconnecting||reason==='codec_fallback';
@@ -2157,15 +2332,24 @@ class SessionClient {
       });
       this.mappingRules.clear();this.mappingStates.clear();
       // Notify page observers only after the terminal room state is visible.
-      if(!portMapping&&account&&/^[a-f0-9]{64}$/.test(target)&&userEnded){
+      if(!assist&&!portMapping&&account&&/^[a-f0-9]{64}$/.test(target)&&userEnded){
         this.lastEndedDevice=target;this.lastEndedAccount=account;this.lastEndedUntil=Date.now()+35000;
       }
-      if(cloudUnconfirmed){
+      // No unique assistance participant is a normal signal-only exit. Never overwrite
+      // an owned room's compensation or ask the user to refresh an unrelated device list.
+      if(assist){
+        if(joined){
+          this.lastAssistLeaveTarget=cloudUnconfirmed?target:'';
+          this.lastAssistLeaveAccount=cloudUnconfirmed?account:'';
+        }
+        this.assistLeaveFailure=cloudUnconfirmed&&!signalOnlyExit?'协助退房未确认，请稍后重试':'';
+      }else if(cloudUnconfirmed){
         this.unconfirmedTarget=target;this.unconfirmedAccount=account;this.pendingLeaveGeneration=deferredGeneration;
       }else if(joined&&target===this.unconfirmedTarget&&account===this.unconfirmedAccount){this.clearUnconfirmedLeave();}
       const friendlyFailure=reason==='Mac 正在被其他设备控制，请结束原会话后重试，或在设备详情确认接管'||reason.startsWith('Mac 接管未完成（2002）')||reason.startsWith('Mac 接管被拒绝或未完成（');
       this.text=portMapping?(normal?'已停止端口映射':'端口映射已结束'):normal?(cleanupOk?(cloudUnconfirmed?'已断开':'已断开，资源已释放'):'已断开，视频清理未完成，请重启应用后重试'):friendlyFailure?reason:remoteFailureMessage(reason);
-      if(cloudUnconfirmed){this.text+='，云端清理未确认，请刷新设备列表后重试';}
+      if(assist&&this.assistLeaveFailure){this.text+='，'+this.assistLeaveFailure;}
+      if(!assist&&cloudUnconfirmed){this.text+='，云端清理未确认，请刷新设备列表后重试';}
     }
   }
 }

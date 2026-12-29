@@ -12,7 +12,7 @@ const retryMethods = desktop.slice(desktop.indexOf('  private async beginOnSurfa
   desktop.indexOf('  private retrySingleWindow()'));
 const code = stripTypeScriptTypes(arkCode('ConnectionDiagnostics.ets') + arkCode('RemoteConnectionModel.ets') +
   arkCode('DisplayModel.ts') + arkCode('FrameRate.ts') + arkCode('RemotePreferences.ets') +
-  arkCode('SessionClient.ets') + `
+  arkCode('SignalPolling.ts') + arkCode('SessionClient.ets') + `
   class DesktopPage {
     ${retryMethods}
     ${desktop.slice(desktop.indexOf('  private async changeMacModifierMode('),desktop.indexOf('  private hardwareGates()'))}
@@ -58,6 +58,15 @@ function setup(bridgeReply = () => undefined, overrides = {}) {
         decodeSync(text) { return new Uint8Array(Buffer.from(text, 'base64')); }
       },
     },
+    http: overrides.http || {
+      RequestMethod: { GET: 'GET', POST: 'POST' },
+      HttpDataType: { STRING: 0 },
+      HttpProtocol: { HTTP1_1: 0 },
+      createHttp: () => ({
+        request: async () => ({ responseCode: 502, result: '' }),
+        destroy() {},
+      }),
+    },
     webSocket: overrides.webSocket,
     async invokeNative(raw) { return await (overrides.invoke || dispatch)(raw); },
     async wsCall(raw) { return await (overrides.wsCall || overrides.invoke || dispatch)(raw); },
@@ -90,6 +99,56 @@ const goodList = () => ({ displayEpoch: 2, screens: [], inventoryReceived: true,
 const badList = (reason, count = 1) => ({ ...goodList(), inventoryReceived: false, inventoryReadOnly: true, inputBlocked: true,
   rejectedInventories: count, lastInventoryRejection: reason });
 const videoState = () => JSON.stringify({ running: true, ready: true, generation: 73, error: 0 });
+
+test('Mac assistance double omission permits input on current frames only and never tools', async () => {
+  const metrics = liveMetrics(), warnings = [];
+  const {session,calls} = setup(undefined,{videoStatus:videoState,videoMetrics:()=>JSON.stringify(metrics),
+    hilog:{info(){},warn(...args){warnings.push(args)},error(){}}});
+  Object.assign(session,{selected:'assistance',peer:true,answered:true,cursorTargetOs:'mac',peerGeneration:8,controlEcho:true});
+  const summary={screenCount:1,screenTypes:[0],missingType:1,missingTrack:1,missingDimensions:0,missingTiers:0,
+    hasCurrent:true,currentMatched:true,currentOnZero:true,trackZero:1,otherTracks:0,malformed:false};
+  const state={...goodList(),inventorySummary:summary,basicInputOnly:true,switchCommandSupported:false,
+    screens:[{id:7,screenType:0,videoTrackIndex:0}]};
+  session.latestDisplay=state;
+  session.displayState(state);
+  session.readVideo();
+  assert.equal(session.displayBlocked,false);
+  assert.ok(session.sendInput(mouse));
+  assert.ok(session.sendInput([{action:'key_press',key:65},{action:'key_release',key:65}]));
+  await session.chain;
+  assert.deepEqual(calls.map(c=>c.op),['peer_input','peer_input_batch']);
+  metrics.renderedEpoch=1;
+  session.readVideo();
+  assert.equal(session.sendInput(mouse),false);
+  for(const kind of ['privacy','resolution','fps','reboot','shutdown','lock_now','auto_lock']){
+    assert.ok(JSON.parse(await session.setting({kind,value:2,confirmed:true})).error);
+  }
+  assert.equal(warnings.length,0);
+  const bad={...badList('screen_track_invalid'),inventorySummary:summary,
+    firstInventoryAnomaly:{summary:{...summary,name:'private-name'},reason:'untrusted-secret',blocked:true}};
+  session.displayState(bad);session.displayState(bad);
+  assert.equal(warnings.length,1);
+  assert.match(JSON.stringify(warnings),/first_inventory_anomaly.*reason=unknown.*missing_f5=1 missing_track=1/);
+  assert.doesNotMatch(JSON.stringify(warnings),/untrusted-secret|private-name/);
+});
+
+test('join failures use fixed localized messages and one sanitized warning', async () => {
+  for(const [joinCode,error,text] of [[2001,'join_room_device_offline','目标设备当前离线（2001），请确认设备已开机或唤醒、网络正常且 UU 远程显示在线后重试'],
+    [1131,'join_invalid_assistance_credentials','设备 ID 或验证码不正确（1131），请核对后重试'],
+    [999999,'join_http_rejected','连接失败：join_http_rejected']]){
+    const warnings=[];
+    const {session}=setup(c=>c.op==='join'?{request:{id:77,url:'https://synthetic.invalid/',headers:{},body:'{}'}}:
+      c.op==='join_response'?{error,joinHttp:400,joinCode,joinReason:'private-value'}:undefined,
+      {http:{RequestMethod:{POST:'POST'},HttpDataType:{STRING:0},createHttp:()=>({request:async()=>({responseCode:400,result:'{}'}),destroy(){}})},
+       hilog:{info(){},warn(...args){warnings.push(args)},error(){}}});
+    Object.assign(session,{busy:false,filesOnly:true});
+    await session.joinConfirmed(key);
+    assert.equal(session.text,text);
+    const events=warnings.filter(args=>args[2].includes('join_http_rejected'));
+    assert.equal(events.length,1);
+    assert.doesNotMatch(JSON.stringify(events),/private-value|999999/);
+  }
+});
 
 test('Mac loginwindow keeps mouse and keyboard on the current single stream without complete display controls', async () => {
   const metrics = liveMetrics();
@@ -641,7 +700,7 @@ test('session diagnostics allow only fixed labels and numbers even for hostile i
     assert.ok(diagnosticText(diag).includes('target_platform=' + target + ' role=' + role));
   }
   const report = diag.render(secret, secret, secret);
-  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.10/);
+  assert.match(report, /buildTag=v1\.2\.11-macos-beta\.11/);
   assert.match(report, /decoder_error code=-7 system=-8 decoded=10 rendered=9/);
   assert.match(report, /message=7 reason=unknown blocked=0 screens=-1 screen_types=\[-1,-1,-1,99,2\]/);
   assert.doesNotMatch(report, /hidden|token=|password=|example\.net|a{64}|private/);
@@ -912,8 +971,11 @@ test('a busy assistance request only attributes a pending leave to the same know
     assert.equal(session.prepareAssistance(id,'fixture'),true);
     await session.joinAssistance();
     assert.equal(session.assistancePending,false);
-    assert.equal(session.unconfirmedTarget,'assistance:first');
-    if(initial||id==='first'){assert.match(session.text,/云端清理未确认/);}
+    assert.equal(session.unconfirmedTarget,'');
+    assert.equal(session.cloudCleanupUnconfirmed,false);
+    assert.doesNotMatch(session.text,/云端清理|刷新设备列表/);
+    if(initial){assert.match(session.text,/协助设备平台未确认/);}
+    else if(id==='first'){assert.match(session.text,/上次协助可能尚未结束.*2002/);}
     else{assert.match(session.text,/协助设备暂时忙碌.*2002/);assert.doesNotMatch(session.text,/云端清理|其他设备控制|接管/);}
     initial=false;
   }
@@ -936,11 +998,129 @@ test('an owned installation ACK needs a fresh explicit empty participant list',a
   }
 });
 
-test('cancelling while native join completes still reports an unverified leave',async()=>{
+test('a late accepted assistance room with no native route is a signal-only exit',async()=>{
   const {session}=setup(c=>c.op==='session_cancel'?{roomJoined:true}:undefined);
   Object.assign(session,{selected:'assistance',roomJoined:false,peer:false});
   await session.cancel();
-  assert.match(session.text,/云端清理未确认/);
+  assert.equal(session.cloudCleanupUnconfirmed,false);
+  assert.doesNotMatch(session.text,/云端清理|刷新设备列表|资源已释放/);
+});
+
+test('assistance without publisher metadata still sends signal disconnect and surfaces send failure',async()=>{
+  for(const sent of [true,false]){
+    const {session}=setup(c=>c.op==='session_cancel'?{roomJoined:true,actions:[{kind:'text',text:'41'}]}:undefined);
+    const messages=[];
+    Object.assign(session,{selected:'assistance',roomJoined:true,ws:{async send(text){messages.push(text);return sent;}},
+      closeSocket:async()=>{}});
+    await session.cancel('user_disconnect');
+    assert.deepEqual(messages,['41']);
+    assert.equal(session.cloudCleanupUnconfirmed,false);
+    assert.doesNotMatch(session.text,/云端清理|刷新设备列表|资源已释放/);
+    assert.equal(session.text.includes('协助退房未确认'),!sent);
+  }
+});
+
+for (const result of ['ack', 'http failure', 'io failure', 'timeout', 'verified leave']) {
+  test('HTTPS polling assistance cancellation waits for the disconnect POST: ' + result, async () => {
+    const verified = result === 'verified leave';
+    const requests = [];
+    const timers = new Map();
+    let timerId = 0;
+    const {session, calls, view} = setup(c => c.op === 'session_cancel' ? {
+      roomJoined:true, assistanceLeave:true,
+      leaveRequest:verified ? {participantBinding:'confirmed'} : undefined,
+      actions:[{kind:'text', text:'41'}, {kind:'close'}],
+    } : undefined, {
+      setTimeout(fn, delay) { timers.set(++timerId, {fn, delay}); return timerId; },
+      clearTimeout(id) { timers.delete(id); },
+    });
+    let leaves = 0;
+    Object.assign(session, {
+      selected:'assistance', roomJoined:true, pollingUrl:'wss://synthetic.invalid/', pollingToken:'synthetic',
+      leaveOwnRoom:async () => { leaves++; return true; },
+      createPollingTransport:() => ({
+        request(req) {
+          const task = {...Promise.withResolvers(), req, aborted:false, abort() { this.aborted = true; }};
+          requests.push(task);
+          return task;
+        },
+      }),
+    });
+    session.startPollingSignaling(session.epoch);
+    const polling = session.pollingClient;
+    requests[0].resolve({status:200, body:'0{"sid":"synthetic"}'});
+    await flush();
+    assert.equal(polling.isOpen, true);
+    const pendingGet = requests[1];
+    assert.equal(pendingGet.req.method, 'GET');
+    if (!verified) assert.equal(polling.sendText('40'), true);
+    const closing = session.cancel('user_disconnect');
+    assert.equal(session.cancel(), closing);
+    pendingGet.resolve({status:200, body:'1'});
+    await flush();
+    assert.equal(polling.isOpen, true);
+    assert.equal(polling.sendText('late'), false);
+    assert.equal(leaves, verified ? 1 : 0);
+    assert.equal(view.refreshes, 0);
+    assert.equal(calls.filter(c => c.op === 'session_cancel').length, 1);
+    if (verified) {
+      assert.equal(requests.length, 2);
+      const wait = [...timers.values()].find(t => t.delay === 300);
+      assert.ok(wait);
+      wait.fn();
+    } else {
+      assert.equal(requests.length, 3);
+      assert.equal(requests[2].req.body, '40');
+      requests[2].resolve({status:200, body:'ok'});
+      await flush();
+      const post = requests[3];
+      assert.equal(post.req.method, 'POST');
+      assert.equal(post.req.body, '41');
+      assert.equal(session.closing, true);
+      assert.equal(polling.isActive, true);
+      assert.equal(post.aborted, false);
+      const deadline = [...timers.values()].find(t => t.delay === 2000);
+      assert.ok(deadline);
+      if (result === 'timeout') deadline.fn();
+      else if (result === 'io failure') post.reject(new Error('synthetic'));
+      else post.resolve({status:result === 'ack' ? 200 : 503, body:'ok'});
+    }
+    await closing;
+    assert.equal(session.closing, false);
+    assert.equal(session.pollingSig, false);
+    assert.equal(session.pollingClient, undefined);
+    assert.equal(polling.isActive, false);
+    assert.deepEqual([polling.sid, polling.token, polling.baseUrl, session.pollingToken, session.pollingUrl], ['', '', '', '', '']);
+    assert.equal([...timers.values()].some(t => t.delay === 2000), false);
+    if (result === 'timeout') {
+      assert.equal(requests[3].aborted, true);
+      requests[3].resolve({status:200, body:'ok'});
+      await flush();
+    }
+    assert.equal(requests.length, verified ? 2 : 4);
+    assert.equal(session.cloudCleanupUnconfirmed, false);
+    assert.doesNotMatch(session.text, /云端清理|刷新设备列表/);
+    const failed = !verified && result !== 'ack';
+    assert.equal(session.assistanceLeaveMessage.includes('协助退房未确认'), failed);
+    assert.equal(session.text.includes('协助退房未确认'), failed);
+  });
+}
+
+test('verified assistance POST failure stays visible without replacing an owned pending leave',async()=>{
+  const {session}=setup(c=>c.op==='session_cancel'?{roomJoined:true,leaveGeneration:7,
+    leaveRequest:{participantBinding:'confirmed'}}:c.op==='finish_leave'?{leaveRequest:{participantBinding:'unobserved'}}:undefined);
+  let attempts=0;
+  Object.assign(session,{roomJoined:true,selected:'assistance',assistanceTarget:'assistance:known',
+    unconfirmedAccount:'account',unconfirmedTarget:key,pendingLeaveGeneration:6,
+    leaveOwnRoom:async()=>{attempts++;return false;}});
+  await session.cancel('user_disconnect');
+  assert.equal(attempts,1,'never POST an unverified retry');
+  assert.match(session.assistanceLeaveMessage,/协助退房未确认/);
+  assert.match(session.text,/协助退房未确认/);
+  assert.doesNotMatch(session.text,/云端清理|刷新设备列表|资源已释放/);
+  assert.equal(session.cloudCleanupUnconfirmed,true);
+  assert.equal(session.pendingLeaveGeneration,6);
+  assert.equal(session.unconfirmedTarget,key);
 });
 
 test('assistance compensation reuses its own verified participant without an owned-list refresh',async()=>{
@@ -3195,8 +3375,11 @@ test('Mac assistance platform 4 joins with macTarget and leaves only its verifie
     });
     Object.assign(session, { busy: false, foreground: true, selected: '', prepareVideo: async () => true, refreshEndedRoom: async () => {} });
     view.devices = [{ key: 'a'.repeat(64), participants: ['someone'] }];
-    assert.equal(session.prepareAssistance('mac-partner', 'code123'), true);
+    let joined=0;
+    assert.equal(session.prepareAssistance('mac-partner', 'code123',()=>{joined++;}), true);
     await session.joinAssistance();
+    assert.equal(joined,1);
+    assert.equal(session.assistanceJoined,undefined);
     assert.equal(session.macTarget, true);
     assert.equal(session.cursorTargetOs, 'mac');
     assert.equal(session.selected, 'assistance');
@@ -3243,8 +3426,9 @@ test('assistance leave without a verified participant never guesses a route or c
   await session.cancel('user_disconnect');
   clearInterval(session.timer); session.timer = -1;
   assert.deepEqual(posted, []);
-  assert.equal(session.cloudCleanupUnconfirmed, true);
-  assert.match(session.text, /云端清理未确认/);
+  assert.equal(session.cloudCleanupUnconfirmed, false);
+  assert.equal(session.pendingLeaveGeneration, undefined);
+  assert.doesNotMatch(session.text, /云端清理|刷新设备列表|资源已释放/);
 
   // If native retry has no participant route, finishLeave surfaces pending and never posts by_device clear.
   const calls = [];
@@ -3261,7 +3445,9 @@ test('assistance leave without a verified participant never guesses a route or c
   await retrySession.session.cancel('user_disconnect');
   assert.deepEqual(posted, []);
   assert.deepEqual(calls, []);
-  assert.equal(retrySession.session.cloudCleanupUnconfirmed, true);
+  assert.equal(retrySession.session.cloudCleanupUnconfirmed, false);
+  assert.equal(retrySession.session.pendingLeaveGeneration, undefined);
+  assert.doesNotMatch(retrySession.session.text, /云端清理|刷新设备列表|资源已释放/);
   clearInterval(retrySession.session.timer); retrySession.session.timer = -1;
 });
 
@@ -3350,7 +3536,8 @@ test('Mac display and file commands carry the room, reject stale queues and rele
   assert.equal(session.advancedAllowed(op('create_virtual_screen')), false);
   session.latestDisplay.superScreen = undefined;
   session.selected = 'assistance';
-  assert.equal(session.advancedAllowed(op('switch_screen', 0)), true);
+  assert.equal(session.advancedAllowed(op('switch_screen', 0)), false);
+  assert.equal(session.advancedAllowed(op('set_display_mode', 0)), false);
   for (const id of [4, 7]) assert.equal(session.advancedAllowed(op('switch_screen', id)), false);
   assert.equal(calls.length, 3);
 });
@@ -3421,9 +3608,10 @@ test('static Mac login frame recovers input on same-epoch exit from readOnlyInve
   assert.equal(session.readOnlyFrameRendered, false);
 });
 
-test('Rust fallback failure fails over to next signaling candidate before control_ack and records candIdx', async () => {
+test('Rust fallback failure tries HTTPS polling on same candidate, then fails over to next candidate and records candIdx', async () => {
   const { sockets, webSocket } = createSocketTracker();
   const nextCalls = [];
+  const pollingCalls = [];
   let pollIdx = 0;
   const { session, calls, diag } = setup(command => {
     if (command.op === 'signal_next_candidate') {
@@ -3443,6 +3631,18 @@ test('Rust fallback failure fails over to next signaling candidate before contro
     return undefined;
   }, {
     webSocket,
+    http: {
+      RequestMethod: { GET: 'GET', POST: 'POST' },
+      HttpDataType: { STRING: 0 },
+      HttpProtocol: { HTTP1_1: 0 },
+      createHttp: () => ({
+        request: async (url, options) => {
+          pollingCalls.push({ url, options });
+          return { responseCode: 502, result: '' };
+        },
+        destroy() {},
+      }),
+    },
     setInterval: () => 1,
     clearInterval() {},
   });
@@ -3456,14 +3656,24 @@ test('Rust fallback failure fails over to next signaling candidate before contro
   sockets[0].handlers.error({ code: 200, data: '400' });
   await session.rustTick(run);
   await flush();
+  await flush();
+  assert.equal(pollingCalls.length, 1);
+  assert.equal(pollingCalls[0].url.startsWith('https://node1.invalid/socket.io/?EIO=4&transport=polling&t='), true);
+  assert.equal(pollingCalls[0].options.header['X-NRD-CONTROLLING'], '0');
+  assert.equal(pollingCalls[0].options.header['streamer_version'], 'V3.1.14');
+  assert.equal(pollingCalls[0].options.header['streamer_flag'], '{"sdp_flags":{"gzip_sdp":false}}');
+  assert.equal(pollingCalls[0].options.maxRedirects, 0);
+  assert.equal(pollingCalls[0].options.remoteValidation, 'system');
   assert.equal(nextCalls.length, 1);
   assert.equal(sockets.length, 2);
   assert.equal(session.isClosing, false);
   assert.equal(calls.filter(c => c.op === 'session_cancel').length, 0);
-  const report = diag.render('1.2.10(1002010)', 'HarmonyOS / 2in1');
+  const report = diag.render('1.2.11(1002011)', 'HarmonyOS / 2in1');
   assert.match(report, /signal_meta candidates=2 wsTimeoutMs=12000 candIdx=0/);
   assert.match(report, /signal_meta candidates=2 wsTimeoutMs=12000 candIdx=1/);
-  assert.match(report, /fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls_alert dir=recv alert=unexpected_message/);
+  assert.match(report, /fallback_failure phase=pre_upgrade sdk=0 http=0 detail=tls_alert dir=recv alert=unexpected_message candIdx=0/);
+  assert.match(report, /polling_requested phase=pre_upgrade sdk=0 http=0 candIdx=0/);
+  assert.match(report, /polling_failure phase=pre_upgrade sdk=0 http=502 detail=http candIdx=0/);
   assert.equal(report.includes('node1.invalid'), false);
   assert.equal(report.includes('node2.invalid'), false);
   assert.equal(report.includes('tok-1'), false);

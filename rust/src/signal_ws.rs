@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Fallback signaling WebSocket owned by Rust (tokio-tungstenite). It is a dumb
+// Fallback signaling WebSocket owned by Rust (reqwest HTTP/1.1 upgrade with dual
+// system + Mozilla CA roots + tokio-tungstenite frame codec). It is a dumb
 // socket: ArkTS drives the Engine.IO/SignalCore protocol exactly as before; this
 // module only opens the socket, queues received frames, and sends queued frames.
 // Used only when the ArkTS @ohos.net.webSocket pre-upgrade fails with HTTP 400.
@@ -202,7 +203,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
     );
 
     let secure = url.starts_with("wss://");
-    let url = url.to_string();
+    let mut url = url.to_string();
     let mut token = token.to_string();
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -211,15 +212,20 @@ pub fn open(handle: u32, url: &str, token: &str) {
         {
             Ok(r) => r,
             Err(_) => {
+                url.zeroize();
                 token.zeroize();
                 set_error(&status, 0, -1, "io", "", "connect");
                 return;
             }
         };
         rt.block_on(async move {
-            let mut request = match url.into_client_request() {
-                Ok(r) => r,
+            let mut request = match url.as_str().into_client_request() {
+                Ok(r) => {
+                    url.zeroize();
+                    r
+                }
                 Err(_) => {
+                    url.zeroize();
                     token.zeroize();
                     set_error(&status, 0, -1, "url", "", "connect");
                     return;
@@ -229,6 +235,18 @@ pub fn open(handle: u32, url: &str, token: &str) {
                 Ok(mut v) => {
                     v.set_sensitive(true);
                     request.headers_mut().insert("X-NRD-AUTH", v);
+                    request.headers_mut().insert(
+                        "X-NRD-CONTROLLING",
+                        HeaderValue::from_static(crate::signal::SIGNAL_HEADER_CONTROLLING),
+                    );
+                    request.headers_mut().insert(
+                        "streamer_version",
+                        HeaderValue::from_static(crate::signal::SIGNAL_HEADER_STREAMER_VERSION),
+                    );
+                    request.headers_mut().insert(
+                        "streamer_flag",
+                        HeaderValue::from_static(crate::signal::SIGNAL_HEADER_STREAMER_FLAG),
+                    );
                     token.zeroize();
                 }
                 Err(_) => {
@@ -239,6 +257,13 @@ pub fn open(handle: u32, url: &str, token: &str) {
             }
 
             ensure_crypto_provider();
+            let http_client = match crate::signal_ws_http::build_client(CONNECT_TIMEOUT) {
+                Ok(c) => c,
+                Err((http, detail, alert)) => {
+                    set_error(&status, http, 0, detail, alert, "connect");
+                    return;
+                }
+            };
             let mut ws_cfg = WebSocketConfig::default();
             ws_cfg.max_message_size = Some(MAX_FRAME_BYTES);
             ws_cfg.max_frame_size = Some(MAX_FRAME_BYTES);
@@ -253,7 +278,7 @@ pub fn open(handle: u32, url: &str, token: &str) {
                 }
                 res = tokio::time::timeout(
                     CONNECT_TIMEOUT,
-                    tokio_tungstenite::connect_async_with_config(request, Some(ws_cfg), true),
+                    crate::signal_ws_http::connect_with_client(&http_client, request, ws_cfg),
                 ) => res,
             };
 
@@ -262,12 +287,11 @@ pub fn open(handle: u32, url: &str, token: &str) {
                     set_error(&status, 0, 0, "timeout", "", "connect");
                     return;
                 }
-                Ok(Err(e)) => {
-                    let (http, detail, alert) = classify_error_with_alert(&e, secure);
+                Ok(Err((http, detail, alert))) => {
                     set_error(&status, http, 0, detail, alert, "connect");
                     return;
                 }
-                Ok(Ok((socket, _resp))) => socket,
+                Ok(Ok(socket)) => socket,
             };
 
             {

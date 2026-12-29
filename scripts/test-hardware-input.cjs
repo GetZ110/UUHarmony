@@ -122,7 +122,8 @@ test('physical Ctrl+Alt+Enter always exits Mac fullscreen and capture, swapped M
       input.setGate(true,true,true);input.setKeyboardContext('mac',mode);
       const page=vm.runInNewContext(stripTypeScriptTypes('new class { '+method+' }()'),{
         session:{macTarget:true},pcHost:{supported:true},windowPolicy:{exitRemoteImmersive(){exits++;}},
-        KeySource:{Keyboard:1,JOYSTICK:2},KeyType:{Down:1,Up:2},harmonyKeyToVk:api.harmonyKeyToVk
+        KeySource:{Keyboard:1,JOYSTICK:2},KeyType:{Down:1,Up:2},
+        harmonyKeyToVk:api.harmonyKeyToVk,isAtomicEditKey:api.isAtomicEditKey,
       });
       Object.assign(page,{hardware:input,externalKeyboard:true,remoteFullscreen:true,hardwareGates(){},safeReset(){input.cancel();}});
       const press=code=>page.physicalKey({keyCode:code,keySource:1,type:1,stopPropagation(){}});
@@ -290,4 +291,79 @@ test('Alt+Tab keeps separate raw press and release events', () => {
   same(batches.at(-1), [{ action: 'kbd_release', key: 9 }]);
   assert.equal(input.key(ALT_LEFT, false), true);
   same(batches.at(-1), [{ action: 'kbd_release', key: 164 }]);
+});
+
+test('Cmd+Tab dropping Tab Up releases VK_TAB when Cmd is released on Mac', () => {
+  const { api } = load();
+  const { batches, sink } = recorder();
+  const input = new api.HardwareInput(sink, () => true);
+  input.setGate(true, true, true);
+  assert.equal(input.key(2076, true), true); // Left Cmd down
+  assert.equal(input.key(TAB, true), true);  // non-atomic Tab down
+  same(batches, [[{ action: 'kbd_press', key: 91 }], [{ action: 'kbd_press', key: 9 }]]);
+  // Tab Up swallowed; releasing Cmd must release VK_TAB first, then Cmd.
+  assert.equal(input.key(2076, false), true);
+  same(batches.at(-1), [{ action: 'kbd_release', key: 9 }, { action: 'kbd_release', key: 91 }]);
+  assert.equal(input.pressedCount(), 0);
+  // Windows target keeps existing modifier-release behavior unchanged.
+  const win = recorder();
+  const winInput = new api.HardwareInput(win.sink, () => false);
+  winInput.setGate(true, true, true);
+  assert.equal(winInput.key(2076, true), true);
+  assert.equal(winInput.key(TAB, true), true);
+  assert.equal(winInput.key(2076, false), true);
+  same(win.batches.at(-1), [{ action: 'kbd_release', key: 91 }]);
+  assert.equal(winInput.pressedCount(), 1);
+});
+
+test('stale modifier KeyUp before plain Tab is cleared and Tab sends atomic press+release', () => {
+  const { api } = load();
+  const events = [];
+  const input = new api.HardwareInput(batch => { events.push(batch); return true; }, () => true);
+  input.setGate(true, true, true);
+  const desktop = source('RemoteDesktop.ets');
+  const method = desktop.slice(desktop.indexOf('  private physicalKey('), desktop.indexOf('  @State private desktopFileProgress'));
+  const page = vm.runInNewContext(stripTypeScriptTypes('new class { ' + method + ' }()'), {
+    session: { macTarget: true },
+    pcHost: { supported: true },
+    windowPolicy: { exitRemoteImmersive() {} },
+    KeySource: { Keyboard: 1, JOYSTICK: 2 },
+    KeyType: { Down: 1, Up: 2 },
+    harmonyKeyToVk: api.harmonyKeyToVk,
+    isAtomicEditKey: api.isAtomicEditKey,
+    shouldInterceptPasteShortcut: () => false,
+  });
+  Object.assign(page, {
+    dragRoom: -1, hardware: input, externalKeyboard: true, imeFocused: false,
+    keyboard: false, canvasFocused: true, proxyPasteConsumedV: false,
+    hardwareGates() {}, safeReset() { input.cancel(); },
+  });
+  const makeEvent = (keyCode, type, modState = false) => {
+    let stopped = false;
+    return {
+      keyCode, keySource: 1, type,
+      getModifierKeyState: () => modState,
+      stopPropagation() { stopped = true; },
+      get stopped() { return stopped; },
+    };
+  };
+  // Simulate Shift down whose KeyUp was lost while canvas stayed focused.
+  const shiftDown = makeEvent(2047, 1, true);
+  assert.equal(page.physicalKey(shiftDown), true);
+  assert.equal(input.hasPressedModifier(), true);
+  // Next plain Tab reports all OS modifiers up: must release Shift, then send atomic Tab.
+  const tabDown = makeEvent(TAB, 1, false);
+  assert.equal(page.physicalKey(tabDown), true);
+  assert.equal(tabDown.stopped, true);
+  same(events, [
+    [{ action: 'kbd_press', key: 160 }],
+    [{ action: 'kbd_release', key: 160 }],
+    [{ action: 'kbd_press', key: 9 }, { action: 'kbd_release', key: 9 }],
+  ]);
+  assert.equal(input.hasPressedModifier(), false);
+  // Stray Tab Up in PC capture mode must stop propagation so ArkUI cannot jump focus.
+  assert.equal(page.physicalKey(makeEvent(TAB, 2, false)), true);
+  const strayTabUp = makeEvent(TAB, 2, false);
+  assert.equal(page.physicalKey(strayTabUp), true);
+  assert.equal(strayTabUp.stopped, true);
 });

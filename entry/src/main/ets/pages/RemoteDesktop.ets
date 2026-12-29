@@ -1666,7 +1666,9 @@ struct RemoteDesktop {
       if(!session.ownedMacToolsAllowed||this.viewOnly||session.watch){return '请在自有 Mac 的操作会话中切换超级屏。';}
       if(enter&&display?.screens.filter((s:ScreenRow)=>s.screenType===0&&s.primary).length!==1){return 'Mac 未报告唯一物理主屏，无法安全切换超级屏。';}
     }
-    if(!this.controlEnabled){return '当前为观看模式，无法切换超级屏。';}
+    const macExitReady=session.macTarget&&!enter&&session.busy&&session.controlOpen&&
+      display?.macSuperExitReady===true&&superScreenActive(display);
+    if(!this.controlEnabled&&!macExitReady){return '当前为观看模式，无法切换超级屏。';}
     if(this.exitPending||this.exitConfirming){return '正在退出会话，暂不可用。';}
     if(session.multiMode){return '独立窗口模式暂不支持超级屏。';}
     if(this.screenBusy){return '正在切换显示器，请稍候再操作超级屏。';}

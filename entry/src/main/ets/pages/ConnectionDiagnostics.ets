@@ -207,10 +207,10 @@ export class ConnectionDiagnostics {
     const prefix = 'epoch=' + safeCode(epoch);
     const detail = this.inventoryDetail(info, reason, blocked);
     if (!this.firstInventoryAnomaly) {
-      if (first?.summary) {
+      if (first?.summary && (first.reason || first.summary.malformed === true)) {
         this.firstInventoryAnomaly = prefix + this.inventoryDetail(first.summary, first.reason, first.blocked) +
           this.inventoryRowsDetail(first.summary);
-      } else if (reason || info.malformed === true || blocked) {
+      } else if (reason || info.malformed === true) {
         this.firstInventoryAnomaly = prefix + detail + this.inventoryRowsDetail(info);
       }
     }

@@ -484,6 +484,35 @@ test('Mac can quit an active super screen while the physical primary is hidden',
   assert.equal(page.superScreenAvailable(false), false);
 });
 
+test('Mac can exit a confirmed super screen after the previous switch loses its frame', async () => {
+  const { page, session, events, report } = superSession();
+  Object.assign(session, { macTarget: true, ownedMacToolsAllowed: true });
+  page.centerView.display = { ...report, macSuperExitReady: true, superScreenActive: true };
+  page.controlEnabled = false;
+  assert.equal(page.superScreenAvailable(false), true);
+  assert.equal(page.superScreenAvailable(true), false);
+  for (const property of ['watch', 'multiMode']) {
+    session[property] = true;
+    assert.equal(page.superScreenAvailable(false), false);
+    session[property] = false;
+  }
+  for (const property of ['controlOpen', 'ownedMacToolsAllowed']) {
+    session[property] = false;
+    assert.equal(page.superScreenAvailable(false), false);
+    session[property] = true;
+  }
+  page.viewOnly = true;
+  assert.equal(page.superScreenAvailable(false), false);
+  page.viewOnly = false;
+  page.centerView.display.macSuperExitReady = false;
+  assert.equal(page.superScreenAvailable(false), false);
+  page.centerView.display.macSuperExitReady = true;
+  await page.applySuperScreen(false);
+  assert.deepEqual(events, [{ op: 'peer_advanced', action: 'super_screen', confirmed: true, enter: false }]);
+  assert.equal(page.controlEnabled, false);
+  assert.equal(page.centerView.display.inputBlocked, true);
+});
+
 test('a delayed enter ACK with the previous screen removed sends one confirmed switch even without a current frame', async () => {
   const { page, events, sample, clock } = superSession();
   await page.applySuperScreen(true);

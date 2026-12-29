@@ -664,6 +664,9 @@ test('first abnormal and last Message 7 survive missed samples, rollover, trunca
   for (const closed of [false, true]) {
     const { session, diag } = setup(c => c.op === 'peer_close' ? { inventoryDiagnostics: inventory } : undefined);
     Object.assign(session, { peer: true, cursorTargetOs: 'mac', epoch: 8 });
+    diag.addInventory(8, clean, '', true);
+    assert.doesNotMatch(diagnosticText(diag), /first_inventory_anomaly/);
+    assert.match(diagnosticText(diag), /last_inventory epoch=8 message=7 reason=none blocked=1/);
     if (closed) await session.cancel('user_disconnect');
     else session.displayState({ ...goodList(), ...inventory });
     let text = diagnosticText(diag);
